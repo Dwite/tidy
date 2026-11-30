@@ -1,0 +1,244 @@
+//! Regression tests for the fifth review of the write path (PR 11). Each fails on a8304c3: a
+//! payload the self-check accepted read back changed on a sim profile, or the write path
+//! allocated past the write limit before it refused. All ids are fake.
+
+#[path = "common/sim_kit.rs"]
+mod sim_kit;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use plist::{Dictionary, Value};
+use sim_kit::{Read, inventory, plan};
+use tidy_core::item::WIDGET_KEYS_REWRITTEN;
+use tidy_core::{Grid, KeepRule, RawReply, Session, Violation, WireFlags};
+use tidy_sim::{App, Quirks, SbState, SetOutcome, SimDevice};
+
+fn s(v: &str) -> Value {
+    Value::String(v.to_owned())
+}
+
+fn dict(pairs: Vec<(&str, Value)>) -> Value {
+    let mut d = Dictionary::new();
+    for (k, v) in pairs {
+        d.insert(k.to_owned(), v);
+    }
+    Value::Dictionary(d)
+}
+
+fn app(id: &str) -> Value {
+    dict(vec![
+        ("bundleIdentifier", s(id)),
+        ("displayIdentifier", s(id)),
+    ])
+}
+
+/// A read of `[dock, page, ...]`, sent as a binary plist like a phone's.
+fn read_of(pages: Vec<Vec<Value>>) -> Read {
+    let mut lists = vec![Value::Array(vec![])];
+    lists.extend(pages.into_iter().map(Value::Array));
+    let mut out = Vec::new();
+    Value::Array(lists).to_writer_binary(&mut out).unwrap();
+    let reply = RawReply::parse(Bytes::from(out)).unwrap();
+    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    Read { reply, session }
+}
+
+/// A sim phone with these User apps installed and nothing on the screen.
+fn phone_with(apps: &[&str], quirks: Quirks) -> SimDevice {
+    let mut state = SbState::empty();
+    for id in apps {
+        state.install(App::user(id, "Fake"));
+    }
+    SimDevice::new(state, quirks)
+}
+
+fn frame(state: &Value) -> Bytes {
+    tidy_core::frame_set_icon_state(state, tidy_core::PlistFormat::Xml).unwrap()
+}
+
+fn violations(src: &Read, inv: &tidy_core::Inventory) -> Vec<Violation> {
+    plan(src, inv, src.layout(), WireFlags::default())
+        .err()
+        .map(tidy_core::Rejection::into_violations)
+        .unwrap_or_default()
+}
+
+// ---- 1: an opaque item never carries a key the phone rewrites ----------------------------------
+
+fn member(u: &str) -> Value {
+    dict(vec![("uniqueIdentifier", s(u))])
+}
+
+/// A widget-like item core cannot model (`elementType: futureSingle`), with `extra` keys.
+fn future(extra: Vec<(&str, Value)>) -> Value {
+    let mut pairs = vec![
+        (
+            "displayIdentifier",
+            s("6F1C0000-0000-4000-8000-0000000000F1"),
+        ),
+        ("elementType", s("futureSingle")),
+        ("gridSize", s("small")),
+    ];
+    pairs.extend(extra);
+    dict(pairs)
+}
+
+/// The first widget-like item of page 1 after the sim took `[[], [item], [x.one]]` as a write.
+fn written_back(item: &Value, quirks: Quirks) -> Dictionary {
+    let mut dev = phone_with(&["x.one"], quirks);
+    let state = Value::Array(vec![
+        Value::Array(vec![]),
+        Value::Array(vec![item.clone()]),
+        Value::Array(vec![app("x.one")]),
+    ]);
+    assert!(matches!(
+        dev.set_icon_state(&frame(&state)).outcome,
+        SetOutcome::Applied(_)
+    ));
+    let back = Value::from_reader(std::io::Cursor::new(dev.get_icon_state())).unwrap();
+    back.as_array().unwrap()[1].as_array().unwrap()[0]
+        .as_dictionary()
+        .unwrap()
+        .clone()
+}
+
+/// Finding 1a: a lone `futureSingle` item with `uniqueIdentifier` = selection passed, and every
+/// profile read it back without `uniqueIdentifier`, with no note. It is refused now.
+#[test]
+fn r5_f1a_an_opaque_single_with_a_settings_id_is_refused() {
+    let item = future(vec![
+        ("uniqueIdentifier", s("x.cfg")),
+        ("userSelectedElementIdentifier", s("x.cfg")),
+    ]);
+    for (name, quirks) in Quirks::profiles() {
+        let back = written_back(&item, quirks);
+        assert_ne!(Some(&back), item.as_dictionary(), "{name}: the hazard");
+    }
+    let src = read_of(vec![vec![item], vec![app("x.one")]]);
+    let dev = phone_with(&["x.one"], Quirks::ios27_2());
+    let v = violations(&src, &inventory(&dev));
+    assert!(
+        v.iter().any(|x| matches!(
+            x,
+            Violation::NotKept {
+                rule: KeepRule::OpaqueRewritten,
+                ..
+            }
+        )),
+        "{v:?}"
+    );
+}
+
+/// Finding 1b: a lone opaque stack with a selection passed, and both 27.x profiles dropped the
+/// selection with no warning (a modeled stack gets `StackSelectionMayReset`). It is refused now.
+#[test]
+fn r5_f1b_an_opaque_stack_with_a_selection_is_refused() {
+    let item = future(vec![
+        (
+            "elements",
+            Value::Array(vec![member("x.e1"), member("x.e2")]),
+        ),
+        ("userSelectedElementIdentifier", s("x.e1")),
+    ]);
+    let back = written_back(&item, Quirks::ios27_2());
+    assert!(
+        !back.contains_key("userSelectedElementIdentifier"),
+        "the hazard"
+    );
+    let src = read_of(vec![vec![item], vec![app("x.one")]]);
+    let dev = phone_with(&["x.one"], Quirks::ios27_2());
+    let v = violations(&src, &inventory(&dev));
+    assert!(
+        v.iter().any(|x| matches!(
+            x,
+            Violation::NotKept {
+                rule: KeepRule::OpaqueRewritten,
+                ..
+            }
+        )),
+        "{v:?}"
+    );
+}
+
+/// The keys of `a` and `b` whose values differ, or that only one of them has.
+fn changed_keys(a: &Dictionary, b: &Dictionary) -> BTreeSet<String> {
+    a.keys()
+        .chain(b.keys())
+        .filter(|k| a.get(k.as_str()) != b.get(k.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Finding 1, the table: core's list of rewritten keys is the sim's. Every widget-like shape
+/// the sim knows (single, stack, `iconType: custom`, an unknown `elementType`), with each
+/// combination of the settings keys and keys the sim does not know, goes through a write on
+/// every profile. Every key that reads back changed is in [`WIDGET_KEYS_REWRITTEN`].
+#[test]
+fn r5_f1_the_sim_rewrites_only_the_keys_core_lists() {
+    let shapes: Vec<Vec<(&str, Value)>> = vec![
+        vec![("elementType", s("widget"))],
+        vec![("elementType", s("futureSingle"))],
+        vec![("elementType", s("appPredictions"))],
+        vec![("iconType", s("custom"))],
+        vec![
+            ("elementType", s("widget")),
+            (
+                "elements",
+                Value::Array(vec![member("x.e1"), member("x.e2")]),
+            ),
+        ],
+        vec![
+            ("elementType", s("futureStack")),
+            (
+                "elements",
+                Value::Array(vec![member("x.e1"), member("x.e2")]),
+            ),
+        ],
+    ];
+    let settings: Vec<Vec<(&str, Value)>> = vec![
+        vec![],
+        vec![("uniqueIdentifier", s("x.e1"))],
+        vec![("userSelectedElementIdentifier", s("x.e1"))],
+        vec![
+            ("uniqueIdentifier", s("x.e1")),
+            ("userSelectedElementIdentifier", s("x.e1")),
+        ],
+        vec![
+            ("uniqueIdentifier", s("x.cfg")),
+            ("userSelectedElementIdentifier", s("x.e2")),
+        ],
+    ];
+    let mut seen_rewrite = BTreeSet::new();
+    for shape in &shapes {
+        for keys in &settings {
+            let mut pairs = vec![
+                (
+                    "displayIdentifier",
+                    s("6F1C0000-0000-4000-8000-0000000000F2"),
+                ),
+                ("gridSize", s("small")),
+                ("x-unknown", s("kept")),
+                ("x-number", Value::Integer(7.into())),
+            ];
+            pairs.extend(shape.iter().cloned());
+            pairs.extend(keys.iter().cloned());
+            let item = dict(pairs);
+            for (name, quirks) in Quirks::profiles() {
+                let back = written_back(&item, quirks);
+                let changed = changed_keys(item.as_dictionary().unwrap(), &back);
+                for k in &changed {
+                    assert!(
+                        WIDGET_KEYS_REWRITTEN.contains(&k.as_str()),
+                        "{name}: the sim rewrote `{k}` of {item:?}"
+                    );
+                }
+                seen_rewrite.extend(changed);
+            }
+        }
+    }
+    // Each listed key is one the sim does rewrite: the table is not wider than the evidence.
+    let listed: BTreeSet<String> = WIDGET_KEYS_REWRITTEN.map(str::to_owned).into();
+    assert_eq!(seen_rewrite, listed);
+}

@@ -32,7 +32,7 @@ use plist::{Dictionary, Value};
 use crate::decode::{DecodeNote, Prev, decode_value};
 use crate::id::{Cell, DisplayId, ItemId, KeyAlloc};
 use crate::inventory::{InstalledApp, Inventory};
-use crate::item::{DockTile, Folder, Icon, Tile, raw_footing};
+use crate::item::{DockTile, Folder, Icon, Tile, opaque_and_rewritten, raw_footing};
 use crate::layout::{Grid, Layout, Page, Pins, ReadOnly};
 use crate::payload::{KeepRule, PageUuid, SelfCheckError, wire_icon, wire_widget};
 use crate::place::{Footing, place_page, placement_provable};
@@ -603,6 +603,12 @@ fn unkept<T>(rule: KeepRule, id: Option<&str>) -> Result<T, Unkept<'_>> {
 ///   or a single widget's `uniqueIdentifier`) is used twice in the state. An item with only another
 ///   widget signal (`iconType: widget`, `gridSize`, an `elements` value that is not a list) is
 ///   refused: the sim takes it for an icon, tidy for a widget, so its size is not known.
+///   SpringBoard rewrites the settings keys of every widget-like item
+///   ([`WIDGET_KEYS_REWRITTEN`](crate::item::WIDGET_KEYS_REWRITTEN)). Tidy expects that only on
+///   a widget it models; an item it cannot model (an `Opaque`, such as `elementType:
+///   futureSingle`) goes out as read and must read back as read, so one that carries any of
+///   those keys is refused (`OpaqueRewritten`). The sim drops its `uniqueIdentifier`, or a
+///   stack's selection on 27.x, with no note.
 /// - **K7** No page is empty (P17), there are at most [`Grid::page_cap`] pages (P15: never
 ///   more than [`DEVICE_MAX_PAGES`](crate::layout::DEVICE_MAX_PAGES), whatever the grid says)
 ///   and at most `dock_slots` dock items (P16).
@@ -619,7 +625,7 @@ fn unkept<T>(rule: KeepRule, id: Option<&str>) -> Result<T, Unkept<'_>> {
 ///   second; a phone rounds to its `f64`. The `iconModDate` of a modeled icon goes out as a
 ///   whole second (P33); any other date goes out as read and must pass on its own.
 ///
-/// One readback change is tolerated, not refused: SpringBoard may drop a stack's
+/// One readback change is tolerated, not refused: SpringBoard may drop a modeled stack's
 /// `userSelectedElementIdentifier` (P14, the sim's `StackSelectionReset` on 27.x). It changes
 /// which element of the stack shows, an ephemeral choice, not the items, their ids, their
 /// cells or any key the layout holds, so tidy keeps sending stacks with a selection and warns
@@ -744,6 +750,9 @@ impl Keep<'_> {
                 && self.inv.get(id).is_some_and(InstalledApp::is_home_eligible)
             {
                 return unkept(KeepRule::IdKind, Some(id));
+            }
+            if opaque_and_rewritten(d) {
+                return unkept(KeepRule::OpaqueRewritten, id);
             }
             return widget_ids(d, id, seen);
         }
@@ -1238,6 +1247,40 @@ mod tests {
         for good in [stack(s("e2")), widget(&[])] {
             assert_eq!(rule(&[], &[vec![good.clone()]]), None, "{good:?}");
         }
+    }
+
+    /// Round 5: an item tidy cannot model goes out as read, so it may not carry a key the phone
+    /// rewrites on a widget-like item. The same keys on a modeled widget pass.
+    #[test]
+    fn k6_an_opaque_item_with_a_key_the_phone_rewrites() {
+        let member = |u: &str| d(&[("uniqueIdentifier", s(u))]);
+        let future = |extra: &[(&str, Value)]| {
+            let mut pairs = vec![
+                ("displayIdentifier", s("x.future")),
+                ("elementType", s("futureSingle")),
+                ("gridSize", s("small")),
+            ];
+            pairs.extend(extra.iter().cloned());
+            d(&pairs)
+        };
+        let both = [
+            ("uniqueIdentifier", s("x.cfg")),
+            ("userSelectedElementIdentifier", s("x.cfg")),
+        ];
+        let stack = [
+            ("elements", list(vec![member("x.e1"), member("x.e2")])),
+            ("userSelectedElementIdentifier", s("x.e1")),
+        ];
+        for bad in [future(&both), future(&stack), future(&both[..1])] {
+            assert_eq!(
+                rule(&[], &[vec![bad.clone()]]),
+                Some(KeepRule::OpaqueRewritten),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(rule(&[], &[vec![future(&[])]]), None);
+        assert_eq!(rule(&[], &[vec![widget(&both)]]), None);
+        assert_eq!(rule(&[], &[vec![widget(&stack)]]), None);
     }
 
     /// Round 4: an id names one kind of item. The walk sorts ids by kind, and only icons cover

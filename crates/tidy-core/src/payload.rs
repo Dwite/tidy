@@ -194,6 +194,11 @@ pub enum KeepRule {
     /// selection names no settings id of the item, or a settings id is used twice.
     #[error("a widget has a missing, malformed or repeated id")]
     WidgetId,
+    /// K6: an item core cannot model (`Opaque`) carries a key SpringBoard rewrites on a
+    /// widget-like item ([`WIDGET_KEYS_REWRITTEN`](crate::item::WIDGET_KEYS_REWRITTEN)). It
+    /// would read back without it, or with another value.
+    #[error("an item tidy cannot model carries a key the phone rewrites")]
+    OpaqueRewritten,
     /// K7: a page is empty, or the dock or the page count is over the cap (P15 to P17).
     #[error("a page is empty, or the dock or the page count is over the cap")]
     PageShape,

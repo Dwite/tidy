@@ -380,6 +380,22 @@ impl Tile {
     }
 }
 
+/// The keys SpringBoard rewrites on a widget-like item. It keeps a single widget's settings id
+/// and a stack's chosen element apart from the item and gives them back as
+/// `userSelectedElementIdentifier` only (P12), or not at all (P14). Core expects the rewrite on a
+/// widget it models ([`Widget`]); an item it cannot model ([`Opaque`]) must come back as read, so
+/// one that carries any of these keys is refused (K6, `KeepRule::OpaqueRewritten`). The list is
+/// the fake SpringBoard's (`tidy-sim` `apply.rs`, `parse_widget`); a test checks that the sim
+/// rewrites no other key.
+pub const WIDGET_KEYS_REWRITTEN: [&str; 2] = ["uniqueIdentifier", "userSelectedElementIdentifier"];
+
+/// True if core cannot model `d` (see [`Opaque`]) and the phone rewrites one of its keys
+/// ([`WIDGET_KEYS_REWRITTEN`]).
+pub(crate) fn opaque_and_rewritten(d: &plist::Dictionary) -> bool {
+    WIDGET_KEYS_REWRITTEN.iter().any(|k| d.contains_key(k))
+        && matches!(classify(&RawDict::new(d.clone())), Class::Opaque { .. })
+}
+
 /// How an item dictionary classifies (spec §3.1). No ids yet, no recursion into folders.
 #[derive(Debug)]
 pub(crate) enum Class {
