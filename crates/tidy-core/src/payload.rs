@@ -637,20 +637,26 @@ impl Encoder<'_> {
     /// keys `wire_folder` adds are charged before it builds the folder.
     fn folder(&mut self, f: &Folder, depth: usize) -> Result<Value, PayloadError> {
         let rest = f.rest().as_dictionary();
-        self.budget.charge_dict(rest, depth)?;
         let custom = match f.name() {
             FolderName::Custom(s) => Some(&**s),
             FolderName::Default { .. } => None,
         };
+        // A name of the model replaces a `displayName` the read had (a Boolean, say): the name
+        // is charged, not the value it replaces.
+        let renamed = custom.is_some().then_some("displayName");
+        self.budget.charge_dict_without(rest, depth, renamed)?;
         for (key, value) in [
             ("iconLists", None),
             ("listType", Some("folder")),
             ("displayName", custom),
         ] {
-            if rest.contains_key(key) || key == "displayName" && custom.is_none() {
+            let had = rest.contains_key(key);
+            if had && Some(key) != renamed || key == "displayName" && custom.is_none() {
                 continue;
             }
-            self.budget.text(key)?;
+            if !had {
+                self.budget.text(key)?;
+            }
             // `iconLists` is charged below, item by item.
             if let Some(v) = value {
                 self.budget.text(v)?;

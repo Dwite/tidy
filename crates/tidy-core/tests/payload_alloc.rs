@@ -121,3 +121,71 @@ fn r4_f6_pin_metadata_is_charged_before_it_is_built() {
     // The item itself is copied once it is charged: 12 MiB. The pin key is not.
     assert!(bytes < 15 * MIB, "build_payload allocated {bytes} bytes");
 }
+
+/// A folder whose read gave `displayName` as a Boolean, so the name is not the model's.
+fn boolean_named_folder() -> Value {
+    dict(vec![
+        ("displayName", Value::Boolean(true)),
+        (
+            "iconLists",
+            Value::Array(vec![Value::Array(vec![dict(vec![
+                ("bundleIdentifier", s("x.child")),
+                ("displayIdentifier", s("x.child")),
+            ])])]),
+        ),
+        ("listType", s("folder")),
+    ])
+}
+
+fn renamed(src: &Read, name: &str) -> tidy_core::Layout {
+    let tidy_core::Tile::Folder(f) = src.layout().pages()[0].tiles().last().unwrap() else {
+        panic!("the folder is last on page 1");
+    };
+    src.layout().rename_folder(f.key(), name).unwrap()
+}
+
+/// Round 5, finding 4, the encoder: a renamed folder whose read had a Boolean `displayName`.
+/// The name replaces that key, and on a8304c3 only the Boolean was charged: the 15 MiB name was
+/// copied into the folder, then the request was refused. A 2 MiB app before it brings the
+/// request over the limit at the name, before the copy.
+#[test]
+fn r5_f4_a_replacement_folder_name_is_charged_before_the_copy() {
+    let _one = one_at_a_time();
+    let big = dict(vec![
+        ("bundleIdentifier", s("x.big")),
+        ("displayIdentifier", s("x.big")),
+        ("x-note", s(&"n".repeat(2 * MIB))),
+    ]);
+    let src = read_of(vec![vec![big, boolean_named_folder()]]);
+    let dev = phone_with(&["x.big", "x.child"]);
+    let inv = inventory(&dev);
+    let target = renamed(&src, &"f".repeat(15 * MIB));
+    let v = plan(&src, &inv, &target, WireFlags::default()).unwrap();
+    let (r, bytes) = allocated_by(|| build_payload(&v, &inv, &mut uuids()));
+    assert_eq!(
+        r.unwrap_err(),
+        PayloadError::Frame(FrameError::OverLimit { max: 16 * MIB })
+    );
+    // The 2 MiB app is copied once it is charged. The name is not.
+    assert!(bytes < 6 * MIB, "build_payload allocated {bytes} bytes");
+}
+
+/// Round 5, finding 4, validation: a folder renamed to a name over the write limit is refused
+/// before validation builds the folder in its wire form. On a8304c3 validation copied the 17 MiB
+/// name, and `build_payload` refused it only later.
+#[test]
+fn r5_f4_validation_refuses_a_folder_name_over_the_limit_before_the_copy() {
+    let _one = one_at_a_time();
+    let src = read_of(vec![vec![boolean_named_folder()]]);
+    let dev = phone_with(&["x.child"]);
+    let inv = inventory(&dev);
+    let target = renamed(&src, &"f".repeat(17 * MIB));
+    let (r, bytes) = allocated_by(|| plan(&src, &inv, &target, WireFlags::default()));
+    let v = r.unwrap_err().into_violations();
+    assert!(
+        v.iter()
+            .any(|x| matches!(x, tidy_core::Violation::OverWriteLimit(_))),
+        "{v:?}"
+    );
+    assert!(bytes < 2 * MIB, "validation allocated {bytes} bytes");
+}

@@ -312,9 +312,22 @@ impl Budget {
 
     /// [`Budget::charge`] for a dictionary not wrapped in a [`Value`].
     pub(crate) fn charge_dict(&mut self, d: &Dictionary, depth: usize) -> Result<(), FrameError> {
+        self.charge_dict_without(d, depth, None)
+    }
+
+    /// [`Budget::charge_dict`] without the value of key `replaced`, which goes out with another
+    /// value that the caller charges. The key itself is charged.
+    pub(crate) fn charge_dict_without(
+        &mut self,
+        d: &Dictionary,
+        depth: usize,
+        replaced: Option<&str>,
+    ) -> Result<(), FrameError> {
         self.add(dict_cost(d))?;
         self.nest(depth)?;
-        d.values().try_for_each(|v| self.charge(v, depth + 1))
+        d.iter()
+            .filter(|(k, _)| Some(k.as_str()) != replaced)
+            .try_for_each(|(_, v)| self.charge(v, depth + 1))
     }
 
     /// An empty array or dictionary at `depth`: its start and end. Its items and keys are

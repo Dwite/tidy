@@ -23,7 +23,9 @@ use plist::{Dictionary, Value};
 use crate::device::Udid;
 use crate::id::{Cell, DisplayId, FolderKey, ItemId, PageKey};
 use crate::inventory::{InstalledApp, Inventory, InventoryStamp};
-use crate::item::{DockTile, Folder, Icon, IconKind, Tile, WidgetBody, icon_display_id};
+use crate::item::{
+    DockTile, Folder, FolderName, Icon, IconKind, Tile, WidgetBody, icon_display_id,
+};
 use crate::layout::{Grid, GridSource, Layout, Page, Pins, ReadOnly};
 use crate::payload::{KeepRule, wire_folder, wire_icon, wire_widget};
 use crate::place::{Footing, Rule, cells_by, place_page, placement_provable};
@@ -31,7 +33,7 @@ use crate::raw::{RawDict, RawReply};
 use crate::selfcheck::{Keep, Seen, Site, Unkept, is_folder, is_widget_like, repeated_ids};
 use crate::session::Session;
 use crate::untrusted::shown;
-use crate::wire::{IgnoredHidden, StateForm, WebItemRemoval, WireFlags};
+use crate::wire::{Budget, IgnoredHidden, StateForm, WebItemRemoval, WireFlags, WriteLimits};
 
 /// The read a plan was made from: the bytes of one reply and their decode, bound together.
 ///
@@ -177,6 +179,9 @@ pub enum Violation {
     /// Whether SpringBoard then puts them on a page is not known (C1, OQ5), so the write is
     /// refused: every installed app must be on the screen or in `ignored`.
     HiddenAppsUnlisted(usize),
+    /// One item alone is over the write limit ([`WriteLimits`]): a folder renamed to a name
+    /// longer than a request can be.
+    OverWriteLimit(ItemId),
 }
 
 fn item_text(id: &ItemId, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -254,6 +259,10 @@ impl fmt::Display for Violation {
                 f.write_str("unmodeled item ")?;
                 item_text(id, f)?;
                 f.write_str(" must stay where it is")
+            }
+            Self::OverWriteLimit(id) => {
+                item_text(id, f)?;
+                f.write_str(" is over the write limit")
             }
             Self::HiddenAppsUnlisted(n) => write!(
                 f,
@@ -961,7 +970,11 @@ impl<'a> Validator<'a> {
                     (&built, i.id.clone())
                 }
                 DockTile::Folder(fo) => {
-                    built = self.wire_folder(fo);
+                    let Some(b) = self.wire_folder(fo) else {
+                        f.violations.push(Violation::OverWriteLimit(fo.id()));
+                        continue;
+                    };
+                    built = b;
                     (&built, fo.id())
                 }
             };
@@ -980,7 +993,13 @@ impl<'a> Validator<'a> {
         }
     }
 
-    fn wire_folder(&self, fo: &Folder) -> Dictionary {
+    /// The folder as it goes out, or `None` when its name alone is over the write limit. The
+    /// name is charged before the folder is built, as the encoder does: a rename can make it
+    /// any size.
+    fn wire_folder(&self, fo: &Folder) -> Option<Dictionary> {
+        if let FolderName::Custom(name) = fo.name() {
+            Budget::new(&WriteLimits::default()).text(name).ok()?;
+        }
         let precision = self.cx.flags.date_precision;
         let lists = fo
             .pages()
@@ -993,7 +1012,7 @@ impl<'a> Validator<'a> {
                 )
             })
             .collect();
-        wire_folder(fo, Value::Array(lists))
+        Some(wire_folder(fo, Value::Array(lists)))
     }
 
     /// The [`Keep`] rules on a tile of an unlocked page, in the form it goes out in.
@@ -1010,7 +1029,11 @@ impl<'a> Validator<'a> {
                 &built
             }
             Tile::Folder(fo) => {
-                built = self.wire_folder(fo);
+                let Some(b) = self.wire_folder(fo) else {
+                    f.violations.push(Violation::OverWriteLimit(fo.id()));
+                    return;
+                };
+                built = b;
                 &built
             }
         };
