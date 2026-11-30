@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tidy-app", "crates/tidy-core", "crates/tidy-sim"]
+members = ["crates/tidy-app", "crates/tidy-core", "crates/tidy-device", "crates/tidy-sim"]
 exclude = ["spikes", "fuzz"]
 
 [workspace.package]
@@ -14,6 +14,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f5
 serde_json = "1"
 bytes = "1"
 thiserror = "2"
+tokio = { version = "1", default-features = false }
 proptest = "1"
 criterion = { version = "0.8", default-features = false }
 # `stream` (event reader) is gated behind the unstable feature in plist 1.10.5. tidy-core needs it to

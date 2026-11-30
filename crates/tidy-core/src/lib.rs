@@ -2,7 +2,7 @@
 //!
 //! PR 1 holds ids, the raw reply wrapper, item classification and lenient decode. PR 2 adds
 //! footprints, placement, the checked `Layout::new`, edit ops, undo and the editing
-//! `Session`, which owns the only key allocator.
+//! `Session`, which owns the only key allocator. PR 8 adds the read-only device port.
 
 // These pedantic lints would force an attribute or a doc section on nearly every public item.
 #![allow(
@@ -13,6 +13,7 @@
 )]
 
 pub mod decode;
+pub mod device;
 pub mod edit;
 mod history;
 pub mod id;
@@ -27,6 +28,10 @@ mod session;
 mod testkit;
 
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope};
+pub use device::{
+    BadUdid, Detail, Device, DeviceError, DeviceInfo, InventoryFault, Op, RawInventory, RawMetrics,
+    Transport, Udid,
+};
 pub use edit::{Container, ContainerKind, EditError, Place};
 pub use history::UNDO_DEPTH;
 pub use id::{
