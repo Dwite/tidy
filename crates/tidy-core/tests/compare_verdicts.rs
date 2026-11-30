@@ -10,12 +10,20 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use plist::Value;
 use tidy_core::{
-    AddedApps, BundleId, DisplayId, Mismatch, PitfallHint, ReadbackPolicy, Site, Tolerance,
-    Unverifiable, Verdict, WriteFacts, canon, compare, fingerprint,
+    AddedApps, BundleId, DecodeError, DisplayId, Grid, ItemId, Mismatch, PageKey, PitfallHint,
+    ReadbackPolicy, Session, Site, Tolerance, Unverifiable, Verdict, WriteFacts, canon, compare,
+    fingerprint,
 };
 
-use common::xml::{It, Spec, app, apps, clip, folder, off, stack, web_app, widget, widget_with};
+use common::xml::{
+    It, Spec, app, apps, clip, dict, folder, off, raw, s, stack, value, web_app, widget,
+    widget_with,
+};
 
 fn bid(n: &str) -> BundleId {
     BundleId::parse(&format!("com.example.{n}")).unwrap()
@@ -61,6 +69,18 @@ fn tolerated(v: &Verdict) -> &[Tolerance] {
     }
 }
 
+/// The tolerances and the unverifiable properties of a `Match`.
+fn matched(v: &Verdict) -> (Vec<Tolerance>, Vec<Unverifiable>) {
+    match v {
+        Verdict::Match {
+            tolerated,
+            unverified,
+            ..
+        } => (tolerated.clone(), unverified.clone()),
+        other => panic!("expected a match, got {other:?}"),
+    }
+}
+
 fn mismatches(v: &Verdict) -> &[Mismatch] {
     match v {
         Verdict::Mismatch(m) => m,
@@ -99,13 +119,7 @@ fn none() -> WriteFacts {
 #[test]
 fn exact_read_is_a_match_with_no_tolerance() {
     let v = run(&expect(), &expect(), &before(), &none());
-    assert_eq!(
-        v,
-        Verdict::Match {
-            tolerated: vec![],
-            unverified: vec![Unverifiable::HiddenPages],
-        }
-    );
+    assert_eq!(matched(&v), (vec![], vec![Unverifiable::HiddenPages]));
 }
 
 #[test]
@@ -231,11 +245,11 @@ fn tolerance_counts_when_before_is_outside_it() {
     r.pages[0].push(clip("c9"));
     let v = run(&r, &expect(), &before(), &none());
     assert_eq!(
-        v,
-        Verdict::Match {
-            tolerated: vec![Tolerance::WebClipsAdded(vec![did("clip.c9")])],
-            unverified: vec![Unverifiable::HiddenPages],
-        }
+        matched(&v),
+        (
+            vec![Tolerance::WebClipsAdded(vec![did("clip.c9")])],
+            vec![Unverifiable::HiddenPages]
+        )
     );
 }
 
@@ -282,14 +296,14 @@ fn widgets_may_sit_elsewhere_on_their_page() {
     ]);
     let v = run(&r, &reflow_expect(), &reflow_before(), &none());
     assert_eq!(
-        v,
-        Verdict::Match {
-            tolerated: vec![Tolerance::WidgetsReflowed {
+        matched(&v),
+        (
+            vec![Tolerance::WidgetsReflowed {
                 page: 0,
                 ids: vec![did("widget.w1"), did("widget.w2")],
             }],
-            unverified: vec![Unverifiable::HiddenPages],
-        }
+            vec![Unverifiable::HiddenPages]
+        )
     );
 }
 
@@ -481,11 +495,11 @@ fn a_stack_selection_is_not_compared_but_is_unverified() {
         vec![app("a2"), app("a1")],
     ]);
     assert_eq!(
-        run(&r, &e, &b, &none()),
-        Verdict::Match {
-            tolerated: vec![],
-            unverified: vec![Unverifiable::HiddenPages, Unverifiable::StackSelection],
-        }
+        matched(&run(&r, &e, &b, &none())),
+        (
+            vec![],
+            vec![Unverifiable::HiddenPages, Unverifiable::StackSelection]
+        )
     );
 }
 
@@ -510,11 +524,11 @@ fn g8_a_unique_stray_clip_on_an_existing_page_is_tolerated() {
     let r = clip_read(|r| r.pages[0].push(clip("c9")));
     let v = run(&r, &clip_expect(), &clip_before(), &none());
     assert_eq!(
-        v,
-        Verdict::Match {
-            tolerated: vec![Tolerance::WebClipsAdded(vec![did("clip.c9")])],
-            unverified: vec![Unverifiable::HiddenPages],
-        }
+        matched(&v),
+        (
+            vec![Tolerance::WebClipsAdded(vec![did("clip.c9")])],
+            vec![Unverifiable::HiddenPages]
+        )
     );
 }
 
@@ -639,11 +653,11 @@ fn c7_an_app_unknown_to_the_inventory_is_tolerated() {
     let f = facts(&["lib1"], &["a1", "a2", "a3", "a4", "lib1"]);
     let v = installed(&with_extra(app("new1")), &f, ReadbackPolicy::default());
     assert_eq!(
-        v,
-        Verdict::Match {
-            tolerated: vec![Tolerance::AppInstalledDuringWrite(vec![bid("new1")])],
-            unverified: vec![Unverifiable::HiddenPages],
-        }
+        matched(&v),
+        (
+            vec![Tolerance::AppInstalledDuringWrite(vec![bid("new1")])],
+            vec![Unverifiable::HiddenPages]
+        )
     );
 }
 
@@ -921,11 +935,8 @@ fn hint_gaps_closed_on_a_pinned_page() {
         &ReadbackPolicy::default(),
     );
     assert_eq!(
-        v,
-        Verdict::Match {
-            tolerated: vec![],
-            unverified: vec![Unverifiable::Pins, Unverifiable::HiddenPages],
-        }
+        matched(&v),
+        (vec![], vec![Unverifiable::Pins, Unverifiable::HiddenPages])
     );
 
     // Gaps closed: the phone lists a1 first.
@@ -961,4 +972,296 @@ fn canon_ignores_everything_a_write_changes() {
         fingerprint(&canon(&a)),
         fingerprint(&canon(&before().layout()))
     );
+}
+
+// ---- review fixes: what canonical equality must not hide ----------------------------------
+
+fn id_spec(w: It) -> Spec {
+    spec(vec![vec![app("a1"), w], vec![app("p1"), app("a2")]])
+}
+
+#[test]
+fn two_different_selections_without_unique_ids_fail() {
+    // RJ: with no `uniqueIdentifier`, the selection is the id. `u1` and `u2` are two widgets.
+    let e = id_spec(widget_with("w1", "small", None, Some("u1")));
+    let r = id_spec(widget_with("w1", "small", None, Some("u2")));
+    assert_ne!(canon(&r.layout()), canon(&e.layout()));
+    let v = run(&r, &e, &id_before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn a_single_widget_is_not_an_empty_stack() {
+    let single = widget("w1", "small");
+    let Value::Dictionary(mut d) = value(&single) else {
+        unreachable!()
+    };
+    d.insert("elements".to_owned(), Value::Array(vec![]));
+    let empty_stack = raw(Value::Dictionary(d));
+    let (s, st) = (id_spec(single), id_spec(empty_stack));
+    assert_ne!(canon(&s.layout()), canon(&st.layout()));
+    assert_eq!(
+        mismatches(&run(&st, &s, &id_before(), &none()))[0].at,
+        Site::Page(0)
+    );
+    assert_eq!(
+        mismatches(&run(&s, &st, &id_before(), &none()))[0].at,
+        Site::Page(0)
+    );
+}
+
+#[test]
+fn g8_fails_when_one_copy_of_a_duplicated_clip_returns() {
+    // `before` held two copies of `c9`, so both read as anonymous items. The target dropped both.
+    // One copy back is P10, not a new clip.
+    let mut b = clip_before();
+    b.pages[0].push(clip("c9"));
+    b.pages[0].push(clip("c9"));
+    let r = clip_read(|r| r.pages[0].push(clip("c9")));
+    let v = run(&r, &clip_expect(), &b, &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+    assert_eq!(hints(&v), vec![PitfallHint::WebItemReturned]);
+}
+
+#[test]
+fn c7_fails_when_one_copy_of_a_duplicated_app_returns() {
+    let mut b = clip_before();
+    b.pages[0].push(app("n1"));
+    b.pages[0].push(app("n1"));
+    let r = clip_read(|r| r.pages[0].push(app("n1")));
+    let v = run(&r, &clip_expect(), &b, &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+fn folder_of(children: Vec<Value>) -> It {
+    raw(dict(vec![
+        ("displayName", s("F")),
+        ("listType", s("folder")),
+        ("iconLists", Value::Array(vec![Value::Array(children)])),
+    ]))
+}
+
+fn app_v(n: &str) -> Value {
+    value(&app(n))
+}
+
+#[test]
+fn an_entry_decode_drops_is_still_compared() {
+    let junk = || Value::String("junk".to_owned());
+    // An extra bare string in a folder.
+    let mut r = expect();
+    r.pages[1][2] = folder_of(vec![app_v("f1"), app_v("f2"), junk()]);
+    let v = run(&r, &expect(), &before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(1));
+    // On a page.
+    let mut r = expect();
+    r.pages[0].push(raw(junk()));
+    let v = run(&r, &expect(), &before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+    // In the dock.
+    let mut r = expect();
+    r.dock.push(raw(junk()));
+    let v = run(&r, &expect(), &before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Dock);
+    // An empty folder page.
+    let mut r = expect();
+    r.pages[1][2] = raw(dict(vec![
+        ("displayName", s("F")),
+        ("listType", s("folder")),
+        (
+            "iconLists",
+            Value::Array(vec![
+                Value::Array(vec![app_v("f1"), app_v("f2")]),
+                Value::Array(vec![]),
+            ]),
+        ),
+    ]));
+    let v = run(&r, &expect(), &before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(1));
+}
+
+#[test]
+fn a_dropped_entry_the_target_also_has_matches() {
+    // A locked page goes out as the phone sent it, so a read of it holds the same entries.
+    let with_junk = |mut sp: Spec| {
+        sp.pages[1][2] = folder_of(vec![app_v("f1"), app_v("f2"), Value::String("junk".into())]);
+        sp.pages[0].push(raw(Value::String("x".into())));
+        sp
+    };
+    let v = run(
+        &with_junk(expect()),
+        &with_junk(expect()),
+        &with_junk(before()),
+        &none(),
+    );
+    assert!(v.holds_target(), "{v:?}");
+}
+
+fn predictions(size: &str) -> It {
+    raw(dict(vec![
+        ("elementType", s("appPredictions")),
+        ("displayIdentifier", s("opaque.p")),
+        ("gridSize", s(size)),
+    ]))
+}
+
+#[test]
+fn an_opaque_tile_that_changes_size_fails() {
+    let b = spec(vec![
+        vec![predictions("small"), app("a1"), app("a2")],
+        vec![app("p1")],
+    ]);
+    let e = spec(vec![
+        vec![predictions("small"), app("a1")],
+        vec![app("p1"), app("a2")],
+    ]);
+    let r = spec(vec![
+        vec![predictions("medium"), app("a1")],
+        vec![app("p1"), app("a2")],
+    ]);
+    assert_ne!(canon(&r.layout()), canon(&e.layout()));
+    assert_eq!(mismatches(&run(&r, &e, &b, &none()))[0].at, Site::Page(0));
+    assert!(run(&e, &e, &b, &none()).holds_target());
+}
+
+fn unnamed(millis: u64) -> It {
+    let at = SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
+    raw(dict(vec![
+        ("displayName", s("Unnamed")),
+        ("iconModDate", Value::Date(at.into())),
+    ]))
+}
+
+#[test]
+fn dates_do_not_change_an_anonymous_item() {
+    let b = spec(vec![
+        vec![unnamed(1_700_000_000_250), app("a1"), app("a2")],
+        vec![app("p1")],
+    ]);
+    let e = spec(vec![
+        vec![unnamed(1_700_000_000_250), app("a1")],
+        vec![app("p1"), app("a2")],
+    ]);
+    // The phone kept the date to whole seconds, or set a new one.
+    for millis in [1_700_000_000_000, 1_800_000_000_000] {
+        let r = spec(vec![
+            vec![unnamed(millis), app("a1")],
+            vec![app("p1"), app("a2")],
+        ]);
+        assert_eq!(
+            fingerprint(&canon(&r.layout())),
+            fingerprint(&canon(&e.layout()))
+        );
+        assert!(run(&r, &e, &b, &none()).holds_target());
+    }
+}
+
+// ---- review fixes: a match keeps every draft key -------------------------------------------
+
+#[test]
+fn a_tolerated_match_keeps_every_draft_page_key() {
+    let grid = Arc::new(Grid::default());
+    let b = spec(vec![apps(&["a1", "a2", "a3"])]);
+    let (mut session, _) = Session::read(&b.reply(), grid.clone()).unwrap();
+    let a3 = ItemId::Display(did("com.example.a3"));
+    session.move_to_new_page(&a3, 1).unwrap();
+    let draft: Vec<PageKey> = session.layout().pages().iter().map(|p| p.key()).collect();
+
+    // The new page came back with two stray clips: a match, with a tolerance.
+    let r = spec(vec![
+        apps(&["a1", "a2"]),
+        vec![app("a3"), clip("c8"), clip("c9")],
+    ]);
+    let v = compare(
+        &r.layout(),
+        session.layout(),
+        session.base(),
+        &none(),
+        &ReadbackPolicy::default(),
+    );
+    assert_eq!(
+        tolerated(&v),
+        &[Tolerance::WebClipsAdded(vec![
+            did("clip.c8"),
+            did("clip.c9")
+        ])]
+    );
+    session
+        .readback_after_apply(&r.reply(), grid, v.held().unwrap())
+        .unwrap();
+    let read: Vec<PageKey> = session.layout().pages().iter().map(|p| p.key()).collect();
+    assert_eq!(read, draft);
+}
+
+#[test]
+fn a_tolerated_match_keeps_every_draft_folder_key() {
+    let grid = Arc::new(Grid::default());
+    let b = spec(vec![apps(&["a1", "a2", "a3"]), apps(&["p1"])]);
+    let (mut session, _) = Session::read(&b.reply(), grid.clone()).unwrap();
+    let id = |n: &str| ItemId::Display(did(&format!("com.example.{n}")));
+    session.create_folder(&id("a1"), &id("a2"), "F").unwrap();
+    session.move_to_new_page(&id("a3"), 2).unwrap();
+    let folder_key = |s: &Session| match &s.layout().pages()[0].tiles()[0] {
+        tidy_core::Tile::Folder(f) => f.key(),
+        other => panic!("{other:?}"),
+    };
+    let draft_folder = folder_key(&session);
+    let draft: Vec<PageKey> = session.layout().pages().iter().map(|p| p.key()).collect();
+
+    let r = spec(vec![
+        vec![folder("F", &[&["a2", "a1"]]), clip("c9")],
+        apps(&["p1"]),
+        apps(&["a3"]),
+    ]);
+    let v = compare(
+        &r.layout(),
+        session.layout(),
+        session.base(),
+        &none(),
+        &ReadbackPolicy::default(),
+    );
+    assert!(v.holds_target(), "{v:?}");
+    session
+        .readback_after_apply(&r.reply(), grid, v.held().unwrap())
+        .unwrap();
+    assert_eq!(folder_key(&session), draft_folder);
+    let read: Vec<PageKey> = session.layout().pages().iter().map(|p| p.key()).collect();
+    assert_eq!(read, draft);
+}
+
+#[test]
+fn a_proof_works_only_for_its_read_and_its_draft() {
+    let grid = Arc::new(Grid::default());
+    let b = spec(vec![apps(&["a1", "a2", "a3"])]);
+    let (mut session, _) = Session::read(&b.reply(), grid.clone()).unwrap();
+    let a3 = ItemId::Display(did("com.example.a3"));
+    session.move_to_new_page(&a3, 1).unwrap();
+    let r = spec(vec![apps(&["a1", "a2"]), vec![app("a3"), clip("c9")]]);
+    let v = compare(
+        &r.layout(),
+        session.layout(),
+        session.base(),
+        &none(),
+        &ReadbackPolicy::default(),
+    );
+    let held = v.held().unwrap();
+
+    // Another reply.
+    let other = spec(vec![apps(&["a1", "a2"]), vec![app("a3"), clip("c8")]]);
+    let draft = session.layout().clone();
+    assert_eq!(
+        session.readback_after_apply(&other.reply(), grid.clone(), held),
+        Err(DecodeError::NotVerified)
+    );
+    assert_eq!(session.layout(), &draft);
+
+    // Another draft.
+    assert!(session.undo());
+    let undone = session.layout().clone();
+    assert_eq!(
+        session.readback_after_apply(&r.reply(), grid, held),
+        Err(DecodeError::NotVerified)
+    );
+    assert_eq!(session.layout(), &undone);
+    assert!(session.can_redo());
 }

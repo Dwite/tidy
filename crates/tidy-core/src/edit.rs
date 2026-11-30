@@ -971,6 +971,7 @@ mod tests {
                 page(&mut k, vec![icon(1), Tile::Folder(empty)]),
             ],
             None,
+            None,
         );
         assert_eq!(
             l.move_item(&id(10), at(Container::Folder { key, page: 0 }, 0)),
@@ -1131,6 +1132,7 @@ mod tests {
             l.dock_arc().clone(),
             l.pages().to_vec(),
             Some(ReadOnly::UnknownTopLevel),
+            None,
         );
         assert_eq!(
             ro.move_item(&id(1), at(Container::Dock, 0)),

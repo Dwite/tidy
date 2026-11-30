@@ -19,29 +19,36 @@
 //! - Widgets reflowed (P25): on one page, the non-widget items keep their order and the widgets
 //!   are the same multiset.
 //! - Single widget id (P26): a configured single widget with no id on one side matches. Two
-//!   different ids do not. Stacks compare every element id.
+//!   different ids do not, wherever they come from (`uniqueIdentifier`, else the selection).
+//!   Stacks compare every element id.
 //! - A stray web clip (P25, G8) is dropped from the read only when it is unique (its id is a plain
-//!   display id, not an anonymous one), absent from `before` and `expect`, on a page that exists
-//!   in `expect`, and the page count equals the target's. A web clip in the dock or in a folder
-//!   is never tolerated.
+//!   display id, not an anonymous one), absent from `before` and `expect` (also as a copy that
+//!   repeated there and so read as anonymous), on a page that exists in `expect`, and the page
+//!   count equals the target's. A web clip in the dock or in a folder is never tolerated.
 //! - An app installed during the write (C7, narrow): a loose app on a page that is absent from
-//!   `before`, `expect`, the inventory the write used, and its `ignored` list. An app in
-//!   `ignored` always fails: it is the P1/P2 signature. [`AddedApps::Never`] turns this off.
-//!   There is no "any" mode: it would hide P1/P2.
+//!   `before`, `expect` (as for a web clip), the inventory the write used, and its `ignored`
+//!   list. An app in `ignored` always fails: it is the P1/P2 signature. [`AddedApps::Never`]
+//!   turns this off. There is no "any" mode: it would hide P1/P2.
 //! - Offloaded icons (G6): an offloaded icon that was added is never tolerated, because the
 //!   inventory cannot confirm it. If its id is in `ignored` it is the P1/P2 signature as well.
 //!
 //! The dock is exact, the page count is exact after empty pages are dropped (P17), and so is the
-//! order, apart from the tolerances.
+//! order, apart from the tolerances. What decode left out of the model (see [`canon`]) must be
+//! the same on each side, with no tolerance.
+//!
+//! A [`Verdict::Match`] carries a [`TargetHeld`] proof. With it
+//! [`Session::readback_after_apply`](crate::Session::readback_after_apply) gives every page and
+//! folder of the read the key of the draft page or folder it matched.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::canon::{
-    Canon, CanonKey, KindTag, SingleId, canon, non_empty, screen_order, single_widget_id, tile_key,
+    Canon, CanonKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint, non_empty, screen_order,
+    tile_key,
 };
 use crate::id::{BundleId, DisplayId, ItemId};
-use crate::item::{IconKind, Tile, WidgetBody};
+use crate::item::{DockTile, IconKind, Tile, WidgetBody, icon_display_id, widget_display_id};
 use crate::layout::{Layout, Page};
 
 /// What the write sent that the comparator needs. PR 6's `WirePayload` supplies both sets.
@@ -109,10 +116,12 @@ impl ReadbackPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// The phone holds the target, within the listed tolerances. This is the only verdict that
-    /// answers "the phone now holds the target". See [`Verdict::holds_target`].
+    /// answers "the phone now holds the target". See [`Verdict::holds_target`]. `held` is what
+    /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) needs.
     Match {
         tolerated: Vec<Tolerance>,
         unverified: Vec<Unverifiable>,
+        held: TargetHeld,
     },
     /// `read` equals `before`: the write did not land (yet).
     Unchanged,
@@ -128,15 +137,45 @@ pub enum Verdict {
 impl Verdict {
     /// `true` only for [`Verdict::Match`]: the phone now holds the target.
     ///
-    /// This is the gate for [`Session::readback_after_apply`](crate::Session::readback_after_apply),
-    /// which matches page and folder keys against the draft. It is right only when the phone
-    /// holds the draft. `Match` means that (G9 keeps a read that could be `before` out of it). A
-    /// tolerated difference (a stray web clip, reflowed widgets) is listed in `tolerated`, and the
-    /// read still carries the draft's pages and folders, so key matching holds. `Unchanged`,
+    /// `Match` (G9 keeps a read that could be `before` out of it) is the only verdict that lets
+    /// the read take the draft's page and folder keys, through its `held` proof. `Unchanged`,
     /// `Inconclusive` and `Mismatch` do not: the phone may hold `before` or a third state, so
     /// call `Session::reread` for those.
     pub fn holds_target(&self) -> bool {
         matches!(self, Verdict::Match { .. })
+    }
+
+    /// The proof of a [`Verdict::Match`], else `None`.
+    pub fn held(&self) -> Option<&TargetHeld> {
+        match self {
+            Verdict::Match { held, .. } => Some(held),
+            _ => None,
+        }
+    }
+}
+
+/// Proof that [`compare`] matched one read against one target.
+///
+/// In a `Match` the pages and folders of the read correspond to the target's by position: the
+/// page count and the dock are exact, folders keep their order on a page, and a tolerance only
+/// adds icons or moves widgets. A tolerated page can still differ in its members (a stray web
+/// clip), so matching keys by members could give it a new key.
+/// [`Session::readback_after_apply`](crate::Session::readback_after_apply) takes the keys by
+/// position instead, and checks the fingerprints, so the proof works only for this read and
+/// this target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetHeld {
+    read: Fingerprint,
+    target: Fingerprint,
+}
+
+impl TargetHeld {
+    pub(crate) fn read(&self) -> Fingerprint {
+        self.read
+    }
+
+    pub(crate) fn target(&self) -> Fingerprint {
+        self.target
     }
 }
 
@@ -216,13 +255,17 @@ pub fn compare(
     let rc = canon(read);
     let ec = canon(expect);
     let bc = canon(before);
-    let unverified = || unverified(expect);
+    let matched = |tolerated| Verdict::Match {
+        tolerated,
+        unverified: unverified(expect),
+        held: TargetHeld {
+            read: fingerprint(&rc),
+            target: fingerprint(&ec),
+        },
+    };
 
     if rc == ec {
-        return Verdict::Match {
-            tolerated: Vec::new(),
-            unverified: unverified(),
-        };
+        return matched(Vec::new());
     }
     if rc == bc {
         return Verdict::Unchanged;
@@ -234,6 +277,8 @@ pub fn compare(
         ec: &ec,
         expect_ids: ids(&ec),
         before_ids: ids(&bc),
+        expect_sent: sent_ids(expect),
+        before_sent: sent_ids(before),
         used,
         p,
     };
@@ -243,10 +288,7 @@ pub fn compare(
         if cx.match_layouts(before, &bc, false).is_ok() {
             return Verdict::Inconclusive { tolerated };
         }
-        return Verdict::Match {
-            tolerated,
-            unverified: unverified(),
-        };
+        return matched(tolerated);
     }
     Verdict::Mismatch(cx.mismatches(read))
 }
@@ -280,15 +322,43 @@ fn ids(c: &Canon) -> HashSet<ItemId> {
                 CanonKey::Widget { id, .. } => {
                     out.insert(ItemId::Display(id.clone()));
                 }
-                CanonKey::Other { id, .. } => {
+                CanonKey::Other { id, .. } | CanonKey::Opaque { id, .. } => {
                     out.insert(id.clone());
                 }
+                CanonKey::Dropped(_) => {}
             }
         }
     }
     let mut out = HashSet::new();
     walk(c.dock(), &mut out);
     c.pages().iter().for_each(|p| walk(p, &mut out));
+    out
+}
+
+/// The display id each item was sent with, read from its raw dictionary: also for an item that
+/// decode made anonymous because its id repeats. G8 and C7 use it to ask "was this id in
+/// `before` or the target at all", which an anonymous id cannot answer.
+fn sent_ids(l: &Layout) -> HashSet<DisplayId> {
+    let mut out = HashSet::new();
+    let folder = |f: &crate::item::Folder, out: &mut HashSet<DisplayId>| {
+        out.extend(f.icons().filter_map(|i| icon_display_id(i.raw())));
+    };
+    for t in l.dock() {
+        match t {
+            DockTile::Icon(i) => out.extend(icon_display_id(i.raw())),
+            DockTile::Folder(f) => folder(f, &mut out),
+        }
+    }
+    for t in l.pages().iter().flat_map(|p| p.tiles()) {
+        match t {
+            Tile::Icon(i) => out.extend(icon_display_id(i.raw())),
+            Tile::Folder(f) => folder(f, &mut out),
+            Tile::Widget(w) => {
+                out.insert(w.display().clone());
+            }
+            Tile::Opaque(o) => out.extend(widget_display_id(o.raw())),
+        }
+    }
     out
 }
 
@@ -308,8 +378,6 @@ fn folder_names(c: &Canon) -> HashSet<Arc<str>> {
 struct Entry {
     key: CanonKey,
     widget: bool,
-    /// For a single widget: the id it answers to (`uniqueIdentifier`, else the selection).
-    single: Option<SingleId>,
 }
 
 impl Entry {
@@ -317,10 +385,6 @@ impl Entry {
         Self {
             key: tile_key(t),
             widget: matches!(t, Tile::Widget(_)),
-            single: match t {
-                Tile::Widget(w) => single_widget_id(w),
-                _ => None,
-            },
         }
     }
 
@@ -337,31 +401,25 @@ fn relaxed_eq(a: &Entry, b: &Entry) -> bool {
     if a.key == b.key {
         return true;
     }
-    let (Some(x), Some(y)) = (&a.single, &b.single) else {
-        return false;
-    };
-    let same_core = match (&a.key, &b.key) {
+    match (&a.key, &b.key) {
         (
             CanonKey::Widget {
                 id: i1,
                 size: s1,
                 kind: k1,
                 container: c1,
-                elements: e1,
-                ..
+                body: WidgetKey::Single(x),
             },
             CanonKey::Widget {
                 id: i2,
                 size: s2,
                 kind: k2,
                 container: c2,
-                elements: e2,
-                ..
+                body: WidgetKey::Single(y),
             },
-        ) => i1 == i2 && s1 == s2 && k1 == k2 && c1 == c2 && e1 == e2,
+        ) => i1 == i2 && s1 == s2 && k1 == k2 && c1 == c2 && (x.is_none() || y.is_none()),
         _ => false,
-    };
-    same_core && (x.0.is_none() || y.0.is_none() || x == y)
+    }
 }
 
 /// A tolerated stray, found on a read page.
@@ -401,6 +459,9 @@ struct Cx<'a> {
     ec: &'a Canon,
     expect_ids: HashSet<ItemId>,
     before_ids: HashSet<ItemId>,
+    /// See [`sent_ids`].
+    expect_sent: HashSet<DisplayId>,
+    before_sent: HashSet<DisplayId>,
     used: &'a WriteFacts,
     p: &'a ReadbackPolicy,
 }
@@ -428,10 +489,13 @@ impl Cx<'_> {
         let Tile::Icon(icon) = t else {
             return None;
         };
+        // Unique in the read: two copies of one id read as anonymous items.
         let ItemId::Display(d) = icon.id() else {
             return None;
         };
-        if self.expect_ids.contains(icon.id()) || self.before_ids.contains(icon.id()) {
+        // Absent from `before` and the target, under any id: a copy of an item that repeated
+        // there has an anonymous id, but it was sent with this display id.
+        if self.expect_sent.contains(d) || self.before_sent.contains(d) {
             return None;
         }
         match icon.kind() {
@@ -457,6 +521,11 @@ impl Cx<'_> {
         strays: bool,
         found: &mut Found,
     ) -> Result<(), ()> {
+        // What decode left out of the model must be the same (see `canon`).
+        let dropped = |p: &Page| p.unmodeled.as_ref().map(crate::raw::RawDict::content_hash);
+        if dropped(r) != dropped(e) {
+            return Err(());
+        }
         let mut page = Found::default();
         let mut read_entries = Vec::new();
         for t in screen_order(read.grid(), r) {
@@ -581,7 +650,10 @@ impl HintCx<'_, '_> {
         // P10: a web clip or web app the target dropped is back.
         let web_back = act.iter().any(|k| {
             matches!(k, CanonKey::Other { kind: KindTag::WebClip | KindTag::WebApp, id }
-                if !cx.expect_ids.contains(id) && cx.before_ids.contains(id))
+                if !cx.expect_ids.contains(id)
+                    && (cx.before_ids.contains(id)
+                        || matches!(id, ItemId::Display(d)
+                            if cx.before_sent.contains(d) && !cx.expect_sent.contains(d))))
         });
         if web_back {
             return Some(PitfallHint::WebItemReturned);

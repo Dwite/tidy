@@ -174,8 +174,9 @@ impl Session {
         -> Result<(Session, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply
     pub fn reread(&mut self, reply: &RawReply, grid: Arc<Grid>)
         -> Result<Vec<DecodeNote>, DecodeError>;   // prev = base; drops the draft, undo and redo
-    pub fn readback_after_apply(&mut self, reply: &RawReply, grid: Arc<Grid>)
-        -> Result<Vec<DecodeNote>, DecodeError>;   // prev = draft; only after the draft was written
+    pub fn readback_after_apply(&mut self, reply: &RawReply, grid: Arc<Grid>, held: &TargetHeld)
+        -> Result<Vec<DecodeNote>, DecodeError>;   // keys from the draft by position; needs the
+                                                   // proof of a Match of this read and this draft
     pub fn base(&self) -> &Layout;                 // last read
     pub fn layout(&self) -> &Layout;               // draft
 }
@@ -312,16 +313,18 @@ Restore is the same function with `target = decode(backup.reply)`, fresh invento
 ```rust
 pub enum CanonKey {                               // spec §8.1, plus RJ widget-id rule
     Folder { name: Arc<str> /* displayName or "" */, pages: Vec<Vec<CanonKey>> },
-    Widget { id: DisplayId, size: WidgetSize, unique: Option<Arc<str>>, kind: Option<Arc<str>>,
-             container: Option<BundleId>, elements: Vec<ElemKey> },
+    Widget { id: DisplayId, size: WidgetSize, kind: Option<Arc<str>>, container: Option<BundleId>,
+             body: WidgetKey /* Single(unique, else selection) | Stack { unique, elements } */ },
+    Opaque { id: ItemId, footprint: Option<Shape> },
     Other  { kind: KindTag, id: ItemId },
+    Dropped(u128),                                // entries decode left out of the container
 }
 pub fn canon(l: &Layout) -> Canon;                // dock + pages; ignores dates, versions, selection (P14)
 pub fn fingerprint(c: &Canon) -> Fingerprint;     // SHA-256 over a length-prefixed binary encoding (not JSON)
 
 pub fn compare(read: &Layout, expect: &Layout, before: &Layout, used: &WirePayload, p: &ReadbackPolicy) -> Verdict;
 pub enum Verdict {
-    Match { tolerated: Vec<Tolerance>, unverified: Vec<Unverifiable> },
+    Match { tolerated: Vec<Tolerance>, unverified: Vec<Unverifiable>, held: TargetHeld },
     Unchanged,                                    // read == before: the write did not land
     Mismatch(Vec<Mismatch>),
 }

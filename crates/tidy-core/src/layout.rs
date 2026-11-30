@@ -118,9 +118,11 @@ pub struct Page {
     pub(crate) tiles: Vec<Tile>,
     pub(crate) pins: Pins,
     pub(crate) lock: Option<PageLock>,
-    /// The raw items of a decoded page that holds no modeled item (only entries decode drops,
-    /// such as bare strings). A re-read reuses the key of such a page only when these match
-    /// (G5): with no members there is nothing else to match on.
+    /// The entries decode left out of the model on this page, folders included (a bare string,
+    /// an empty or malformed folder page), with where they were. `None` when there are none.
+    /// Such a page is always locked. The canonical form keeps a hash of them, so a readback
+    /// sees a change there. A re-read reuses the key of a page with no modeled item only when
+    /// these match (G5): with no members there is nothing else to match on.
     pub(crate) unmodeled: Option<RawDict>,
 }
 
@@ -211,6 +213,8 @@ pub struct Layout {
     dock: Arc<Vec<DockTile>>,
     pages: Vec<Arc<Page>>,
     read_only: Option<ReadOnly>,
+    /// What decode left out of the dock, as `Page::unmodeled`. Such a layout is read-only.
+    dock_unmodeled: Option<RawDict>,
 }
 
 impl Layout {
@@ -264,6 +268,7 @@ impl Layout {
             dock,
             pages,
             read_only: None,
+            dock_unmodeled: None,
         })
     }
 
@@ -273,13 +278,19 @@ impl Layout {
         dock: Arc<Vec<DockTile>>,
         pages: Vec<Arc<Page>>,
         read_only: Option<ReadOnly>,
+        dock_unmodeled: Option<RawDict>,
     ) -> Self {
         Self {
             grid,
             dock,
             pages,
             read_only,
+            dock_unmodeled,
         }
+    }
+
+    pub(crate) fn dock_unmodeled(&self) -> Option<&RawDict> {
+        self.dock_unmodeled.as_ref()
     }
 
     pub fn grid(&self) -> &Arc<Grid> {

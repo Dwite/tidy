@@ -306,11 +306,13 @@ fn push_dict_pairs<'a>(
 }
 
 impl RawDict {
-    /// 128-bit FNV-1a over a canonical encoding of the dictionary.
+    /// 128-bit FNV-1a over a canonical encoding of the dictionary. The identity of an item with
+    /// no usable display id.
     ///
     /// Dictionary keys are sorted, so key order does not matter. Value types matter: integer
-    /// and real, string and data, and the exact date all hash differently. Stable across runs,
-    /// platforms and Rust versions. Not a security hash.
+    /// and real, string and data hash differently. A date counts only as "a date here": the
+    /// phone sets `iconModDate` and may cut its fraction, so its value is not identity. Stable
+    /// across runs, platforms and Rust versions. Not a security hash.
     pub(crate) fn content_hash(&self) -> u128 {
         let mut h = Fnv128(Fnv128::OFFSET);
         h.dict(&self.0);
@@ -356,7 +358,7 @@ impl Fnv128 {
                 }
                 Work::Val(Value::Boolean(b)) => self.tagged(b'b', &[u8::from(*b)]),
                 Work::Val(Value::Data(d)) => self.tagged(b'd', d),
-                Work::Val(Value::Date(d)) => self.tagged(b't', d.to_xml_format().as_bytes()),
+                Work::Val(Value::Date(_)) => self.tagged(b't', &[]),
                 Work::Val(Value::Real(r)) => self.tagged(b'r', &r.to_bits().to_be_bytes()),
                 Work::Val(Value::Integer(i)) => {
                     let wide: i128 = i

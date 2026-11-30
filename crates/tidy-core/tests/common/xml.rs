@@ -39,6 +39,8 @@ pub enum It {
         name: String,
         pages: Vec<Vec<String>>,
     },
+    /// Any plist value, as the phone would send it.
+    Raw(Value),
 }
 
 pub fn app(n: &str) -> It {
@@ -93,6 +95,10 @@ pub fn stack(n: &str, elements: &[&str], selected: Option<&str>) -> It {
     }
 }
 
+pub fn raw(v: Value) -> It {
+    It::Raw(v)
+}
+
 pub fn folder(name: &str, pages: &[&[&str]]) -> It {
     It::Folder {
         name: name.to_owned(),
@@ -136,11 +142,11 @@ impl Spec {
     }
 }
 
-fn s(v: &str) -> Value {
+pub fn s(v: &str) -> Value {
     Value::String(v.to_owned())
 }
 
-fn dict(pairs: Vec<(&str, Value)>) -> Value {
+pub fn dict(pairs: Vec<(&str, Value)>) -> Value {
     let mut d = Dictionary::new();
     for (k, v) in pairs {
         d.insert(k.to_owned(), v);
@@ -164,8 +170,10 @@ fn folder_child(n: &str) -> Value {
     }
 }
 
-fn value(it: &It) -> Value {
+/// The plist value of `it`.
+pub fn value(it: &It) -> Value {
     match it {
+        It::Raw(v) => v.clone(),
         It::App(n) => app_value(n),
         It::Offloaded(n) => dict(vec![("displayIdentifier", s(&format!("com.example.{n}")))]),
         It::Clip(n) => dict(vec![

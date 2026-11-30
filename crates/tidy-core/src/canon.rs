@@ -2,8 +2,8 @@
 //!
 //! [`canon`] reduces a [`Layout`] to the part a readback can check: the dock and the pages, as
 //! structural keys. It leaves out everything the phone changes or drops on a write: dates,
-//! versions, `iconModDate`, `userSelectedElementIdentifier` (P14), pins (P18), the session keys of
-//! pages and folders, the grid, and the raw bytes. [`fingerprint`] hashes the canonical form.
+//! versions, `iconModDate`, the selection of a stack (P14), pins (P18), the session keys of pages
+//! and folders, the grid, and the raw bytes. [`fingerprint`] hashes the canonical form.
 //!
 //! Rules that hold for the canonical form:
 //!
@@ -11,12 +11,17 @@
 //! - A page with pins lists its tiles in screen order (P19): sorted by the cell
 //!   [`place_page`] gives each tile. Other pages list their tiles as they are. A read has no pins
 //!   (P18), and the phone lists a page in screen order, so both sides use one order.
-//! - Entries that decode drops (a bare string on a page) have no key. A locked page must equal
-//!   its source in any write, so that is a write-time check, not a readback one.
+//! - Entries that decode leaves out of the model (a bare string on a page or in a folder, an
+//!   empty or malformed folder page) still count: a container that has them ends with one
+//!   [`CanonKey::Dropped`] key, a content hash of those entries.
 //! - A folder key holds the folder name (`displayName`, else `""`) and the keys of its pages. A
 //!   folder without a `displayName` and one named `""` have the same key, as in IS.
 //! - An item with no usable display id has an [`ItemId::Anon`] id, which is a hash of its raw
-//!   dictionary. Dates in such an item change its id. [inf] This is rare and untested on a phone.
+//!   dictionary. The hash leaves out date values, so a new `iconModDate` keeps the id.
+//! - A single widget keys on the id it answers to (RJ): `uniqueIdentifier`, else
+//!   `userSelectedElementIdentifier`. A stack keys on its elements, never on its selection (P14).
+//!   A single widget and a stack with no elements are different keys.
+//! - An opaque item keys on its id and its footprint, when it has one.
 
 use std::fmt;
 use std::sync::Arc;
@@ -24,9 +29,10 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::id::{BundleId, DisplayId, ItemId};
-use crate::item::{DockTile, Folder, Icon, IconKind, Tile, Widget, WidgetBody, WidgetSize};
+use crate::item::{DockTile, Folder, Icon, IconKind, Shape, Tile, Widget, WidgetBody, WidgetSize};
 use crate::layout::{Grid, Layout, Page};
 use crate::place::place_page;
+use crate::raw::RawDict;
 
 /// Kind of a leaf item in a canonical key. A web app and an app differ (P8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -37,8 +43,6 @@ pub enum KindTag {
     WebApp,
     /// An icon of an unrecognised shape.
     Unknown,
-    /// A widget-like item we cannot model (P37).
-    Opaque,
 }
 
 impl KindTag {
@@ -49,7 +53,6 @@ impl KindTag {
             KindTag::WebClip => 2,
             KindTag::WebApp => 3,
             KindTag::Unknown => 4,
-            KindTag::Opaque => 5,
         }
     }
 }
@@ -72,19 +75,39 @@ pub enum CanonKey {
         name: Arc<str>,
         pages: Vec<Vec<CanonKey>>,
     },
-    /// A single widget or a stack. `unique` is the exact `uniqueIdentifier` (a fingerprint keeps
-    /// the exact id). `kind` is `widgetIdentifier`. `elements` is empty for a single widget.
+    /// A single widget or a stack. `kind` is `widgetIdentifier`.
     Widget {
         id: DisplayId,
         size: WidgetSize,
-        unique: Option<Arc<str>>,
         kind: Option<Arc<str>>,
         container: Option<BundleId>,
-        elements: Vec<ElemKey>,
+        body: WidgetKey,
+    },
+    /// A widget-like item we cannot model (P37). `footprint` is `None` when it has no known size.
+    Opaque {
+        id: ItemId,
+        footprint: Option<Shape>,
     },
     Other {
         kind: KindTag,
         id: ItemId,
+    },
+    /// The entries decode left out of the model in this container (the dock or one page,
+    /// folders included), as a content hash. Always last in its list.
+    Dropped(u128),
+}
+
+/// What tells two widgets with one display id apart.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum WidgetKey {
+    /// The id the widget answers to: `uniqueIdentifier`, else `userSelectedElementIdentifier`
+    /// (RJ). `None` when it has neither. The comparator matches `None` with any id (P26).
+    Single(Option<Arc<str>>),
+    /// The exact `uniqueIdentifier` of the stack and the ids of every element. The selection is
+    /// left out (P14).
+    Stack {
+        unique: Option<Arc<str>>,
+        elements: Vec<ElemKey>,
     },
 }
 
@@ -143,14 +166,21 @@ impl fmt::Debug for Fingerprint {
 
 /// The canonical form of `l`. See the module docs for what it keeps and what it drops.
 pub fn canon(l: &Layout) -> Canon {
+    let with_dropped = |mut keys: Vec<CanonKey>, dropped: Option<&RawDict>| {
+        keys.extend(dropped.map(|d| CanonKey::Dropped(d.content_hash())));
+        keys
+    };
     Canon {
-        dock: l.dock().iter().map(dock_key).collect(),
+        dock: with_dropped(l.dock().iter().map(dock_key).collect(), l.dock_unmodeled()),
         pages: non_empty(l)
             .map(|p| {
-                screen_order(l.grid(), p)
-                    .into_iter()
-                    .map(tile_key)
-                    .collect()
+                with_dropped(
+                    screen_order(l.grid(), p)
+                        .into_iter()
+                        .map(tile_key)
+                        .collect(),
+                    p.unmodeled.as_ref(),
+                )
             })
             .collect(),
     }
@@ -187,9 +217,9 @@ pub(crate) fn tile_key(t: &Tile) -> CanonKey {
         Tile::Icon(i) => icon_key(i),
         Tile::Folder(f) => folder_key(f),
         Tile::Widget(w) => widget_key(w),
-        Tile::Opaque(o) => CanonKey::Other {
-            kind: KindTag::Opaque,
+        Tile::Opaque(o) => CanonKey::Opaque {
             id: o.id().clone(),
+            footprint: o.footprint(),
         },
     }
 }
@@ -226,17 +256,19 @@ fn folder_key(f: &Folder) -> CanonKey {
     }
 }
 
-fn raw_str(raw: &crate::raw::RawDict, key: &str) -> Option<Arc<str>> {
+fn raw_str(raw: &RawDict, key: &str) -> Option<Arc<str>> {
     raw.get_str(key).map(Arc::from)
 }
 
 fn widget_key(w: &Widget) -> CanonKey {
     let raw = w.raw();
-    let (unique, elements) = match w.body() {
-        WidgetBody::Single { unique, .. } => (unique.clone(), Vec::new()),
-        WidgetBody::Stack { elements, .. } => (
-            raw_str(raw, "uniqueIdentifier"),
-            elements
+    let body = match w.body() {
+        WidgetBody::Single { unique, selected } => {
+            WidgetKey::Single(unique.clone().or_else(|| selected.clone()))
+        }
+        WidgetBody::Stack { elements, .. } => WidgetKey::Stack {
+            unique: raw_str(raw, "uniqueIdentifier"),
+            elements: elements
                 .iter()
                 .map(|e| ElemKey {
                     unique: raw_str(e, "uniqueIdentifier"),
@@ -246,35 +278,18 @@ fn widget_key(w: &Widget) -> CanonKey {
                     container: raw_str(e, "containerBundleIdentifier"),
                 })
                 .collect(),
-        ),
+        },
     };
     CanonKey::Widget {
         id: w.display().clone(),
         size: w.size(),
-        unique,
         kind: raw_str(raw, "widgetIdentifier"),
         container: raw
             .get_str("containerBundleIdentifier")
             .and_then(|s| BundleId::parse(s).ok()),
-        elements,
+        body,
     }
 }
-
-/// The id a single widget answers to: `uniqueIdentifier`, else `userSelectedElementIdentifier`
-/// (RJ, spec §8.2). `None` for a stack. The canonical key keeps only
-/// the exact `uniqueIdentifier`, so the comparator reads this from the tile.
-pub(crate) fn single_widget_id(w: &Widget) -> Option<SingleId> {
-    match w.body() {
-        WidgetBody::Single { unique, selected } => {
-            Some(SingleId(unique.clone().or_else(|| selected.clone())))
-        }
-        WidgetBody::Stack { .. } => None,
-    }
-}
-
-/// The id of a single widget. `None` inside means the widget has no id, which matches any id.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SingleId(pub(crate) Option<Arc<str>>);
 
 /// SHA-256 over a length-prefixed binary encoding of the canonical form (not JSON).
 ///
@@ -358,29 +373,52 @@ fn put_key(h: &mut Sha256, k: &CanonKey) {
         CanonKey::Widget {
             id,
             size,
-            unique,
             kind,
             container,
-            elements,
+            body,
         } => {
             h.update([1]);
             put_str(h, id.as_str());
             h.update([widget_size_byte(*size)]);
-            put_opt(h, unique.as_deref());
             put_opt(h, kind.as_deref());
             put_opt(h, container.as_ref().map(BundleId::as_str));
-            put_len(h, elements.len());
-            for e in elements {
-                put_opt(h, e.unique.as_deref());
-                put_opt(h, e.bundle.as_deref());
-                put_opt(h, e.display.as_deref());
-                put_opt(h, e.widget.as_deref());
-                put_opt(h, e.container.as_deref());
+            match body {
+                WidgetKey::Single(unique) => {
+                    h.update([0]);
+                    put_opt(h, unique.as_deref());
+                }
+                WidgetKey::Stack { unique, elements } => {
+                    h.update([1]);
+                    put_opt(h, unique.as_deref());
+                    put_len(h, elements.len());
+                    for e in elements {
+                        put_opt(h, e.unique.as_deref());
+                        put_opt(h, e.bundle.as_deref());
+                        put_opt(h, e.display.as_deref());
+                        put_opt(h, e.widget.as_deref());
+                        put_opt(h, e.container.as_deref());
+                    }
+                }
             }
         }
         CanonKey::Other { kind, id } => {
             h.update([2, kind.byte()]);
             put_id(h, id);
+        }
+        CanonKey::Opaque { id, footprint } => {
+            h.update([3]);
+            put_id(h, id);
+            h.update([match footprint {
+                None => 0,
+                Some(Shape::S1x1) => 1,
+                Some(Shape::W2x2) => 2,
+                Some(Shape::W4x2) => 3,
+                Some(Shape::W4x4) => 4,
+            }]);
+        }
+        CanonKey::Dropped(hash) => {
+            h.update([4]);
+            h.update(hash.to_le_bytes());
         }
     }
 }

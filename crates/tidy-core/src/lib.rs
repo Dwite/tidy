@@ -29,10 +29,10 @@ mod session;
 #[cfg(test)]
 mod testkit;
 
-pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, canon, fingerprint};
+pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};
 pub use compare::{
-    AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, Tolerance, Unverifiable, Verdict,
-    WriteFacts, compare,
+    AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, TargetHeld, Tolerance, Unverifiable,
+    Verdict, WriteFacts, compare,
 };
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope};
 pub use edit::{Container, ContainerKind, EditError, Place};

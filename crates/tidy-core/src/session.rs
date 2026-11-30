@@ -10,12 +10,15 @@
 //!
 //! A re-read matches keys against the base, never the draft. The draft can hold anything, for
 //! example two pages with their contents swapped. Matching an unchanged phone against it would
-//! move every note to the other page. Only [`Session::readback_after_apply`] matches against
-//! the draft, because the phone then holds the draft.
+//! move every note to the other page. Only [`Session::readback_after_apply`] takes keys from the
+//! draft, and only with the [`TargetHeld`] proof that [`compare`](crate::compare()) gives for a
+//! read that holds the draft.
 
 use std::sync::Arc;
 
-use crate::decode::{DecodeError, DecodeNote, decode};
+use crate::canon::{canon, fingerprint};
+use crate::compare::TargetHeld;
+use crate::decode::{DecodeError, DecodeNote, Prev, decode};
 use crate::edit::{EditError, Place};
 use crate::history::History;
 use crate::id::{Cell, FolderKey, ItemId, KeyAlloc};
@@ -37,7 +40,7 @@ impl Session {
     /// Start a session from the first read of a phone. The layout is the base and the draft.
     pub fn read(reply: &RawReply, grid: Arc<Grid>) -> Result<(Self, Vec<DecodeNote>), DecodeError> {
         let mut keys = KeyAlloc::new();
-        let (layout, notes) = decode(reply, grid, None, &mut keys)?;
+        let (layout, notes) = decode(reply, grid, Prev::None, &mut keys)?;
         Ok((
             Self {
                 keys,
@@ -59,24 +62,34 @@ impl Session {
         reply: &RawReply,
         grid: Arc<Grid>,
     ) -> Result<Vec<DecodeNote>, DecodeError> {
-        let (layout, notes) = decode(reply, grid, Some(&self.base), &mut self.keys)?;
+        let (layout, notes) = decode(reply, grid, Prev::Matched(&self.base), &mut self.keys)?;
         self.set_base(layout);
         Ok(notes)
     }
 
-    /// Read the phone after the current draft was written to it. Pages and folders that match
-    /// the draft without ambiguity keep their keys, so pages and folders the draft made keep
-    /// theirs too. Call this only for the read that checks a write of this draft: for any other
-    /// read the phone does not hold the draft, so use [`Session::reread`].
+    /// Take the read that [`compare`](crate::compare()) matched against the current draft.
+    /// `held` comes from that [`Verdict::Match`](crate::Verdict::Match). Every page and folder
+    /// keeps the key of the draft page or folder it matched, even when a tolerance (a stray web
+    /// clip, say) changed its members, so pages and folders the draft made keep theirs too.
     ///
-    /// The phone is the new base and the new draft, so undo and redo are cleared. On `Err`
-    /// nothing changes.
+    /// For any read without a `Match`, the phone may not hold the draft: use
+    /// [`Session::reread`]. The phone is the new base and the new draft, so undo and redo are
+    /// cleared. On `Err` nothing changes. [`DecodeError::NotVerified`]: `reply` is not the
+    /// read `held` is for, or the draft changed since.
     pub fn readback_after_apply(
         &mut self,
         reply: &RawReply,
         grid: Arc<Grid>,
+        held: &TargetHeld,
     ) -> Result<Vec<DecodeNote>, DecodeError> {
-        let (layout, notes) = decode(reply, grid, Some(self.history.layout()), &mut self.keys)?;
+        let draft = self.history.layout();
+        if fingerprint(&canon(draft)) != held.target() {
+            return Err(DecodeError::NotVerified);
+        }
+        let (layout, notes) = decode(reply, grid, Prev::Held(draft), &mut self.keys)?;
+        if fingerprint(&canon(&layout)) != held.read() {
+            return Err(DecodeError::NotVerified);
+        }
         self.set_base(layout);
         Ok(notes)
     }
@@ -181,6 +194,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
+    use crate::compare::{ReadbackPolicy, WriteFacts, compare};
     use crate::decode::DecodeError;
     use crate::edit::EditError;
     use crate::id::{KeyKind, KeysExhausted};
@@ -269,7 +283,16 @@ mod tests {
             .0;
         s.move_to_new_page(&id(1), 2).unwrap();
         let draft: Vec<_> = s.layout().pages().iter().map(|p| p.key()).collect();
-        s.readback_after_apply(&reply(&[&[2], &[3, 4], &[1]]), Arc::new(Grid::default()))
+        let r = reply(&[&[2], &[3, 4], &[1]]);
+        let read = Session::read(&r, Arc::new(Grid::default())).unwrap().0;
+        let v = compare(
+            read.layout(),
+            s.layout(),
+            s.base(),
+            &WriteFacts::default(),
+            &ReadbackPolicy::default(),
+        );
+        s.readback_after_apply(&r, Arc::new(Grid::default()), v.held().unwrap())
             .unwrap();
         let read: Vec<_> = s.layout().pages().iter().map(|p| p.key()).collect();
         assert_eq!(read, draft);
