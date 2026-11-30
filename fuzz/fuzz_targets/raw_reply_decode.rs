@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use tidy_core::{DecodeLimits, Grid, RawReply, Session};
+use tidy_core::{DecodeLimits, Grid, RawMessage, RawReply, Session};
 
 fuzz_target!(|data: &[u8]| {
     // A small cap keeps one run fast. The depth and node caps are the defaults.
@@ -16,6 +16,8 @@ fuzz_target!(|data: &[u8]| {
         max_bytes: 1 << 20,
         ..DecodeLimits::default()
     };
+    // A protocol message may be XML: its strict checks must not panic either.
+    let _ = RawMessage::parse_with(Bytes::copy_from_slice(data), &limits);
     let Ok(reply) = RawReply::parse_with(Bytes::copy_from_slice(data), &limits) else {
         return;
     };

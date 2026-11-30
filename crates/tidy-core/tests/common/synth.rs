@@ -134,8 +134,8 @@ pub fn value(dock: &[Shape], pages: &[Vec<Shape>]) -> Value {
 pub fn reply(dock: &[Shape], pages: &[Vec<Shape>]) -> RawReply {
     let mut bytes = Vec::new();
     value(dock, pages)
-        .to_writer_xml(&mut bytes)
-        .expect("xml writes");
+        .to_writer_binary(&mut bytes)
+        .expect("binary writes");
     RawReply::parse(Bytes::from(bytes)).expect("synthetic reply parses")
 }
 

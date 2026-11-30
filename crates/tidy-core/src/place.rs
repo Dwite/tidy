@@ -177,11 +177,35 @@ pub fn place_page(grid: &Grid, tiles: &[Tile], pins: &Pins) -> Result<Vec<Cell>,
         placed[i] = Some(*cell);
     }
 
-    for tile in 0..tiles.len() {
+    first_fit(&fp, &shapes, &mut placed, occupied)
+}
+
+/// Place tiles of these shapes, with no pins: each one at the lowest cell where its whole
+/// footprint is free, in order. The same model as [`place_page`]. Returns one anchor cell per
+/// shape.
+pub(crate) fn place_shapes(grid: &Grid, shapes: &[Shape]) -> Result<Vec<Cell>, PlaceError> {
+    let fp = table_for(grid);
+    if fp.cells() == 0 {
+        return Err(PlaceError::BadGrid {
+            cols: grid.cols,
+            rows: grid.rows,
+        });
+    }
+    first_fit(&fp, shapes, &mut vec![None; shapes.len()], 0)
+}
+
+/// Every tile that `placed` leaves out goes to the lowest free cell where it fits, in order.
+fn first_fit(
+    fp: &Footprints,
+    shapes: &[Shape],
+    placed: &mut [Option<Cell>],
+    mut occupied: u32,
+) -> Result<Vec<Cell>, PlaceError> {
+    for tile in 0..shapes.len() {
         if placed[tile].is_some() {
             continue;
         }
-        let found = (0..total).find_map(|c| {
+        let found = (0..fp.cells()).find_map(|c| {
             let cell = Cell::new(c)?;
             let mask = fp.mask(shapes[tile], cell)?;
             (occupied & mask == 0).then_some((cell, mask))
@@ -190,7 +214,7 @@ pub fn place_page(grid: &Grid, tiles: &[Tile], pins: &Pins) -> Result<Vec<Cell>,
         occupied |= mask;
         placed[tile] = Some(cell);
     }
-    Ok(placed.into_iter().flatten().collect())
+    Ok(placed.iter().flatten().copied().collect())
 }
 
 #[cfg(test)]

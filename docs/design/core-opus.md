@@ -166,6 +166,8 @@ Encode rebuilds an item only for the transforms in spec §7.2. All other items g
 
 - Matching needs member overlap. Two empty member sets do not match by overlap: an empty folder reuses a key only by name, and a page with no modeled item (only entries decode drops) only when its raw items are the same. When either side has more than 512 folders or pages, none of that kind reuses a key: scoring only some could hide a tie.
 - One `Session` per phone owns the only key allocator (crate-private `KeyAlloc`), the base (the last `Layout` read from the phone), the draft and its undo stack. Reads and the edits that make a page or a folder go through it, so a key is handed out once per session. Undo does not rewind the allocator. A re-read matches against the base, never the draft: the phone does not hold edits that were not written, and matching an unchanged phone against a draft with two pages swapped would swap their notes. Only the readback after an apply matches against the draft that was written. A key that undo, an edit or a re-read removed never comes back on other content. The allocator never repeats a key: past `u32::MAX` of one kind, reads and edits that need one fail with `KeysExhausted`.
+- A read commits only on success. Decode runs on a copy of the allocator, and the session keeps the copy only on `Ok`, so a rejected or failed read changes nothing, key counters included.
+- The readback after an apply takes the draft's keys only with a `TargetHeld` proof from `Session::compare_readback`. The proof binds the exact inputs of that match: the SHA-256 of the reply bytes, the grid, a per-session id, and the draft revision. The revision goes up on every edit, undo, redo and read, and never goes down, so a proof never fits another reply, another session or another draft. That includes a draft that an undo and the same edit again made equal to the matched one: its new page has a new key. The pure `compare` gives no proof.
 
 ```rust
 pub struct Session { /* keys: KeyAlloc, history: undo + redo stacks of Layout */ }
@@ -174,8 +176,13 @@ impl Session {
         -> Result<(Session, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply
     pub fn reread(&mut self, reply: &RawReply, grid: Arc<Grid>)
         -> Result<Vec<DecodeNote>, DecodeError>;   // prev = base; drops the draft, undo and redo
-    pub fn readback_after_apply(&mut self, reply: &RawReply, grid: Arc<Grid>)
-        -> Result<Vec<DecodeNote>, DecodeError>;   // prev = draft; only after the draft was written
+    pub fn compare_readback(&self, reply: &RawReply, grid: Arc<Grid>, before: &RawReply,
+                            used: &WriteFacts, p: &ReadbackPolicy)
+        -> Result<Verdict, DecodeError>;           // compare(reply, draft, before); a Match holds
+                                                   // the TargetHeld proof for this reply and draft
+    pub fn readback_after_apply(&mut self, reply: &RawReply, grid: Arc<Grid>, held: &TargetHeld)
+        -> Result<Vec<DecodeNote>, DecodeError>;   // keys from the draft by position; NotVerified
+                                                   // unless held fits reply, grid, session, revision
     pub fn base(&self) -> &Layout;                 // last read
     pub fn layout(&self) -> &Layout;               // draft
 }
@@ -309,30 +316,33 @@ Restore is the same function with `target = decode(backup.reply)`, fresh invento
 
 ## 6. Readback comparator
 
-```rust
-pub enum CanonKey {                               // spec §8.1, plus RJ widget-id rule
-    Folder { name: Arc<str> /* displayName or "" */, pages: Vec<Vec<CanonKey>> },
-    Widget { id: DisplayId, size: WidgetSize, unique: Option<Arc<str>>, kind: Option<Arc<str>>,
-             container: Option<BundleId>, elements: Vec<ElemKey> },
-    Other  { kind: KindTag, id: ItemId },
-}
-pub fn canon(l: &Layout) -> Canon;                // dock + pages; ignores dates, versions, selection (P14)
-pub fn fingerprint(c: &Canon) -> Fingerprint;     // SHA-256 over a length-prefixed binary encoding (not JSON)
+Exact by default, tolerance by named transform. `compare` compares raw trees, never a model of them.
 
-pub fn compare(read: &Layout, expect: &Layout, before: &Layout, used: &WirePayload, p: &ReadbackPolicy) -> Verdict;
+```rust
+pub fn compare(read: &RawReply, expect: &Layout, before: &RawReply, used: &WriteFacts, p: &ReadbackPolicy) -> Verdict;
 pub enum Verdict {
-    Match { tolerated: Vec<Tolerance>, unverified: Vec<Unverifiable> },
+    Match { tolerated: Vec<Tolerance>, unverified: Vec<Unverifiable>,
+            held: Option<TargetHeld> },           // Some only from Session::compare_readback
     Unchanged,                                    // read == before: the write did not land
+    Inconclusive { tolerated: Vec<Tolerance>, reason: Unproven },  // keep polling
     Mismatch(Vec<Mismatch>),
 }
-pub enum Tolerance {
-    WidgetsReflowed { page: PageIndex, ids: Vec<DisplayId> },     // P25
-    WebClipsAdded(Vec<DisplayId>),                                 // P25: not in expect, not in before
-    SingleWidgetIdMissing(Vec<DisplayId>),                         // P26: None matches; two Somes must agree
-    AppInstalledDuringWrite(Vec<BundleId>),                        // C7, narrow (below)
+pub enum Unproven {
+    BeforeToo,            // G9: before is also within the tolerances
+    WidgetsMoved,         // P25: equal only once widgets move on their page
+    AmbiguousWidgets,     // a widget pairing is a guess
+}
+pub enum Tolerance {                                               // one per named transform
+    WidgetsReflowed { page: PageIndex, ids: Vec<DisplayId> },     // P25, never in a Match
+    WebClipsAdded(Vec<DisplayId>),                                 // P25, G8
+    SingleWidgetIdMissing(Vec<DisplayId>),                         // P26, P12
+    AppInstalledDuringWrite(Vec<BundleId>),                        // C7, narrow
+    StackSelectionReset(Vec<DisplayId>),                           // P14
+    EmptyPagesDropped(usize),                                      // P17
 }
 pub enum Unverifiable { Pins, HiddenPages, StackSelection }        // spec §8.4
-pub struct Mismatch { pub at: Container, pub expected: Vec<CanonKey>, pub actual: Vec<CanonKey>, pub hint: Option<PitfallHint> }
+pub enum Site { TopLevel, Grid, Dock, Page(usize), PageCount { expected: usize, actual: usize } }
+pub struct Mismatch { pub at: Site, pub expected: Vec<CanonKey>, pub actual: Vec<CanonKey>, pub hint: Option<PitfallHint> }
 pub enum PitfallHint {
     LibraryAppsAppended,   // apps from `used.ignored` or unlisted apps at the end: P1-P4 signature
     FolderVanished,        // P5
@@ -341,13 +351,51 @@ pub enum PitfallHint {
     PagesTruncated,        // P15
     GapsClosedOnPinnedPage,// P19
 }
+
+pub fn canon(l: &Layout) -> Canon;                // keys pages and folders across reads (G5), names
+pub fn fingerprint(c: &Canon) -> Fingerprint;     // mismatch content; never decides a match
 ```
 
+The trees:
+
+- `read` and `before` are the replies as the phone sent them. A `RawReply` is a binary plist only (`bplist00`): the real-phone probe showed SpringBoard replies in binary, and XML parsing is not one-to-one (the `plist` XML reader drops a CDATA section, `A<![CDATA[C]]>B` reads as `AB`, and folds a leap second, `23:59:60Z`, into the next instant). XML is a typed error (`RawError::NotBinary`). A binary date is accepted only in the one f64 form `plist` writes back for it, so two different dates never parse to one value. The check goes f64 → `SystemTime` → f64, so it depends on the step of `SystemTime`: 1 ns on macOS, 100 ns on Windows. Near 7.5e8 s an f64 steps about 119 ns, so on Windows many real phone dates with a fraction do not survive the trip and are refused (`RawError::NonCanonicalDate`). That refusal is safe and acceptable: tidy ships for macOS only. Tests that build fractional dates either use steps of 1/128 s, which survive on every platform, or compute the expected outcome from the platform's step (`tests/common/dates.rs`). A 4-byte binary real that is a NaN is refused (`RawError::FloatNan`): `plist` widens it to 8 bytes, which is exact for every other value, but the widening quiets a NaN, so two NaNs read as one. An 8-byte real reads bit for bit. lockdown and usbmuxd speak XML by protocol, and the Installation Proxy reply format is not measured: those go through `RawMessage`, which reads binary by the same rules or UTF-8 XML. Before `plist` reads XML, one allowlist validator walks the events of the tokenizer `plist` uses (quick-xml at the same pinned version and configuration) and accepts only this grammar: an optional `<?xml version="1.0"?>` declaration (encoding UTF-8 if named) and the standard plist DOCTYPE; one root `<plist>` with no attribute but `version="1.0"`; unprefixed plist DTD elements without attributes (`dict` of alternating `key` and value, `array`, `string`, `integer`, `real`, `date`, `data`, `true`, `false`) in valid nesting, with no nested `<plist>`; text only inside scalars and XML whitespace between elements; in `key` and `string` the five predefined entities and character references, no reference anywhere else; `integer` as `-?[0-9]+`; `real` as `-?[0-9]+(.[0-9]+)?([eE][-+]?[0-9]+)?`, finite, and zero only when written as zero; `date` as `YYYY-MM-DDTHH:MM:SS[.1-9 digits](Z|±HH:MM)` with seconds under 60 and a fraction `SystemTime` keeps (`RawError::XmlDate`); `true` and `false` empty. Everything else is refused: CDATA (`RawError::XmlCdata`), comments and processing instructions anywhere, prefixes, other attributes, unknown entities, another DOCTYPE (`RawError::XmlForm`). The `plist` reader drops or ignores each of those, so a leap second, `A&foo;B` or a prefixed `<p:date>` would read as another value. A property test generates documents of this grammar: each reads as exactly its contents, reads the same after the `plist` XML writer, and two documents read as one value only when their decoded contents are equal. A `RawMessage` can never become a `RawReply`, so decode, compare, the session and backups see binary only.
+- The target is the tree the write sends for `expect` (§5, §2.4), in the top-level form of the read `expect` came from: the list form `[dock, page, ...]`, or the dictionary form `{buttonBar, iconLists[, ignored]}` with `ignored` as the payload sends it (sorted). Items, widgets, stacks and opaque tiles are their raw dictionaries. A folder is rebuilt per §2.4. A container decode does not fully model (a bare string, a widget-like entry in a folder or the dock, an empty or malformed folder page) is its raw entries. A layout whose top level decode does not model (G3) is read-only, and its target is the whole reply. Pinned pages list tiles in screen order (P19). Empty pages are left out (P17). The P12 widget id fill is the payload builder's (PR 6): until then the target holds the widget as read, and a read with the filled id matches through `SingleWidgetIdMissing`.
+
+Equality: every key, every value, the order of every list and the top-level shape (list or dictionary form, which top-level keys are present) must be equal. Only two things are normalized away: the volatile field `iconModDate` (by key, with a value of any type, at any depth) and the order of keys in a dictionary. Every other date compares exactly, to the nanosecond: the only date field a real-phone read showed is `iconModDate`, so a wider filter would only hide changes (an `elementType` date, say, that turns an app opaque). If the payload builder (PR 6) cuts `iconModDate` to whole seconds, the filter still covers it. Reals compare by bit pattern, and two value types never match.
+
+Order of the checks:
+
+1. `read` equals the target: `Match`, no tolerance.
+2. `read` equals `before`: `Unchanged` (G9). Before every tolerance.
+3. Before any transform, place every non-empty page of the untransformed `read` and of the target with tidy's placement model (first fit, §12). Every widget-like entry of the read (a widget, a stack or an opaque tile) must sit at the cell of the target's widget-like entry of the same rank on that page. Record each page where one does not, or where a cell cannot be established (an entry with no footprint, such as a bare string or an unsized opaque tile; a page that does not place, widget or not; another count of widget-like entries). Every non-empty page is placed, also one without a widget: a stray that overflows a full page of icons pushes an icon to the next page on the phone, so removing the stray proves nothing. Such a page gives `Inconclusive`, not `Mismatch`: the grid is inferred, and the read may fit the phone's real grid.
+4. Apply the named transforms to `read`, each only where its precondition holds exactly, then compare exactly again. Equal, and step 3 recorded no page: `Match` with the transforms listed, unless `before` is also equal to the target under the same transforms (G9): then `Inconclusive { reason: BeforeToo }`.
+5. Equal only once `WidgetsReflowed` moves widgets on their page, or equal with a page recorded in step 3: `Inconclusive { reason: WidgetsMoved }`, never `Match`. A stray removed before a widget moved that widget on the phone, so the lists compare equal while the screen differs. Step 3 runs on the read as sent, so no transform, in any order, can hide the move. Where SpringBoard puts a widget is inferred, not measured, and the real phone probed has no widgets. This holds also when other transforms applied with it.
+6. Equal only if an ambiguous widget pairing is guessed: `Inconclusive { reason: AmbiguousWidgets }`, never `Match`.
+7. Anything else: `Mismatch`, per site (top level, dock, page count, page), with a `PitfallHint` where the signature is known.
+
+A tree whose top level is not a non-empty list of lists, or a dictionary with a list `buttonBar` and a list of lists `iconLists`, takes no transform. The dock, folders, the dictionary form's other keys and every unmodeled entry are only ever compared exactly: no transform touches them. So no transform adds or removes an entry of a folder page, also one that holds a widget. `EmptyPagesDropped` removes whole pages, never an entry of a page, and step 3 pairs pages after the empty ones are left out. `SingleWidgetIdMissing` and `StackSelectionReset` change only id fields, never a size. Only the stray transforms remove an entry from a page, and step 3 covers them.
+
+The id census counts every string of a whole tree: every string value and every dictionary key, at any depth, in opaque tiles, stacks, folders and unknown dictionaries too.
+
+Named transforms, in the order they run, each on the read:
+
+| Transform | Pitfall | Precondition (all must hold) | Effect |
+| --- | --- | --- | --- |
+| `EmptyPagesDropped` | P17 | A page is `[]`. | The page is removed. |
+| `WebClipsAdded` | P25, G8 | Read and target have the same page count. A page entry (never the dock, never a folder) is a web clip: `displayIdentifier` and `webClipURL` are non-empty strings, and it has no `bundleIdentifier`. Neither of its ids is in the write's `ignored`. Each of its ids (`displayIdentifier`, `bundleIdentifier`) occurs nowhere else in the read, nowhere in the target and nowhere in `before` (census). | The entry is removed. |
+| `AppInstalledDuringWrite` | C7 | As for a web clip (with no id in `ignored`), for an entry that classifies as an app, whose bundle id is not in the inventory the write used (which includes `ignored`), and the policy is `InstalledDuringWrite`. An offloaded icon never qualifies (G6). | The entry is removed. |
+| `SingleWidgetIdMissing` | P26, P12, P14 | A single widget on a page has no exactly equal target widget left on that page. Its display id occurs only inside this entry in the read and only inside one target widget on the same page. Both are equal without `uniqueIdentifier` and `userSelectedElementIdentifier`; each of those is a non-empty string or absent on each side; all present values name one id. | The read widget takes the target's two fields. |
+| `StackSelectionReset` | P14 | As for a single widget, for two stacks: equal without `userSelectedElementIdentifier`; it is a string or absent on each side; in the read it is absent or names the `uniqueIdentifier` of one of the stack's elements. | The read stack takes the target's selection. |
+| `WidgetsReflowed` | P25 | On one page, the non-widget entries are equal in order, and every read widget pairs with a target widget: exactly (equal widgets are interchangeable), or by one of the two transforms above. | The read's widgets take the target's places. The verdict is at best `Inconclusive` (`WidgetsMoved`). |
+
+Ambiguity: a widget with no exactly equal target widget whose display id occurs more than once in the read or the target makes its pairing a guess. No transform applies to it. If the trees are equal once those widgets lose `uniqueIdentifier` and `userSelectedElementIdentifier` and their order on a page, the verdict is `Inconclusive`; else `Mismatch`.
+
 Rules:
-- Dock exact. Page count exact after empty pages are dropped (P17). Order exact except the tolerances.
-- Widget reflow: per page, the non-widget subsequence is equal and the widget multiset is equal.
-- C7 narrowed: an extra app on a page is tolerated only if it was absent from the inventory used to build `ignored` (installed during the write). An extra app that was IN `used.ignored` is the P1/P2 bug signature and always fails. Reason: UJ's broad rule would hide exactly the bug tidy exists to prevent.
+- `Match` is never returned for a read that differs from the target outside the named transforms, nor for one where a widget moved. A mutation property test checks this over generated targets in every shape the phone sends (list and dictionary form; apps with dates, folders of several pages, offloaded icons, web-app-shaped items, web clips, widgets (some sharing a display id), stacks, opaque tiles, bare strings, malformed folders and docks): one random mutation of the read (a leaf value, a key added, removed or given another type, an entry inserted, deleted, moved or swapped in any container, the top-level shape) is never `Match` unless it is exactly one named transform other than `WidgetsReflowed`; widgets moved on a page are `Inconclusive`; changing `iconModDate` alone is `Match`. Compound mutations (one or two that no transform may absorb, plus one or two that one does) are never `Match`, unless the oracle finds that they net out to absorbed changes (an insert and a delete that leave an empty page, say). The oracle places every page itself (first fit on the target's grid: mostly 4 x 6, also 4 x 5, 5 x 6, 3 x 4 and 6 x 5): a read that the transforms make equal must be `Match` when every page of the read and the target places and every widget-like entry keeps its cell, else `Inconclusive`. A fresh stray on a page of icons that fills its grid is generated on purpose (never `Match`). A fresh stray inserted before or among the widgets of a page, and in a folder page (also one that holds a widget; never `Match`), is generated on purpose. The RNG seed is fixed, so every OS explores the same cases. An unparsable `PROPTEST_RNG_SEED` or `PROPTEST_CASES` panics.
+- C7 narrowed: an extra app on a page is tolerated only if it was absent from the inventory used to build `ignored` (installed during the write). An extra entry with an id IN `used.ignored` is the P1/P2 bug signature and always fails, whatever its shape (a web-clip lookalike too). Reason: UJ's broad rule would hide exactly the bug tidy exists to prevent. `ReadbackPolicy::strict()` turns C7 off.
 - `PitfallHint` costs nothing at runtime and turns a failed real-phone test into a named cause. `[inf]` value; cheap to keep.
+- `Session::compare_readback(reply, grid, before_reply, used, p)` first requires `grid` to equal the draft's grid: a draft laid out on one grid proves nothing on another, so any other grid is a `Mismatch` at `Site::Grid`. Decode rejects a degenerate grid (no column, row, dock slot or folder slot, or more than 32 cells) with `DecodeError::BadGrid`, so no session or report is built on one. It gives a `Match` its `TargetHeld` proof: the SHA-256 of the reply bytes, the grid, the session id and the draft revision, which goes up on every edit, undo, redo and read and never goes down. The apply engine (PR 7) passes that `TargetHeld` to `Session::readback_after_apply`, which takes the draft's page and folder keys by position (see §2.5). A reply the proof does not fit is `NotVerified` and takes no key.
+- Untested on a phone: whether SpringBoard rewrites any non-date field on a write. If it does, the readback is a false mismatch, which is safe: nothing is ever called verified that is not.
 
 ---
 
@@ -698,7 +746,7 @@ Property tests (`proptest`), generators in `tidy-sim::arb` so engine and core sh
 | 4 | Every `Layout` reachable by edits satisfies `Layout::new` limits |
 | 5 | Payload partition: `ignored ∩ on_screen = ∅` and `ignored ∪ on_screen ⊇ home_eligible` (P2, P3) |
 | 6 | Pinned pages are emitted in cell order (P19) |
-| 7 | `compare(t, t, b)` is `Match{[]}`; any perturbation outside the tolerances is `Mismatch` |
+| 7 | `compare(t, t, b)` is `Match{[]}`, also with only volatile fields changed; one mutation of the raw read is never `Match` unless it is exactly a named transform (§6) |
 | 8 | Sim agreement: for random valid plans on each quirk profile, write then read gives `Match` |
 | 9 | Crash enumeration (exhaustive, not random): crash after each effect; recovery ends in target, before, or restored backup, or reports `Failed`. Never a silent third state |
 | 10 | Applying an approved plan twice: second run is `AlreadyApplied`, sim log shows one `setIconState` |
