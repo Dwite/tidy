@@ -6,16 +6,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Change, ChangeSet, ItemKind, small};
+use super::{Change, ChangeSet, ItemKind, same_raw};
 use crate::edit::{Container, Place};
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, FolderName, Icon, Tile};
 use crate::layout::Layout;
+use crate::raw::RawDict;
 
 #[derive(Clone, Debug)]
 struct Entry {
     place: Place,
     kind: ItemKind,
+    /// The item's dictionary. `None` for a folder: its name and icons are compared apart.
+    raw: Option<RawDict>,
 }
 
 #[derive(Debug)]
@@ -47,7 +50,7 @@ impl Index {
         for (i, t) in l.dock().iter().enumerate() {
             let place = Place {
                 container: Container::Dock,
-                index: small(i),
+                index: i,
             };
             match t {
                 DockTile::Icon(x) => ix.add_icon(x, place),
@@ -61,12 +64,13 @@ impl Index {
             for (i, t) in p.tiles().iter().enumerate() {
                 let place = Place {
                     container: Container::Page(p.key()),
-                    index: small(i),
+                    index: i,
                 };
                 match t {
                     Tile::Icon(x) => ix.add_icon(x, place),
                     Tile::Folder(f) => ix.add_folder(f, place),
-                    other => ix.add(other.id(), place, ItemKind::of(other)),
+                    Tile::Widget(w) => ix.add(t.id(), place, ItemKind::of(t), Some(w.raw())),
+                    Tile::Opaque(o) => ix.add(t.id(), place, ItemKind::of(t), Some(o.raw())),
                 }
             }
             if p.lock().is_none() {
@@ -79,22 +83,28 @@ impl Index {
         ix
     }
 
-    fn add(&mut self, id: ItemId, place: Place, kind: ItemKind) {
+    fn add(&mut self, id: ItemId, place: Place, kind: ItemKind, raw: Option<&RawDict>) {
         let list = self.lists.entry(place.container).or_insert_with(|| {
             self.list_order.push(place.container);
             Vec::new()
         });
         list.push(id.clone());
         self.order.push(id.clone());
-        self.items.insert(id, Entry { place, kind });
+        let raw = raw.cloned();
+        self.items.insert(id, Entry { place, kind, raw });
     }
 
     fn add_icon(&mut self, icon: &Icon, place: Place) {
-        self.add(icon.id().clone(), place, ItemKind::of_icon(icon));
+        self.add(
+            icon.id().clone(),
+            place,
+            ItemKind::of_icon(icon),
+            Some(icon.raw()),
+        );
     }
 
     fn add_folder(&mut self, f: &Folder, place: Place) {
-        self.add(f.id(), place, ItemKind::Folder);
+        self.add(f.id(), place, ItemKind::Folder, None);
         let mut pages = Vec::with_capacity(f.pages().len());
         for (pi, page) in f.pages().iter().enumerate() {
             let mut ids = Vec::with_capacity(page.len());
@@ -102,9 +112,9 @@ impl Index {
                 let at = Place {
                     container: Container::Folder {
                         key: f.key(),
-                        page: small(pi),
+                        page: pi,
                     },
-                    index: small(ii),
+                    index: ii,
                 };
                 self.add_icon(icon, at);
                 ids.push(icon.id().clone());
@@ -145,7 +155,7 @@ fn shared_pages(before: &Layout, after: &Layout) -> HashSet<PageKey> {
 /// among the icons that stay on that page. Making an icon leave can empty a page, or make a page
 /// needed, and so shift the count behind it, so this repeats until no icon drops. The answer
 /// depends on where it starts. Two starts are tried, and the one that keeps more icons wins.
-fn settled_folder_pages(before: &FolderInfo, after: &FolderInfo) -> HashMap<ItemId, u8> {
+fn settled_folder_pages(before: &FolderInfo, after: &FolderInfo) -> HashMap<ItemId, usize> {
     let first = settle(before, after, false);
     let second = settle(before, after, true);
     if second.len() > first.len() {
@@ -157,7 +167,7 @@ fn settled_folder_pages(before: &FolderInfo, after: &FolderInfo) -> HashMap<Item
 
 /// One run of [`settled_folder_pages`]. `same_page` starts with the icons whose page index is
 /// the same on both sides, otherwise with every icon that is in both folders.
-fn settle(before: &FolderInfo, after: &FolderInfo, same_page: bool) -> HashMap<ItemId, u8> {
+fn settle(before: &FolderInfo, after: &FolderInfo, same_page: bool) -> HashMap<ItemId, usize> {
     let after_pos: HashMap<&ItemId, (usize, usize)> = after
         .pages
         .iter()
@@ -203,7 +213,7 @@ fn settle(before: &FolderInfo, after: &FolderInfo, same_page: bool) -> HashMap<I
             // The icons that stay must keep their order: the longest run does.
             let mut by_after: Vec<usize> = (0..page.len()).collect();
             by_after.sort_by_key(|&i| after_pos[page[i].0].1);
-            let seq: Vec<u8> = by_after.iter().map(|&i| small(page[i].1)).collect();
+            let seq: Vec<usize> = by_after.iter().map(|&i| page[i].1).collect();
             let mut drop = vec![false; page.len()];
             for (&i, keep) in by_after.iter().zip(lis(&seq)) {
                 drop[i] = !keep;
@@ -211,7 +221,7 @@ fn settle(before: &FolderInfo, after: &FolderInfo, same_page: bool) -> HashMap<I
             let mut flags = drop.into_iter();
             page.retain(|_| !flags.next().unwrap_or(false));
             changed |= page.len() != n;
-            out.extend(page.iter().map(|(id, _)| ((*id).clone(), small(rank))));
+            out.extend(page.iter().map(|(id, _)| ((*id).clone(), rank)));
             rank += 1;
         }
         if !changed {
@@ -222,7 +232,7 @@ fn settle(before: &FolderInfo, after: &FolderInfo, same_page: bool) -> HashMap<I
 
 /// The longest increasing subsequence of `seq`, as a keep flag per element. Patience sort with
 /// back pointers. `seq` has no repeats.
-fn lis(seq: &[u8]) -> Vec<bool> {
+fn lis(seq: &[usize]) -> Vec<bool> {
     let mut tails: Vec<usize> = Vec::new();
     let mut prev: Vec<Option<usize>> = vec![None; seq.len()];
     for (i, &v) in seq.iter().enumerate() {
@@ -275,7 +285,7 @@ pub fn diff(before: &Layout, after: &Layout) -> ChangeSet {
 /// Items of `after`: new ones, moved ones, and the ones reordered inside their container.
 fn item_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
     // Icons that stay in a folder are the ones that keep their page (see `settled_folder_pages`).
-    let mut settled: HashMap<ItemId, u8> = HashMap::new();
+    let mut settled: HashMap<ItemId, usize> = HashMap::new();
     for key in &a.folder_order {
         if let (Some(bf), Some(af)) = (b.folders.get(key), a.folders.get(key)) {
             settled.extend(settled_folder_pages(bf, af));
@@ -305,6 +315,19 @@ fn item_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
             });
             continue;
         };
+        let same_content = be.kind == ae.kind
+            && match (&be.raw, &ae.raw) {
+                (Some(x), Some(y)) => same_raw(x, y),
+                (None, None) => true,
+                _ => false,
+            };
+        if !same_content {
+            out.push(Change::Edited {
+                item: id.clone(),
+                kind: ae.kind,
+                at: ae.place,
+            });
+        }
         let same_folder = matches!(
             (be.place.container, ae.place.container),
             (Container::Folder { key: x, .. }, Container::Folder { key: y, .. }) if x == y
@@ -337,7 +360,7 @@ fn item_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
     // Inside one container, the items on the longest increasing run stay. The rest are reordered.
     for c in &a.list_order {
         let ids: Vec<&ItemId> = a.lists[c].iter().filter(|id| stays.contains(*id)).collect();
-        let seq: Vec<u8> = ids.iter().map(|id| b.items[*id].place.index).collect();
+        let seq: Vec<usize> = ids.iter().map(|id| b.items[*id].place.index).collect();
         for (id, keep) in ids.iter().zip(lis(&seq)) {
             if !keep {
                 out.push(Change::Reordered {
@@ -395,8 +418,8 @@ fn renames(a: &Index, b: &Index, out: &mut Vec<Change>) {
 fn page_changes(before: &Layout, after: &Layout, out: &mut Vec<Change>) {
     if before.pages().len() != after.pages().len() {
         out.push(Change::PageCount {
-            from: small(before.pages().len()),
-            to: small(after.pages().len()),
+            from: before.pages().len(),
+            to: after.pages().len(),
         });
     }
     let known: HashSet<PageKey> = before.pages().iter().map(|p| p.key()).collect();
@@ -404,7 +427,7 @@ fn page_changes(before: &Layout, after: &Layout, out: &mut Vec<Change>) {
         if !known.contains(&p.key()) {
             out.push(Change::PageAdded {
                 key: p.key(),
-                index: small(i),
+                index: i,
             });
         }
     }
@@ -447,7 +470,8 @@ fn pin_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
     out.extend(pins);
 }
 
-type SortKey = (u8, u8, u64, u8, u8);
+/// Group, container class, container rank, folder page, index, sub-order.
+type SortKey = (u8, u8, u64, usize, usize, u8);
 
 fn rank(at: Option<&usize>) -> u64 {
     at.map_or(u64::MAX, |p| u64::try_from(*p).unwrap_or(u64::MAX))
@@ -457,14 +481,14 @@ fn container_rank(
     c: Container,
     pos_before: &HashMap<PageKey, usize>,
     pos_after: &HashMap<PageKey, usize>,
-) -> (u8, u64) {
+) -> (u8, u64, usize) {
     match c {
-        Container::Dock => (0, 0),
+        Container::Dock => (0, 0, 0),
         Container::Page(k) => {
             let at = pos_after.get(&k).or_else(|| pos_before.get(&k));
-            (1, rank(at))
+            (1, rank(at), 0)
         }
-        Container::Folder { key, page } => (2, u64::from(key.get()) * 256 + u64::from(page)),
+        Container::Folder { key, page } => (2, u64::from(key.get()), page),
     }
 }
 
@@ -475,17 +499,18 @@ fn sort_key(
     pos_after: &HashMap<PageKey, usize>,
 ) -> SortKey {
     let placed = |p: Place, sub: u8| {
-        let (class, rank) = container_rank(p.container, pos_before, pos_after);
-        (2, class, rank, p.index, sub)
+        let (class, rank, folder_page) = container_rank(p.container, pos_before, pos_after);
+        (2, class, rank, folder_page, p.index, sub)
     };
     match c {
-        Change::PageCount { .. } => (0, 0, 0, 0, 0),
-        Change::PageAdded { index, .. } => (1, 0, u64::from(*index), 0, 0),
+        Change::PageCount { .. } => (0, 0, 0, 0, 0, 0),
+        Change::PageAdded { index, .. } => (1, 0, 0, 0, *index, 0),
         Change::Moved { to: p, .. }
         | Change::ToLibrary { from: p, .. }
         | Change::FromLibrary { to: p, .. }
         | Change::Removed { from: p, .. }
         | Change::Added { to: p, .. } => placed(*p, 1),
+        Change::Edited { at: p, .. } => placed(*p, 2),
         // A folder comes before the icons that land where it was, or go where it is.
         Change::FolderCreated { at: p, .. } | Change::FolderDissolved { from: p, .. } => {
             placed(*p, 0)
@@ -497,10 +522,10 @@ fn sort_key(
             },
             1,
         ),
-        Change::FolderRenamed { key, .. } => (3, 0, u64::from(key.get()), 0, 0),
+        Change::FolderRenamed { key, .. } => (3, 0, u64::from(key.get()), 0, 0, 0),
         Change::Pinned { page, cell, .. } | Change::Unpinned { page, cell, .. } => {
             let at = pos_after.get(page).or_else(|| pos_before.get(page));
-            (4, 0, rank(at), cell.get(), 0)
+            (4, 0, rank(at), 0, usize::from(cell.get()), 0)
         }
     }
 }

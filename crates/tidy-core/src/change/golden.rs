@@ -15,7 +15,7 @@ use crate::item::{DockTile, Tile};
 use crate::layout::Layout;
 use crate::testkit::{app, apps_page, dock, folder, icon, id, layout, page, wid};
 
-fn at(container: Container, index: u8) -> Place {
+fn at(container: Container, index: usize) -> Place {
     Place { container, index }
 }
 
@@ -369,7 +369,7 @@ fn an_unknown_page_and_folder_have_fixed_text() {
 }
 
 #[test]
-fn diff_of_a_folder_with_the_most_pages_a_place_names_is_empty() {
+fn diff_of_a_folder_with_the_most_pages_tidy_edits_is_empty() {
     let mut k = KeyAlloc::new();
     let numbers: Vec<[u32; 1]> = (0..u32::try_from(crate::MAX_PLACES).unwrap())
         .map(|n| [1000 + n])
@@ -392,7 +392,7 @@ fn diff_of_a_folder_with_the_most_pages_a_place_names_is_empty() {
     };
     assert!(diff(&a, &copy(&a)).is_empty());
     // An icon into the last folder page: one change, and the merge keeps it.
-    let last = u8::MAX;
+    let last = crate::MAX_PLACES - 1;
     let b = mv(&a, 1, at(Container::Folder { key, page: last }, 1));
     let cs = diff(&a, &copy(&b));
     assert_eq!(cs.len(), 1, "{cs:?}");
@@ -433,7 +433,10 @@ fn a_part_both_sides_changed_is_a_conflict_and_the_phone_keeps_it() {
     let phone = a.from_library(app(99), at(Container::Page(p1), 6)).unwrap();
     let r = replay(&a, &draft, &phone).unwrap();
     assert_eq!(r.conflicts.len(), 1);
-    assert_eq!(r.conflicts[0].change, diff(&a, &draft).changes()[0]);
+    assert_eq!(
+        r.conflicts[0].lost,
+        Lost::Change(diff(&a, &draft).changes()[0].clone())
+    );
     assert_eq!(
         r.conflicts[0].reason,
         ConflictReason::BothChanged(Part::Page(p1))

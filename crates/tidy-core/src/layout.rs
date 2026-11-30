@@ -13,9 +13,9 @@ use crate::item::{DockTile, Folder, FolderPage, Tile};
 use crate::place::{PlaceError, place_page};
 use crate::raw::RawDict;
 
-/// The most entries one container holds, and the most pages one folder has, that a
-/// [`Place`](crate::Place) can name: its index and a folder page are `u8`. A larger layout is
-/// view-only ([`ReadOnly::TooLarge`]), and [`Layout::new`] refuses one. Nothing is cut to fit.
+/// The most entries one container holds, and the most pages one folder has, in a layout tidy
+/// edits. A larger layout is view-only ([`ReadOnly::TooLarge`]), and [`Layout::new`] refuses one.
+/// Nothing is cut to fit.
 pub const MAX_PLACES: usize = 256;
 
 /// Where the grid numbers came from.
@@ -175,7 +175,7 @@ pub enum ReadOnly {
     GridMismatch,
     /// The dock holds an item the dock types cannot hold, such as a widget.
     DockDoesNotFitModel,
-    /// A container holds more entries, or a folder more pages, than a place can name
+    /// A container holds more entries, or a folder more pages, than tidy edits
     /// ([`MAX_PLACES`]). Tidy shows such a shape and never writes it (G3).
     TooLarge,
 }
@@ -210,8 +210,8 @@ pub enum LayoutError {
         found: usize,
         max: u8,
     },
-    /// A folder has more pages, or a locked page more tiles, than a place can name.
-    #[error("{found} entries in one container, a place can name {MAX_PLACES}")]
+    /// A folder has more pages, or a locked page more tiles, than tidy edits.
+    #[error("{found} entries in one container, tidy edits at most {MAX_PLACES}")]
     TooManyEntries { found: usize },
 }
 
@@ -235,7 +235,7 @@ impl Layout {
     /// - page keys and item ids are unique, over the dock, pages and folders;
     /// - every folder has a page, and no folder page is over `folder_page_slots`;
     /// - no folder has more than [`MAX_PLACES`] pages, and no locked page or locked folder page
-    ///   more than [`MAX_PLACES`] entries: a place could not name them;
+    ///   more than [`MAX_PLACES`] entries;
     /// - every page places in 2-D with its pins ([`place_page`], P16);
     /// - every pin is on a pinnable tile of its page.
     ///

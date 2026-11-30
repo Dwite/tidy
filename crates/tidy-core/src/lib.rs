@@ -29,7 +29,8 @@ mod session;
 mod testkit;
 
 pub use change::{
-    Change, ChangeSet, Conflict, ConflictReason, ItemKind, Names, Part, Replayed, diff, replay,
+    Change, ChangeSet, Conflict, ConflictReason, ItemKind, Lost, Names, Part, Replayed, diff,
+    replay,
 };
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope};
 pub use device::{

@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use super::replay::{Conflict, ConflictReason, Part};
+use super::replay::{Conflict, ConflictReason, Lost, Part};
 use super::{Change, ChangeSet};
 use crate::edit::{Container, Place};
 use crate::id::{FolderKey, ItemId, PageKey};
@@ -112,7 +112,7 @@ impl Names {
             Container::Dock => "the dock".to_owned(),
             Container::Page(k) => self.page(k, after),
             Container::Folder { key, page } => {
-                format!("folder {}, page {}", self.folder(key), u32::from(page) + 1)
+                format!("folder {}, page {}", self.folder(key), page + 1)
             }
         }
     }
@@ -122,7 +122,7 @@ impl Names {
         format!(
             "{}, slot {}",
             self.container(p.container, after),
-            u32::from(p.index) + 1
+            p.index + 1
         )
     }
 
@@ -285,8 +285,8 @@ impl Change {
                 "Reorder {} {}: slot {} to slot {}",
                 names.item(item),
                 names.container_in(*within, true),
-                u32::from(*from) + 1,
-                u32::from(*to) + 1
+                from + 1,
+                to + 1
             ),
             Change::ToLibrary { item, from } => format!(
                 "Move {} from {} to the App Library",
@@ -306,6 +306,11 @@ impl Change {
             Change::Added { item, to, .. } => {
                 format!("Add {} at {}", names.item(item), names.place(*to, true))
             }
+            Change::Edited { item, at, .. } => format!(
+                "Put another copy of {} at {}",
+                names.item(item),
+                names.place(*at, true)
+            ),
             Change::FolderCreated { key: _, name, at } => format!(
                 "Create folder {} at {}",
                 name_text(name),
@@ -322,7 +327,7 @@ impl Change {
             Change::PageCount { from, to } => {
                 format!("Change the page count from {from} to {to}")
             }
-            Change::PageAdded { index, .. } => format!("Add page {}", u32::from(*index) + 1),
+            Change::PageAdded { index, .. } => format!("Add page {}", index + 1),
             Change::Pinned { item, page, cell } => format!(
                 "Pin {} to {}",
                 names.item(item),
@@ -356,11 +361,11 @@ impl Conflict {
     /// One line: the change, and why it was not kept. Build `names` with
     /// `Names::for_layouts(base, draft)`, the layouts the change list came from.
     pub fn describe(&self, names: &Names) -> String {
-        format!(
-            "Not applied: {}: {}",
-            self.change.describe(names),
-            self.reason.describe(names)
-        )
+        let lost = match &self.lost {
+            Lost::Change(c) => c.describe(names),
+            Lost::Part(p) => format!("an edit of {} that the list does not show", names.part(*p)),
+        };
+        format!("Not applied: {lost}: {}", self.reason.describe(names))
     }
 }
 
@@ -374,6 +379,9 @@ impl ConflictReason {
                 "{} holds an item the phone shows twice or without an id",
                 names.part(*p)
             ),
+            ConflictReason::Locked(k) => {
+                format!("the phone locked {}", names.part(Part::Page(*k)))
+            }
             ConflictReason::GridChanged => "the phone has another grid now".to_owned(),
             ConflictReason::Unmergeable => {
                 "the edits do not merge safely with the phone, so none was kept".to_owned()

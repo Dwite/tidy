@@ -9,7 +9,7 @@
 //! merge of whole parts of the layout (the dock, each page, each folder, the page list): a part
 //! only the user changed comes from the draft, any other part from the new read, and a part both
 //! changed is a [`Conflict`]. Conflicts name the changes of `diff(base, draft)` that touch the
-//! part.
+//! part, or the part itself when no change does.
 //!
 //! [`ChangeSet::describe`] renders the list as text for a person or a model. Labels, folder names
 //! and web clip URLs are untrusted data (G17): the text quotes and escapes them, and a label
@@ -18,9 +18,10 @@
 //! Places in a change are indices in the container as it stands in the layout the change names:
 //! `from` is a place in `before`, `to` is a place in `after`.
 //!
-//! Not compared by `diff`: item content (two items with one id are the same item), a folder's
-//! raw dictionary, and the order of the pages that exist on both sides (edits never reorder
-//! pages).
+//! An item with one id on both sides and other content is [`Change::Edited`]. Not compared by
+//! `diff`: the keys the phone rewrites on its own (`iconModDate`), a folder's raw dictionary, and
+//! the order of the pages that exist on both sides (edits never reorder pages). [`replay`]
+//! reports a conflict for a part the user changed in those ways too.
 
 mod describe;
 mod diff;
@@ -32,10 +33,12 @@ mod golden;
 use crate::edit::{Container, Place};
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{FolderName, Icon, IconKind, Tile, WidgetBody};
+use crate::raw::RawDict;
 
 pub use describe::{Names, UNTRUSTED_NOTICE};
 pub use diff::diff;
-pub use replay::{Conflict, ConflictReason, Part, Replayed, replay};
+pub(crate) use replay::refused;
+pub use replay::{Conflict, ConflictReason, Lost, Part, Replayed, replay};
 
 /// What an item is. A widget and an app may share a display id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -91,8 +94,8 @@ pub enum Change {
         item: ItemId,
         kind: ItemKind,
         within: Container,
-        from: u8,
-        to: u8,
+        from: usize,
+        to: usize,
     },
     /// An app left the screen. It is in the App Library now.
     ToLibrary { item: ItemId, from: Place },
@@ -111,6 +114,15 @@ pub enum Change {
         kind: ItemKind,
         to: Place,
     },
+    /// The item has the same id on both sides and other content: its kind or its dictionary
+    /// differs, apart from the keys the phone rewrites on its own
+    /// (`iconModDate`). A draft gets one when an app goes to the App
+    /// Library and an icon with its id but other data comes back. `at` is its place in `after`.
+    Edited {
+        item: ItemId,
+        kind: ItemKind,
+        at: Place,
+    },
     FolderCreated {
         key: FolderKey,
         name: FolderName,
@@ -124,10 +136,10 @@ pub enum Change {
     /// The folder is gone. Its icons are in `Moved` changes.
     FolderDissolved { key: FolderKey, from: Place },
     /// The page count changed. A summary for people. See `PageAdded`.
-    PageCount { from: u8, to: u8 },
+    PageCount { from: usize, to: usize },
     /// A page that `before` has no page for. `index` is its position among the pages of `after`.
     /// A page that `after` has no page for needs no change: it was emptied by the moves.
-    PageAdded { key: PageKey, index: u8 },
+    PageAdded { key: PageKey, index: usize },
     Pinned {
         item: ItemId,
         page: PageKey,
@@ -175,8 +187,10 @@ impl<'a> IntoIterator for &'a ChangeSet {
     }
 }
 
-/// An index or a count as `u8`. Pages and the dock are far under 255 entries; a locked page that
-/// is not may report 255 for every index past it.
-pub(crate) fn small(n: usize) -> u8 {
-    u8::try_from(n).unwrap_or(u8::MAX)
+/// Item keys the phone rewrites without a user edit. `diff` and `replay` ignore them.
+pub(crate) const VOLATILE: &[&str] = &["iconModDate"];
+
+/// Whether two item dictionaries are the same, apart from [`VOLATILE`] keys.
+pub(crate) fn same_raw(a: &RawDict, b: &RawDict) -> bool {
+    a == b || a.without_keys(VOLATILE) == b.without_keys(VOLATILE)
 }

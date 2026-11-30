@@ -52,7 +52,7 @@ fn blocked(base: &Layout, n: usize) -> (Layout, Layout) {
         for i in 0..4 {
             let to = Place {
                 container: page,
-                index: u8::try_from(20 + i).unwrap(),
+                index: 20 + i,
             };
             phone = phone
                 .move_item(&folder_icon(base, p, 4 + i), to)
@@ -187,7 +187,7 @@ fn edited(base: &Layout, n: usize) -> Layout {
         let page = usize::try_from(x >> 20).unwrap() % l.pages().len();
         let to = Place {
             container: Container::Page(l.pages()[page].key()),
-            index: u8::try_from((x >> 8) % 4).unwrap(),
+            index: usize::try_from((x >> 8) % 4).unwrap(),
         };
         if let Ok(next) = l.move_item(item, to) {
             l = next;

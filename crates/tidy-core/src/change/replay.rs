@@ -12,34 +12,41 @@
 //! kept for other icons differs in its pages, so it is phone-changed as well.
 //!
 //! The result takes each part whole: the draft's version when only the user changed it, the
-//! fresh version otherwise. A part both sides changed is a conflict. So is a part the user
-//! changed that holds an item the merge cannot tell apart from another one (its identity shows
-//! more than once in a read, or it has no display id), when the phone changed anything: a
-//! re-read may number such copies differently. A move between parts changes both parts.
+//! fresh version otherwise. A user-changed part is a conflict, and so comes from `fresh`, when:
+//!
+//! - the phone changed it too, or a folder it carries. A part carries a folder that the user
+//!   moved into it or out of it: the move takes the folder's icons along;
+//! - it is a page locked in `fresh`, or a folder on such a page: a locked page stays as the phone
+//!   has it;
+//! - the phone changed anything, and the part, or a folder it carries, holds an item the merge
+//!   cannot tell apart from another one (its identity shows more than once in a read, or it has
+//!   no display id): a re-read may number such copies differently.
+//!
+//! A move between parts changes both parts.
 //!
 //! The result is built by putting the chosen parts together, never by running moves. Then it is
-//! checked as a whole. Each part of it must be the version chosen for it, the items on it must be
-//! the fresh items plus what the user added and minus what the user removed (by identity, as a
-//! count), no identity may show more often than in the fresh read unless only once, and the phone
-//! grid must be the draft's. A conflicting part is left as the phone has it, and the rest is kept,
-//! when these checks still hold. Otherwise no edit is kept.
+//! checked as a whole. Each part of it must be the version chosen for it, every page locked in
+//! `fresh` must be in it as `fresh` has it, the items on it must be the fresh items plus what the
+//! user added and minus what the user removed (by identity, as a count), no identity may show
+//! more often than in the fresh read unless only once, and the phone grid must be the draft's.
+//! A conflicting part is left as the phone has it, and the rest is kept, when these checks still
+//! hold. Otherwise no edit is kept.
 //!
-//! Conflicts name the changes of `diff(base, draft)` that touch a conflicting part, so the app
-//! can show them. A false conflict is the cost of this design: an edit next to any phone change
-//! on the same page is not kept. A silently wrong layout is never the result.
+//! Every user-changed part that the result does not have as the draft has it gives a conflict:
+//! each change of `diff(base, draft)` that touches it, so the app can show the change, or the
+//! part itself when no change does. A false conflict is the cost of this design: an edit next to
+//! any phone change on the same page is not kept. A silently wrong layout is never the result.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::iter;
 use std::sync::Arc;
 
-use super::{Change, ChangeSet, ItemKind, diff};
+use super::{Change, ChangeSet, ItemKind, VOLATILE, diff, same_raw};
 use crate::edit::{Container, EditError};
 use crate::id::{FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, Icon, Tile};
 use crate::layout::{Grid, Layout, Page};
 use crate::raw::RawDict;
-
-/// Item keys the phone rewrites without a user edit. Merge ignores them when it compares parts.
-const VOLATILE: &[&str] = &["iconModDate"];
 
 /// A part of a layout that the merge takes whole from one side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -73,6 +80,7 @@ impl Part {
             Change::FromLibrary { to, .. } | Change::Added { to, .. } => {
                 vec![Part::of(to.container)]
             }
+            Change::Edited { at, .. } => vec![Part::of(at.container)],
             Change::FolderCreated { key, at, .. } => {
                 vec![Part::Folder(*key), Part::of(at.container)]
             }
@@ -87,11 +95,21 @@ impl Part {
     }
 }
 
-/// A change of the draft that the result does not keep, and why.
+/// An edit of the draft that the result does not keep, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
-    pub change: Change,
+    pub lost: Lost,
     pub reason: ConflictReason,
+}
+
+/// What a [`Conflict`] does not keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// A change of `diff(base, draft)`.
+    Change(Change),
+    /// A part the user changed in a way no change of `diff(base, draft)` names, such as a
+    /// folder's dictionary. The result has the phone's version of the part.
+    Part(Part),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +119,8 @@ pub enum ConflictReason {
     /// The part holds an item that shows more than once, or has no display id, and the phone
     /// changed the layout: the merge cannot tell which copy is which.
     Ambiguous(Part),
+    /// The phone locked this page: tidy writes it only as the phone has it.
+    Locked(PageKey),
     /// The phone's grid is not the draft's.
     GridChanged,
     /// The merged layout failed a whole-layout check, so no edit was kept.
@@ -109,12 +129,12 @@ pub enum ConflictReason {
     BaseRefused(EditError),
 }
 
-/// The result of [`replay`]: the layout to use as the new draft, and the user's changes it does
-/// not keep. With no conflict, it keeps every change.
+/// The result of [`replay`]: the layout to use as the new draft, and the user's edits it does
+/// not keep. With no conflict, it keeps every edit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Replayed {
     pub layout: Layout,
-    /// In the order of `diff(base, draft)`.
+    /// Lost changes in the order of `diff(base, draft)`, then lost parts no change names.
     pub conflicts: Vec<Conflict>,
 }
 
@@ -136,30 +156,20 @@ pub fn replay(base: &Layout, draft: &Layout, fresh: &Layout) -> Result<Replayed,
     }
     let edits = diff(base, draft);
     if !same_grid(draft.grid(), fresh.grid()) {
-        return Ok(refuse(
-            fresh,
-            &edits,
-            &BTreeMap::new(),
-            &ConflictReason::GridChanged,
-        ));
+        return Ok(Replayed {
+            conflicts: report(
+                &edits,
+                &user,
+                &d,
+                &f,
+                &BTreeMap::new(),
+                Some(&ConflictReason::GridChanged),
+            ),
+            layout: fresh.clone(),
+        });
     }
     let phone = changed(&all, &b, &f);
-
-    let mut conflicted: BTreeMap<Part, ConflictReason> = BTreeMap::new();
-    if !phone.is_empty() {
-        let unclear = ambiguous([base, draft, fresh]);
-        for p in &user {
-            let holds = [&b, &d, &f]
-                .iter()
-                .any(|side| side.get(p).is_some_and(|v| v.holds_any(&unclear)));
-            if holds {
-                conflicted.insert(*p, ConflictReason::Ambiguous(*p));
-            }
-        }
-    }
-    for p in user.intersection(&phone) {
-        conflicted.insert(*p, ConflictReason::BothChanged(*p));
-    }
+    let conflicted = conflicted(&user, &phone, [&b, &d, &f], [base, draft, fresh]);
 
     let chosen: HashMap<Part, View<'_>> = all
         .iter()
@@ -169,44 +179,158 @@ pub fn replay(base: &Layout, draft: &Layout, fresh: &Layout) -> Result<Replayed,
             side.get(p).map(|v| (*p, *v))
         })
         .collect();
-    let reported = conflicted
-        .keys()
-        .all(|p| edits.iter().any(|c| Part::touched_by(c).contains(p)));
-    match compose(&chosen, fresh.grid()) {
-        Some(layout) if reported && sound(&layout, &chosen, &all, [base, draft, fresh]) => {
-            Ok(Replayed {
-                conflicts: report(&edits, &conflicted, None),
-                layout,
-            })
-        }
-        _ => Ok(refuse(
-            fresh,
+    if let Some(layout) = compose(&chosen, fresh.grid())
+        && sound(&layout, &chosen, &all, [base, draft, fresh])
+    {
+        return Ok(Replayed {
+            conflicts: report(&edits, &user, &d, &parts(&layout), &conflicted, None),
+            layout,
+        });
+    }
+    Ok(Replayed {
+        conflicts: report(
             &edits,
+            &user,
+            &d,
+            &f,
             &conflicted,
-            &ConflictReason::Unmergeable,
-        )),
-    }
-}
-
-/// No edit kept: every change is a conflict, with its part's reason when it has one.
-fn refuse(
-    fresh: &Layout,
-    edits: &ChangeSet,
-    conflicted: &BTreeMap<Part, ConflictReason>,
-    rest: &ConflictReason,
-) -> Replayed {
-    Replayed {
+            Some(&ConflictReason::Unmergeable),
+        ),
         layout: fresh.clone(),
-        conflicts: report(edits, conflicted, Some(rest)),
-    }
+    })
 }
 
+/// The conflicts when no edit is kept for `reason`: every change of `diff(base, draft)`, and
+/// each user-changed part that `fresh` does not have as the draft has it and no change names.
+pub(crate) fn refused(
+    base: &Layout,
+    draft: &Layout,
+    fresh: &Layout,
+    reason: &ConflictReason,
+) -> Vec<Conflict> {
+    let (b, d, f) = (parts(base), parts(draft), parts(fresh));
+    let all: BTreeSet<Part> = b.keys().chain(d.keys()).copied().collect();
+    let user = changed(&all, &b, &d);
+    report(
+        &diff(base, draft),
+        &user,
+        &d,
+        &f,
+        &BTreeMap::new(),
+        Some(reason),
+    )
+}
+
+/// The user-changed parts that must come from `fresh`, each with its reason (see the module
+/// docs). The first rule that holds gives the reason: a locked page, then a phone change, then
+/// an item the merge cannot tell apart.
+fn conflicted(
+    user: &BTreeSet<Part>,
+    phone: &BTreeSet<Part>,
+    sides: [&Parts<'_>; 3],
+    layouts: [&Layout; 3],
+) -> BTreeMap<Part, ConflictReason> {
+    let [b, d, _] = sides;
+    let (was, now) = (holders(b), holders(d));
+    let carried: Vec<(FolderKey, [Part; 2])> = now
+        .iter()
+        .filter_map(|(k, to)| {
+            let from = was.get(k)?;
+            (from != to).then_some((*k, [*from, *to]))
+        })
+        .collect();
+    let locked = locked_in(layouts[2]);
+    let unclear = if phone.is_empty() {
+        BTreeSet::new()
+    } else {
+        ambiguous(layouts)
+    };
+    let holds_unclear = |q: &Part| {
+        !phone.is_empty()
+            && sides
+                .iter()
+                .any(|side| side.get(q).is_some_and(|v| v.holds_any(&unclear)))
+    };
+    let mut out = BTreeMap::new();
+    for p in user {
+        let deps: Vec<Part> = iter::once(*p)
+            .chain(
+                carried
+                    .iter()
+                    .filter(|(_, ends)| ends.contains(p))
+                    .map(|(k, _)| Part::Folder(*k)),
+            )
+            .collect();
+        let reason = deps
+            .iter()
+            .find_map(|q| locked.get(q).map(|k| ConflictReason::Locked(*k)))
+            .or_else(|| {
+                deps.iter()
+                    .find(|q| phone.contains(q))
+                    .map(|q| ConflictReason::BothChanged(*q))
+            })
+            .or_else(|| {
+                deps.iter()
+                    .find(|q| holds_unclear(q))
+                    .map(|q| ConflictReason::Ambiguous(*q))
+            });
+        if let Some(r) = reason {
+            out.insert(*p, r);
+        }
+    }
+    out
+}
+
+/// The part that holds each folder: the dock or a page.
+fn holders(side: &Parts<'_>) -> BTreeMap<FolderKey, Part> {
+    let mut out = BTreeMap::new();
+    for (p, v) in side {
+        let keys: Vec<FolderKey> = match v {
+            View::Dock(t) => t
+                .iter()
+                .filter_map(|t| match t {
+                    DockTile::Folder(f) => Some(f.key()),
+                    DockTile::Icon(_) => None,
+                })
+                .collect(),
+            View::Page(page) => folders_on(page).map(Folder::key).collect(),
+            View::Pages(_) | View::Folder(_) => continue,
+        };
+        out.extend(keys.into_iter().map(|k| (k, *p)));
+    }
+    out
+}
+
+fn folders_on(page: &Page) -> impl Iterator<Item = &Folder> {
+    page.tiles().iter().filter_map(|t| match t {
+        Tile::Folder(f) => Some(f),
+        _ => None,
+    })
+}
+
+/// The pages `l` has locked, and the folders on them, each with its page.
+fn locked_in(l: &Layout) -> HashMap<Part, PageKey> {
+    let mut out = HashMap::new();
+    for p in l.pages().iter().filter(|p| p.lock().is_some()) {
+        out.insert(Part::Page(p.key()), p.key());
+        out.extend(folders_on(p).map(|f| (Part::Folder(f.key()), p.key())));
+    }
+    out
+}
+
+/// The conflicts of a merge whose layout has the parts `result`. A change of `diff(base, draft)`
+/// is lost when it touches a part in `conflicted`, or always when `rest` is set (no edit kept).
+/// A user-changed part that `result` does not have as the draft has it, and that no lost change
+/// touches, is lost as a part.
 fn report(
     edits: &ChangeSet,
+    user: &BTreeSet<Part>,
+    draft: &Parts<'_>,
+    result: &Parts<'_>,
     conflicted: &BTreeMap<Part, ConflictReason>,
     rest: Option<&ConflictReason>,
 ) -> Vec<Conflict> {
-    edits
+    let mut out: Vec<Conflict> = edits
         .iter()
         .filter_map(|c| {
             let reason = Part::touched_by(c)
@@ -214,11 +338,28 @@ fn report(
                 .find_map(|p| conflicted.get(p))
                 .or(rest)?;
             Some(Conflict {
-                change: c.clone(),
+                lost: Lost::Change(c.clone()),
                 reason: reason.clone(),
             })
         })
-        .collect()
+        .collect();
+    for p in user {
+        if same(result.get(p).copied(), draft.get(p).copied()) {
+            continue;
+        }
+        let named = out.iter().any(|c| match &c.lost {
+            Lost::Change(ch) => Part::touched_by(ch).contains(p),
+            Lost::Part(_) => false,
+        });
+        if !named {
+            let reason = conflicted.get(p).or(rest).cloned();
+            out.push(Conflict {
+                lost: Lost::Part(*p),
+                reason: reason.unwrap_or(ConflictReason::Unmergeable),
+            });
+        }
+    }
+    out
 }
 
 fn same_grid(a: &Grid, b: &Grid) -> bool {
@@ -338,10 +479,6 @@ impl<'a> Entry<'a> {
                 _ => false,
             }
     }
-}
-
-fn same_raw(a: &RawDict, b: &RawDict) -> bool {
-    a == b || a.without_keys(VOLATILE) == b.without_keys(VOLATILE)
 }
 
 fn same_entries<'a>(
@@ -529,7 +666,12 @@ fn sound(
         .iter()
         .chain(got.keys())
         .all(|p| same(got.get(p).copied(), chosen.get(p).copied()));
-    if !each_as_chosen {
+    let locked_kept = fresh
+        .pages()
+        .iter()
+        .filter(|p| p.lock().is_some())
+        .all(|p| result.pages().iter().any(|q| q == p));
+    if !each_as_chosen || !locked_kept {
         return false;
     }
     let (was, mine, theirs, got) = (counts(base), counts(draft), counts(fresh), counts(result));

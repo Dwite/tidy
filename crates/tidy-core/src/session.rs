@@ -15,7 +15,9 @@
 
 use std::sync::Arc;
 
-use crate::change::{Conflict, ConflictReason, diff, replay};
+use bytes::Bytes;
+
+use crate::change::{Conflict, ConflictReason, refused, replay};
 use crate::decode::{DecodeError, DecodeNote, decode};
 use crate::edit::{EditError, Place};
 use crate::history::History;
@@ -24,12 +26,32 @@ use crate::item::Icon;
 use crate::layout::{Grid, Layout};
 use crate::raw::RawReply;
 
+/// The reply and grid a base was decoded from, and the notes of that decode.
+#[derive(Debug)]
+struct Source {
+    bytes: Bytes,
+    grid: Arc<Grid>,
+    notes: Vec<DecodeNote>,
+}
+
+impl Source {
+    fn new(reply: &RawReply, grid: Arc<Grid>, notes: &[DecodeNote]) -> Self {
+        Self {
+            bytes: reply.bytes().clone(),
+            grid,
+            notes: notes.to_vec(),
+        }
+    }
+}
+
 /// The layout of one phone while it is edited. See the module docs.
 #[derive(Debug)]
 pub struct Session {
     keys: KeyAlloc,
     /// The last layout read from the phone. Re-reads match keys against it.
     base: Layout,
+    /// What `base` was decoded from.
+    source: Source,
     /// The draft: `base` plus the edits, with undo and redo.
     history: History,
 }
@@ -38,11 +60,12 @@ impl Session {
     /// Start a session from the first read of a phone. The layout is the base and the draft.
     pub fn read(reply: &RawReply, grid: Arc<Grid>) -> Result<(Self, Vec<DecodeNote>), DecodeError> {
         let mut keys = KeyAlloc::new();
-        let (layout, notes) = decode(reply, grid, None, &mut keys)?;
+        let (layout, notes) = decode(reply, grid.clone(), None, &mut keys)?;
         Ok((
             Self {
                 keys,
                 base: layout.clone(),
+                source: Source::new(reply, grid, &notes),
                 history: History::new(layout),
             },
             notes,
@@ -63,8 +86,8 @@ impl Session {
         let base = &self.base;
         let (layout, notes) = self
             .keys
-            .attempt(|keys| decode(reply, grid, Some(base), keys))?;
-        self.set_base(layout);
+            .attempt(|keys| decode(reply, grid.clone(), Some(base), keys))?;
+        self.set_base(layout, Source::new(reply, grid, &notes));
         Ok(notes)
     }
 
@@ -85,12 +108,19 @@ impl Session {
     /// keep the keys the draft gave them. Pages and folders of the new base match the old base
     /// as in [`Session::reread`].
     ///
+    /// A reply with the same bytes as the base's, read with the same grid, is the base: nothing
+    /// changes, and the notes are the base's. A decode of it could give two pages with the same
+    /// raw items new keys, and that would look like a phone change.
+    ///
     /// On `Err` (the reply does not decode) nothing changes, and the draft is kept.
     pub fn reread_keeping_edits(
         &mut self,
         reply: &RawReply,
         grid: Arc<Grid>,
     ) -> Result<(Vec<DecodeNote>, Vec<Conflict>), DecodeError> {
+        if *reply.bytes() == self.source.bytes && *grid == *self.source.grid {
+            return Ok((self.source.notes.clone(), Vec::new()));
+        }
         let old = self.base.clone();
         let draft = self.history.layout().clone();
         let notes = self.reread(reply, grid)?;
@@ -102,13 +132,7 @@ impl Session {
                 r.conflicts
             }
             // The new base is view-only: it refuses every edit.
-            Err(e) => diff(&old, &draft)
-                .iter()
-                .map(|c| Conflict {
-                    change: c.clone(),
-                    reason: ConflictReason::BaseRefused(e.clone()),
-                })
-                .collect(),
+            Err(e) => refused(&old, &draft, &self.base, &ConflictReason::BaseRefused(e)),
         };
         Ok((notes, conflicts))
     }
@@ -128,13 +152,14 @@ impl Session {
         let draft = self.history.layout();
         let (layout, notes) = self
             .keys
-            .attempt(|keys| decode(reply, grid, Some(draft), keys))?;
-        self.set_base(layout);
+            .attempt(|keys| decode(reply, grid.clone(), Some(draft), keys))?;
+        self.set_base(layout, Source::new(reply, grid, &notes));
         Ok(notes)
     }
 
-    fn set_base(&mut self, layout: Layout) {
+    fn set_base(&mut self, layout: Layout, source: Source) {
         self.base = layout.clone();
+        self.source = source;
         self.history = History::new(layout);
     }
 
@@ -173,7 +198,7 @@ impl Session {
         self.history.apply(|l| l.move_item(item, to))
     }
 
-    pub fn move_to_new_page(&mut self, item: &ItemId, index: u8) -> Result<&Layout, EditError> {
+    pub fn move_to_new_page(&mut self, item: &ItemId, index: usize) -> Result<&Layout, EditError> {
         let keys = &mut self.keys;
         self.history
             .apply(|l| keys.attempt(|k| l.move_to_new_page(item, index, k)))
@@ -191,7 +216,7 @@ impl Session {
     pub fn from_library_to_new_page(
         &mut self,
         icon: Icon,
-        index: u8,
+        index: usize,
     ) -> Result<&Layout, EditError> {
         let keys = &mut self.keys;
         self.history
@@ -348,7 +373,7 @@ mod tests {
             .0
     }
 
-    fn on_page(p: crate::id::PageKey, index: u8) -> Place {
+    fn on_page(p: crate::id::PageKey, index: usize) -> Place {
         Place {
             container: crate::edit::Container::Page(p),
             index,

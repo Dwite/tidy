@@ -637,7 +637,7 @@ pub(crate) fn decode(
     Ok((Layout::from_decoded(grid, dock, pages, read_only), notes))
 }
 
-/// Whether a container holds more entries, or a folder more pages, than a place can name.
+/// Whether a container holds more entries, or a folder more pages, than tidy edits.
 fn too_large(dock: &[DockTile], pages: &[Arc<Page>]) -> bool {
     let folder =
         |f: &Folder| f.pages().len() > MAX_PLACES || f.pages().iter().any(|p| p.len() > MAX_PLACES);

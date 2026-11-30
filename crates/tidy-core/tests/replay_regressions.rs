@@ -1,7 +1,9 @@
-//! Replay onto a changed phone, the cases of the PR 9 review, round 3. The per-change replay put
-//! an item somewhere the draft did not, acted on another item than the draft meant, or kept a
-//! change whose effect was gone, and reported no conflict. The three-way merge must give a
-//! conflict or the right layout, never the wrong one.
+//! Replay onto a changed phone, the cases of the PR 9 review, rounds 3 and 4. The per-change
+//! replay put an item somewhere the draft did not, acted on another item than the draft meant, or
+//! kept a change whose effect was gone, and reported no conflict. Round 4 found the same in the
+//! three-way merge: a moved folder the phone changed, an edit on a page the phone locked, and a
+//! dropped part that no change named. The merge must give a conflict or the right layout, never
+//! the wrong one.
 //!
 //! The layouts are read from synthetic replies. Separate reads of similar replies give the same
 //! page and folder keys, which is how a phone could show a key the draft made.
@@ -13,8 +15,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use plist::{Dictionary, Value};
 use tidy_core::{
-    Cell, Conflict, ConflictReason, Container, DockTile, FolderName, Grid, ItemId, Layout, Part,
-    Place, RawReply, Session, Tile, replay,
+    Cell, Conflict, ConflictReason, Container, DockTile, FolderName, Grid, ItemId, Layout, Lost,
+    Names, Part, Place, RawReply, Session, Tile, replay,
 };
 
 use common::{display, folders};
@@ -81,7 +83,7 @@ fn apps(names: &[&str]) -> Vec<Value> {
     names.iter().map(|n| app(n)).collect()
 }
 
-fn at(container: Container, index: u8) -> Place {
+fn at(container: Container, index: usize) -> Place {
     Place { container, index }
 }
 
@@ -91,10 +93,22 @@ fn merge(
     edit: impl FnOnce(&mut Session),
     phone: &RawReply,
 ) -> (Session, Vec<Conflict>) {
+    merge_text(base, edit, phone).0
+}
+
+/// [`merge`], and the conflicts as text.
+fn merge_text(
+    base: &RawReply,
+    edit: impl FnOnce(&mut Session),
+    phone: &RawReply,
+) -> ((Session, Vec<Conflict>), Vec<String>) {
     let mut session = read(base);
+    let before = session.layout().clone();
     edit(&mut session);
+    let names = Names::for_layouts(&before, session.layout());
     let (_, conflicts) = session.reread_keeping_edits(phone, grid()).unwrap();
-    (session, conflicts)
+    let text = conflicts.iter().map(|c| c.describe(&names)).collect();
+    ((session, conflicts), text)
 }
 
 fn dock_ids(l: &Layout) -> Vec<ItemId> {
@@ -317,4 +331,216 @@ fn finding_7_the_draft_layout_names_one_place_per_item() {
     assert_eq!(dock_ids(l), [ItemId::Folder(key), id("a"), id("b")]);
     assert_eq!(page_ids(l, 0), [id("e")]);
     assert_eq!(page_ids(l, 1), [id("f"), id("g")]);
+}
+
+// ---- review round 4 ----------------------------------------------------------------------
+
+/// An item tidy does not model, with no size: the page that holds it locks.
+fn unsized_opaque() -> Value {
+    dict(&[
+        ("elementType", s("appPredictions")),
+        ("displayIdentifier", s("com.example.opaque")),
+    ])
+}
+
+/// Round 4, finding 1. The draft moves `Work[A, B, C]` to the dock. The phone made it
+/// `Work[A, Z]` in the same slot, and the re-read keeps the key. The move must not carry the
+/// phone's folder to the dock.
+#[test]
+fn round_4_finding_1_a_moved_folder_the_phone_changed_is_a_conflict() {
+    let base = reply(
+        vec![],
+        vec![vec![folder("Work", vec![apps(&["a", "b", "c"])]), app("p")]],
+    );
+    let phone = reply(
+        vec![],
+        vec![vec![folder("Work", vec![apps(&["a", "z"])]), app("p")]],
+    );
+    let ((s, conflicts), text) = merge_text(
+        &base,
+        |s| {
+            let key = folders(s.layout())[0].key();
+            s.move_item(&ItemId::Folder(key), at(Container::Dock, 0))
+                .unwrap();
+        },
+        &phone,
+    );
+    assert_eq!(
+        text,
+        [
+            "Not applied: Move \"Work\" from page 1, slot 1 to the dock, slot 1: the phone changed \
+             folder \"Work\" too"
+        ]
+    );
+    let key = folders(s.base())[0].key();
+    assert_eq!(
+        folders(&read(&base).layout().clone())[0].key(),
+        key,
+        "the re-read keeps the folder key"
+    );
+    assert_ne!(conflicts, vec![]);
+    assert_eq!(s.layout().dock(), []);
+    assert_eq!(s.layout(), s.base());
+}
+
+/// Round 4, finding 1, repeated items. The draft moves a folder that holds two copies of an app;
+/// the phone changed something elsewhere. The copies may be numbered differently by the read.
+#[test]
+fn round_4_finding_1_a_moved_folder_with_copies_is_a_conflict_when_the_phone_changed() {
+    let base = reply(
+        vec![],
+        vec![
+            vec![folder("Work", vec![apps(&["a", "a"])]), app("p")],
+            apps(&["q"]),
+        ],
+    );
+    let phone = reply(
+        vec![],
+        vec![
+            vec![folder("Work", vec![apps(&["a", "a"])]), app("p")],
+            apps(&["q", "r"]),
+        ],
+    );
+    let (s, conflicts) = merge(
+        &base,
+        |s| {
+            let key = folders(s.layout())[0].key();
+            s.move_item(&ItemId::Folder(key), at(Container::Dock, 0))
+                .unwrap();
+        },
+        &phone,
+    );
+    assert_ne!(conflicts, vec![]);
+    assert_eq!(s.layout().dock(), []);
+}
+
+/// Round 4, finding 2. The draft renames a folder. The phone added an item that locks the page
+/// of the folder. The locked page must stay as the phone has it, folder name included.
+#[test]
+fn round_4_finding_2_an_edit_on_a_page_the_phone_locked_is_a_conflict() {
+    let base = reply(
+        vec![],
+        vec![vec![folder("Work", vec![apps(&["a", "b"])]), app("p")]],
+    );
+    let phone = reply(
+        vec![],
+        vec![vec![
+            folder("Work", vec![apps(&["a", "b"])]),
+            app("p"),
+            unsized_opaque(),
+        ]],
+    );
+    let ((s, conflicts), text) = merge_text(
+        &base,
+        |s| {
+            let key = folders(s.layout())[0].key();
+            s.rename_folder(key, "New").unwrap();
+        },
+        &phone,
+    );
+    assert_eq!(
+        text,
+        ["Not applied: Rename folder \"Work\" to \"New\": the phone locked page 1"]
+    );
+    assert!(
+        s.base().pages()[0].lock().is_some(),
+        "the phone locked the page"
+    );
+    assert_ne!(conflicts, vec![]);
+    assert_eq!(s.layout().pages()[0], s.base().pages()[0]);
+    let names: Vec<&FolderName> = folders(s.layout()).iter().map(|f| f.name()).collect();
+    assert_eq!(names, [&FolderName::Custom(Arc::from("Work"))]);
+}
+
+/// Round 4, finding 3. The draft takes app A to the App Library and puts back an icon with A's
+/// id and slot but another dictionary. The phone adds B to that page. The page changed on both
+/// sides, and the draft's change must come back as a conflict.
+#[test]
+fn round_4_finding_3_a_same_id_replacement_dropped_for_the_phone_is_a_conflict() {
+    let base = reply(vec![], vec![apps(&["a", "p"])]);
+    let other = {
+        let mut a = app("a");
+        a.as_dictionary_mut()
+            .unwrap()
+            .insert("hidden".to_owned(), Value::Boolean(true));
+        reply(vec![], vec![vec![a]])
+    };
+    let replacement = match &read(&other).layout().pages()[0].tiles()[0] {
+        Tile::Icon(i) => i.clone(),
+        t => panic!("not an icon: {t:?}"),
+    };
+    let phone = reply(vec![], vec![apps(&["a", "p", "b"])]);
+    let ((s, conflicts), text) = merge_text(
+        &base,
+        |s| {
+            s.to_library(&id("a")).unwrap();
+            let page = s.layout().pages()[0].key();
+            s.from_library(replacement, at(Container::Page(page), 0))
+                .unwrap();
+        },
+        &phone,
+    );
+    assert_eq!(
+        text,
+        [
+            "Not applied: Put another copy of \"com.example.a\" at page 1, slot 1: the phone \
+             changed page 1 too"
+        ]
+    );
+    assert_ne!(conflicts, vec![]);
+    assert_eq!(s.layout(), s.base());
+}
+
+/// Round 4, finding 3, a change no line of the list names. The draft's folder dictionary has a
+/// key the base's has not, and the phone put an app in the folder. The folder comes from the
+/// phone, so the draft's folder must come back as a conflict.
+#[test]
+fn round_4_finding_3_a_dropped_part_with_no_change_is_a_conflict() {
+    let with = |extra: bool, icons: &[&str]| {
+        let mut f = folder("Work", vec![apps(icons)]);
+        if extra {
+            f.as_dictionary_mut()
+                .unwrap()
+                .insert("tidyExtra".to_owned(), s("x"));
+        }
+        reply(vec![], vec![vec![f, app("p")]])
+    };
+    let base = read(&with(false, &["a", "b"])).layout().clone();
+    let draft = read(&with(true, &["a", "b"])).layout().clone();
+    let fresh = read(&with(false, &["a", "b", "z"])).layout().clone();
+    assert_eq!(folders(&draft)[0].key(), folders(&base)[0].key());
+    assert_eq!(folders(&fresh)[0].key(), folders(&base)[0].key());
+    let r = replay(&base, &draft, &fresh).unwrap();
+    assert_eq!(r.layout, fresh);
+    assert_eq!(r.conflicts.len(), 1);
+    assert_eq!(
+        r.conflicts[0].lost,
+        Lost::Part(Part::Folder(folders(&base)[0].key()))
+    );
+    let names = Names::for_layouts(&base, &draft);
+    let text: Vec<String> = r.conflicts.iter().map(|c| c.describe(&names)).collect();
+    assert_eq!(
+        text,
+        [
+            "Not applied: an edit of folder \"Work\" that the list does not show: the phone \
+             changed folder \"Work\" too"
+        ]
+    );
+    assert_ne!(r.conflicts, vec![]);
+}
+
+/// Round 4, finding 5. Two identical locked pages get new keys on every read. A re-read of the
+/// same bytes must keep the draft, with no conflict.
+#[test]
+fn round_4_finding_5_a_reread_of_the_same_bytes_keeps_the_draft() {
+    let base = reply(
+        vec![],
+        vec![vec![s("bare")], vec![s("bare")], apps(&["a", "b"])],
+    );
+    let mut s = read(&base);
+    s.move_item(&id("a"), at(Container::Dock, 0)).unwrap();
+    let draft = s.layout().clone();
+    let (_, conflicts) = s.reread_keeping_edits(&base, grid()).unwrap();
+    assert_eq!(conflicts, vec![]);
+    assert_eq!(s.layout(), &draft);
 }
