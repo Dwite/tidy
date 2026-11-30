@@ -972,6 +972,7 @@ mod tests {
             ],
             None,
             None,
+            None,
         );
         assert_eq!(
             l.move_item(&id(10), at(Container::Folder { key, page: 0 }, 0)),
@@ -1132,6 +1133,7 @@ mod tests {
             l.dock_arc().clone(),
             l.pages().to_vec(),
             Some(ReadOnly::UnknownTopLevel),
+            None,
             None,
         );
         assert_eq!(

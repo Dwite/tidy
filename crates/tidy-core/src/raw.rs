@@ -306,18 +306,34 @@ fn push_dict_pairs<'a>(
 }
 
 impl RawDict {
-    /// 128-bit FNV-1a over a canonical encoding of the dictionary. The identity of an item with
-    /// no usable display id.
+    /// 128-bit FNV-1a over a canonical encoding of the dictionary: the identity of an item with
+    /// no usable display id, and the raw content a readback compares exactly (O§6).
     ///
     /// Dictionary keys are sorted, so key order does not matter. Value types matter: integer
-    /// and real, string and data hash differently. A date counts only as "a date here": the
-    /// phone sets `iconModDate` and may cut its fraction, so its value is not identity. Stable
-    /// across runs, platforms and Rust versions. Not a security hash.
+    /// and real, string and data hash differently. Volatile fields are left out at any depth:
+    /// `iconModDate` and every field whose value is a date. The phone sets them on a write and
+    /// may cut a date's fraction, and no user sees them. Stable across runs, platforms and Rust
+    /// versions. Not a security hash.
     pub(crate) fn content_hash(&self) -> u128 {
         let mut h = Fnv128(Fnv128::OFFSET);
-        h.dict(&self.0);
+        let mut work = Vec::new();
+        h.open_dict(&self.0, &mut work);
+        h.walk(work);
         h.0
     }
+}
+
+/// [`RawDict::content_hash`] over a list of entries, in order: the raw content of one container.
+pub(crate) fn entries_hash(entries: &[Value]) -> u128 {
+    let mut h = Fnv128(Fnv128::OFFSET);
+    h.tagged(b'A', &(entries.len() as u64).to_be_bytes());
+    h.walk(entries.iter().rev().map(Work::Val).collect());
+    h.0
+}
+
+/// A field a write may change and no user sees.
+fn volatile(key: &str, v: &Value) -> bool {
+    key == "iconModDate" || matches!(v, Value::Date(_))
 }
 
 struct Fnv128(u128);
@@ -345,9 +361,7 @@ impl Fnv128 {
     }
 
     /// Iterative, so a deep value cannot overflow the stack.
-    fn dict(&mut self, d: &Dictionary) {
-        let mut work: Vec<Work<'_>> = Vec::new();
-        self.open_dict(d, &mut work);
+    fn walk(&mut self, mut work: Vec<Work<'_>>) {
         while let Some(w) = work.pop() {
             match w {
                 Work::Key(k) => self.tagged(b'k', k.as_bytes()),
@@ -358,6 +372,7 @@ impl Fnv128 {
                 }
                 Work::Val(Value::Boolean(b)) => self.tagged(b'b', &[u8::from(*b)]),
                 Work::Val(Value::Data(d)) => self.tagged(b'd', d),
+                // A date in a list, not a field: only its place counts.
                 Work::Val(Value::Date(_)) => self.tagged(b't', &[]),
                 Work::Val(Value::Real(r)) => self.tagged(b'r', &r.to_bits().to_be_bytes()),
                 Work::Val(Value::Integer(i)) => {
@@ -376,8 +391,9 @@ impl Fnv128 {
     }
 
     fn open_dict<'a>(&mut self, d: &'a Dictionary, work: &mut Vec<Work<'a>>) {
-        self.tagged(b'D', &(d.len() as u64).to_be_bytes());
-        let mut entries: Vec<(&'a String, &'a Value)> = d.iter().collect();
+        let mut entries: Vec<(&'a String, &'a Value)> =
+            d.iter().filter(|(k, v)| !volatile(k, v)).collect();
+        self.tagged(b'D', &(entries.len() as u64).to_be_bytes());
         entries.sort_by(|a, b| a.0.cmp(b.0));
         for (k, v) in entries.into_iter().rev() {
             work.push(Work::Val(v));
@@ -614,5 +630,32 @@ mod tests {
         let b = xml("<array/>");
         let r = RawReply::parse(b.clone()).unwrap();
         assert_eq!(r.bytes(), &b);
+    }
+
+    #[test]
+    fn content_hash_leaves_out_volatile_fields_and_keeps_types() {
+        let base = raw(&[("displayName", Value::String("x".into()))]);
+        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        let dated = raw(&[
+            ("displayName", Value::String("x".into())),
+            ("iconModDate", Value::Date(at.into())),
+            ("seenAt", Value::Date(at.into())),
+        ]);
+        assert_eq!(base.content_hash(), dated.content_hash());
+        let mod_date_as_int = raw(&[
+            ("iconModDate", Value::from(5)),
+            ("displayName", Value::String("x".into())),
+        ]);
+        assert_eq!(base.content_hash(), mod_date_as_int.content_hash());
+        let int = raw(&[("n", Value::from(1))]);
+        let real = raw(&[("n", Value::Real(1.0))]);
+        assert_ne!(int.content_hash(), real.content_hash());
+    }
+
+    #[test]
+    fn entries_hash_sees_order() {
+        let a = Value::String("a".into());
+        let b = Value::Dictionary(dict(&[("k", Value::from(1))]));
+        assert_ne!(entries_hash(&[a.clone(), b.clone()]), entries_hash(&[b, a]));
     }
 }

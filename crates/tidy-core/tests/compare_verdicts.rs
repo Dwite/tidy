@@ -1158,6 +1158,19 @@ fn dates_do_not_change_an_anonymous_item() {
 
 // ---- review fixes: a match keeps every draft key -------------------------------------------
 
+/// `Session::compare_readback` of `read` against the draft, with the base as `before`.
+fn readback(session: &Session, read: &Spec) -> Verdict {
+    session
+        .compare_readback(
+            &read.reply(),
+            Arc::new(Grid::default()),
+            &session.base().clone(),
+            &none(),
+            &ReadbackPolicy::default(),
+        )
+        .unwrap()
+}
+
 #[test]
 fn a_tolerated_match_keeps_every_draft_page_key() {
     let grid = Arc::new(Grid::default());
@@ -1172,13 +1185,7 @@ fn a_tolerated_match_keeps_every_draft_page_key() {
         apps(&["a1", "a2"]),
         vec![app("a3"), clip("c8"), clip("c9")],
     ]);
-    let v = compare(
-        &r.layout(),
-        session.layout(),
-        session.base(),
-        &none(),
-        &ReadbackPolicy::default(),
-    );
+    let v = readback(&session, &r);
     assert_eq!(
         tolerated(&v),
         &[Tolerance::WebClipsAdded(vec![
@@ -1213,13 +1220,7 @@ fn a_tolerated_match_keeps_every_draft_folder_key() {
         apps(&["p1"]),
         apps(&["a3"]),
     ]);
-    let v = compare(
-        &r.layout(),
-        session.layout(),
-        session.base(),
-        &none(),
-        &ReadbackPolicy::default(),
-    );
+    let v = readback(&session, &r);
     assert!(v.holds_target(), "{v:?}");
     session
         .readback_after_apply(&r.reply(), grid, v.held().unwrap())
@@ -1237,13 +1238,7 @@ fn a_proof_works_only_for_its_read_and_its_draft() {
     let a3 = ItemId::Display(did("com.example.a3"));
     session.move_to_new_page(&a3, 1).unwrap();
     let r = spec(vec![apps(&["a1", "a2"]), vec![app("a3"), clip("c9")]]);
-    let v = compare(
-        &r.layout(),
-        session.layout(),
-        session.base(),
-        &none(),
-        &ReadbackPolicy::default(),
-    );
+    let v = readback(&session, &r);
     let held = v.held().unwrap();
 
     // Another reply.

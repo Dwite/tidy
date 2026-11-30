@@ -9,47 +9,61 @@
 //! 1. `read` equals `expect` (canonical form, [`canon`]): [`Verdict::Match`] with no tolerance.
 //! 2. `read` equals `before`: [`Verdict::Unchanged`] (G9). This comes before every tolerance.
 //! 3. `read` matches `expect` only with tolerances, and `before` also matches `expect` with
-//!    them: [`Verdict::Inconclusive`] (G9). The tolerance is no evidence the write landed.
+//!    them, or two widgets with one display id can pair up more than one way:
+//!    [`Verdict::Inconclusive`] (G9). The tolerance is no evidence the write landed.
 //! 4. `read` matches `expect` with tolerances and `before` does not: [`Verdict::Match`] with the
 //!    tolerances listed.
 //! 5. Anything else: [`Verdict::Mismatch`], with a [`PitfallHint`] where the signature is known.
 //!
-//! The tolerances (each one is off unless its conditions hold):
+//! Unmodeled content is exact. A page that holds something decode does not fully model (see
+//! [`canon`]: a bare string, an opaque tile, a widget-like entry in a folder, an empty or
+//! malformed folder page, an icon of unknown kind) compares by its canonical keys alone, which
+//! carry the raw content of what is not modeled. No tolerance applies to it. The dock is always
+//! exact, and so are the top-level entries decode does not know.
+//!
+//! The tolerances, on fully modeled pages only (each one is off unless its conditions hold):
 //!
 //! - Widgets reflowed (P25): on one page, the non-widget items keep their order and the widgets
 //!   are the same multiset.
 //! - Single widget id (P26): a configured single widget with no id on one side matches. Two
 //!   different ids do not, wherever they come from (`uniqueIdentifier`, else the selection).
-//!   Stacks compare every element id.
-//! - A stray web clip (P25, G8) is dropped from the read only when it is unique (its id is a plain
-//!   display id, not an anonymous one), absent from `before` and `expect` (also as a copy that
-//!   repeated there and so read as anonymous), on a page that exists in `expect`, and the page
-//!   count equals the target's. A web clip in the dock or in a folder is never tolerated.
-//! - An app installed during the write (C7, narrow): a loose app on a page that is absent from
-//!   `before`, `expect` (as for a web clip), the inventory the write used, and its `ignored`
-//!   list. An app in `ignored` always fails: it is the P1/P2 signature. [`AddedApps::Never`]
-//!   turns this off. There is no "any" mode: it would hide P1/P2.
+//!   Stacks compare every element id. When two widgets share a display id and each side has an
+//!   id the other lacks, the pairing is a guess: `Inconclusive`.
+//! - A stray web clip (P25, G8) is dropped from the read only when its id occurs once in the
+//!   whole read, never in `before` or `expect`, it is on a page that exists in `expect`, and the
+//!   page count equals the target's. Ids are counted over everything each layout holds: every
+//!   item as it was sent (also a copy that repeated and so reads as anonymous), and every id in
+//!   unmodeled content, bare strings included. A web clip in the dock or in a folder is never
+//!   tolerated.
+//! - An app installed during the write (C7, narrow): a loose app on a page whose id is in
+//!   neither `before` nor `expect` (counted as for a web clip), nor in the inventory the write
+//!   used and its `ignored` list. An app in `ignored` always fails: it is the P1/P2 signature.
+//!   [`AddedApps::Never`] turns this off. There is no "any" mode: it would hide P1/P2.
 //! - Offloaded icons (G6): an offloaded icon that was added is never tolerated, because the
 //!   inventory cannot confirm it. If its id is in `ignored` it is the P1/P2 signature as well.
 //!
-//! The dock is exact, the page count is exact after empty pages are dropped (P17), and so is the
-//! order, apart from the tolerances. What decode left out of the model (see [`canon`]) must be
-//! the same on each side, with no tolerance.
+//! The page count is exact after empty pages are dropped (P17), and so is the order, apart from
+//! the tolerances.
 //!
-//! A [`Verdict::Match`] carries a [`TargetHeld`] proof. With it
+//! The pure [`compare`] proves nothing about a session.
+//! [`Session::compare_readback`](crate::Session::compare_readback) runs it on a reply against the session's draft, and its
+//! `Match` carries a [`TargetHeld`] proof. With it
 //! [`Session::readback_after_apply`](crate::Session::readback_after_apply) gives every page and
 //! folder of the read the key of the draft page or folder it matched.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::canon::{
-    Canon, CanonKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint, non_empty, screen_order,
-    tile_key,
-};
+use sha2::{Digest, Sha256};
+
+use crate::canon::{Canon, CanonKey, KindTag, WidgetKey, canon, non_empty, screen_order, tile_key};
 use crate::id::{BundleId, DisplayId, ItemId};
-use crate::item::{DockTile, IconKind, Tile, WidgetBody, icon_display_id, widget_display_id};
-use crate::layout::{Layout, Page};
+use crate::item::{
+    DockTile, Folder, Icon, IconKind, Tile, WidgetBody, WidgetSize, icon_display_id,
+    widget_display_id,
+};
+use crate::layout::{Exact, Grid, Layout, Page};
+use crate::raw::RawReply;
 
 /// What the write sent that the comparator needs. PR 6's `WirePayload` supplies both sets.
 ///
@@ -117,17 +131,20 @@ impl ReadbackPolicy {
 pub enum Verdict {
     /// The phone holds the target, within the listed tolerances. This is the only verdict that
     /// answers "the phone now holds the target". See [`Verdict::holds_target`]. `held` is what
-    /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) needs.
+    /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) needs. Only
+    /// [`Session::compare_readback`](crate::Session::compare_readback) sets it. The pure
+    /// [`compare`] knows no session and no reply, so its `held` is `None`.
     Match {
         tolerated: Vec<Tolerance>,
         unverified: Vec<Unverifiable>,
-        held: TargetHeld,
+        held: Option<TargetHeld>,
     },
     /// `read` equals `before`: the write did not land (yet).
     Unchanged,
-    /// `read` is within a tolerance of the target, but `before` is too (G9). The read is no
-    /// evidence that the write landed. Poll again. At the last attempt treat it as `Unchanged`.
-    /// Never roll back on it and never call it verified.
+    /// `read` is within a tolerance of the target, but `before` is too (G9), or two widgets with
+    /// one display id can pair up more than one way. The read is no evidence that the write
+    /// landed. Poll again. At the last attempt treat it as `Unchanged`. Never roll back on it
+    /// and never call it verified.
     Inconclusive {
         tolerated: Vec<Tolerance>,
     },
@@ -145,37 +162,60 @@ impl Verdict {
         matches!(self, Verdict::Match { .. })
     }
 
-    /// The proof of a [`Verdict::Match`], else `None`.
+    /// The proof of a [`Verdict::Match`] from a session, else `None`.
     pub fn held(&self) -> Option<&TargetHeld> {
         match self {
-            Verdict::Match { held, .. } => Some(held),
+            Verdict::Match { held, .. } => held.as_ref(),
             _ => None,
         }
     }
 }
 
-/// Proof that [`compare`] matched one read against one target.
+/// Proof that [`Session::compare_readback`](crate::Session::compare_readback) matched one
+/// reply against one draft of one session.
 ///
 /// In a `Match` the pages and folders of the read correspond to the target's by position: the
 /// page count and the dock are exact, folders keep their order on a page, and a tolerance only
 /// adds icons or moves widgets. A tolerated page can still differ in its members (a stray web
 /// clip), so matching keys by members could give it a new key.
 /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) takes the keys by
-/// position instead, and checks the fingerprints, so the proof works only for this read and
-/// this target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// position instead. So the proof binds the exact inputs: the SHA-256 of the reply bytes, the
+/// grid, the session, and the draft revision. The revision goes up on every edit, undo, redo
+/// and read, and never goes down, so no other reply, grid or draft can use it, also not a
+/// draft that an undo and a new edit made equal to the matched one.
+#[derive(Clone, Debug, PartialEq)]
 pub struct TargetHeld {
-    read: Fingerprint,
-    target: Fingerprint,
+    reply: [u8; 32],
+    grid: Arc<Grid>,
+    session: u64,
+    revision: u64,
 }
 
+// `Grid` is plain data whose `==` is reflexive (raw dictionaries compare with `same_repr`).
+impl Eq for TargetHeld {}
+
 impl TargetHeld {
-    pub(crate) fn read(&self) -> Fingerprint {
-        self.read
+    pub(crate) fn new(reply: &RawReply, grid: Arc<Grid>, session: u64, revision: u64) -> Self {
+        Self {
+            reply: Sha256::digest(reply.bytes()).into(),
+            grid,
+            session,
+            revision,
+        }
     }
 
-    pub(crate) fn target(&self) -> Fingerprint {
-        self.target
+    /// Whether this proof is for exactly these inputs.
+    pub(crate) fn is_for(
+        &self,
+        reply: &RawReply,
+        grid: &Grid,
+        session: u64,
+        revision: u64,
+    ) -> bool {
+        self.session == session
+            && self.revision == revision
+            && *self.grid == *grid
+            && self.reply == <[u8; 32]>::from(Sha256::digest(reply.bytes()))
     }
 }
 
@@ -208,6 +248,8 @@ pub enum Unverifiable {
 /// Where a mismatch is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Site {
+    /// The top-level entries decode does not know (G3).
+    TopLevel,
     Dock,
     /// 0-based position among non-empty pages.
     Page(usize),
@@ -258,10 +300,7 @@ pub fn compare(
     let matched = |tolerated| Verdict::Match {
         tolerated,
         unverified: unverified(expect),
-        held: TargetHeld {
-            read: fingerprint(&rc),
-            target: fingerprint(&ec),
-        },
+        held: None,
     };
 
     if rc == ec {
@@ -277,15 +316,17 @@ pub fn compare(
         ec: &ec,
         expect_ids: ids(&ec),
         before_ids: ids(&bc),
-        expect_sent: sent_ids(expect),
-        before_sent: sent_ids(before),
+        read_census: census(read),
+        expect_census: census(expect),
+        before_census: census(before),
         used,
         p,
     };
     if let Ok(found) = cx.match_layouts(read, &rc, true) {
+        let ambiguous = found.ambiguous;
         let tolerated = found.into_tolerances();
         // G9: if `before` is also within the tolerances of the target, this read proves nothing.
-        if cx.match_layouts(before, &bc, false).is_ok() {
+        if ambiguous || cx.match_layouts(before, &bc, false).is_ok() {
             return Verdict::Inconclusive { tolerated };
         }
         return matched(tolerated);
@@ -325,7 +366,7 @@ fn ids(c: &Canon) -> HashSet<ItemId> {
                 CanonKey::Other { id, .. } | CanonKey::Opaque { id, .. } => {
                     out.insert(id.clone());
                 }
-                CanonKey::Dropped(_) => {}
+                CanonKey::Exact(_) => {}
             }
         }
     }
@@ -335,31 +376,70 @@ fn ids(c: &Canon) -> HashSet<ItemId> {
     out
 }
 
-/// The display id each item was sent with, read from its raw dictionary: also for an item that
-/// decode made anonymous because its id repeats. G8 and C7 use it to ask "was this id in
-/// `before` or the target at all", which an anonymous id cannot answer.
-fn sent_ids(l: &Layout) -> HashSet<DisplayId> {
-    let mut out = HashSet::new();
-    let folder = |f: &crate::item::Folder, out: &mut HashSet<DisplayId>| {
-        out.extend(f.icons().filter_map(|i| icon_display_id(i.raw())));
-    };
-    for t in l.dock() {
-        match t {
-            DockTile::Icon(i) => out.extend(icon_display_id(i.raw())),
-            DockTile::Folder(f) => folder(f, &mut out),
+/// How many times each id occurs in `l`, over everything it holds (G8, C7): the display id
+/// each item was sent with, read from its raw dictionary (also for an item that decode made
+/// anonymous because its id repeats), and every id in the raw content of a container decode
+/// does not fully model, bare strings included (see [`Exact`]). The comparator asks "is this id
+/// unique in the read" and "was it in `before` or the target at all" here.
+fn census(l: &Layout) -> HashMap<DisplayId, usize> {
+    fn add(out: &mut HashMap<DisplayId, usize>, d: Option<DisplayId>) {
+        if let Some(d) = d {
+            *out.entry(d).or_default() += 1;
         }
     }
-    for t in l.pages().iter().flat_map(|p| p.tiles()) {
-        match t {
-            Tile::Icon(i) => out.extend(icon_display_id(i.raw())),
-            Tile::Folder(f) => folder(f, &mut out),
-            Tile::Widget(w) => {
-                out.insert(w.display().clone());
+    fn exact(out: &mut HashMap<DisplayId, usize>, e: &Exact) {
+        for d in e.ids.iter() {
+            add(out, Some(d.clone()));
+        }
+    }
+    fn folder(out: &mut HashMap<DisplayId, usize>, f: &Folder) {
+        for i in f.icons() {
+            add(out, icon_display_id(i.raw()));
+        }
+    }
+    let mut out = HashMap::new();
+    if let Some(e) = l.top_exact() {
+        exact(&mut out, e);
+    }
+    match l.dock_exact() {
+        Some(e) => exact(&mut out, e),
+        None => {
+            for t in l.dock() {
+                match t {
+                    DockTile::Icon(i) => add(&mut out, icon_display_id(i.raw())),
+                    DockTile::Folder(f) => folder(&mut out, f),
+                }
             }
-            Tile::Opaque(o) => out.extend(widget_display_id(o.raw())),
+        }
+    }
+    for p in l.pages() {
+        if let Some(e) = &p.exact {
+            exact(&mut out, e);
+            continue;
+        }
+        for t in p.tiles() {
+            match t {
+                Tile::Icon(i) => add(&mut out, icon_display_id(i.raw())),
+                Tile::Folder(f) => folder(&mut out, f),
+                Tile::Widget(w) => add(&mut out, Some(w.display().clone())),
+                Tile::Opaque(o) => add(&mut out, widget_display_id(o.raw())),
+            }
         }
     }
     out
+}
+
+/// A page that holds something decode does not fully model. It compares by its canonical keys
+/// alone, with no tolerance (see the module docs).
+fn exact_page(p: &Page) -> bool {
+    let unknown = |i: &Icon| matches!(i.kind(), IconKind::Unknown);
+    p.exact.is_some()
+        || p.tiles().iter().any(|t| match t {
+            Tile::Opaque(_) => true,
+            Tile::Icon(i) => unknown(i),
+            Tile::Folder(f) => f.icons().any(unknown),
+            Tile::Widget(_) => false,
+        })
 }
 
 fn folder_names(c: &Canon) -> HashSet<Arc<str>> {
@@ -435,6 +515,8 @@ struct Found {
     web_clips: Vec<DisplayId>,
     widget_ids: Vec<DisplayId>,
     apps: Vec<BundleId>,
+    /// Two widgets with one display id paired up one way of several (see [`ambiguous`]).
+    ambiguous: bool,
 }
 
 impl Found {
@@ -451,6 +533,14 @@ impl Found {
         }
         out
     }
+
+    fn append(&mut self, mut page: Found) {
+        self.reflowed.append(&mut page.reflowed);
+        self.web_clips.append(&mut page.web_clips);
+        self.widget_ids.append(&mut page.widget_ids);
+        self.apps.append(&mut page.apps);
+        self.ambiguous |= page.ambiguous;
+    }
 }
 
 struct Cx<'a> {
@@ -459,9 +549,10 @@ struct Cx<'a> {
     ec: &'a Canon,
     expect_ids: HashSet<ItemId>,
     before_ids: HashSet<ItemId>,
-    /// See [`sent_ids`].
-    expect_sent: HashSet<DisplayId>,
-    before_sent: HashSet<DisplayId>,
+    /// See [`census`].
+    read_census: HashMap<DisplayId, usize>,
+    expect_census: HashMap<DisplayId, usize>,
+    before_census: HashMap<DisplayId, usize>,
     used: &'a WriteFacts,
     p: &'a ReadbackPolicy,
 }
@@ -470,7 +561,7 @@ impl Cx<'_> {
     /// Match `read` against the target with every tolerance. `strays` turns the tolerances for
     /// added items (G8, C7) on. The check of `before` runs without them.
     fn match_layouts(&self, read: &Layout, rc: &Canon, strays: bool) -> Result<Found, ()> {
-        if rc.dock() != self.ec.dock() {
+        if rc.top() != self.ec.top() || rc.dock() != self.ec.dock() {
             return Err(());
         }
         let rp: Vec<&Page> = non_empty(read).collect();
@@ -480,7 +571,8 @@ impl Cx<'_> {
         }
         let mut found = Found::default();
         for (i, (r, e)) in rp.iter().zip(&ep).enumerate() {
-            self.match_page(i, r, e, read, strays, &mut found)?;
+            let keys = (&rc.pages()[i][..], &self.ec.pages()[i][..]);
+            found.append(self.match_page(i, (r, e), keys, read, strays)?);
         }
         Ok(found)
     }
@@ -489,17 +581,16 @@ impl Cx<'_> {
         let Tile::Icon(icon) = t else {
             return None;
         };
-        // Unique in the read: two copies of one id read as anonymous items.
-        let ItemId::Display(d) = icon.id() else {
-            return None;
-        };
-        // Absent from `before` and the target, under any id: a copy of an item that repeated
-        // there has an anonymous id, but it was sent with this display id.
-        if self.expect_sent.contains(d) || self.before_sent.contains(d) {
+        let d = icon_display_id(icon.raw())?;
+        // Unique in the whole read, and absent from `before` and the target, under any id.
+        if self.read_census.get(&d) != Some(&1)
+            || self.expect_census.contains_key(&d)
+            || self.before_census.contains_key(&d)
+        {
             return None;
         }
         match icon.kind() {
-            IconKind::WebClip => Some(Stray::WebClip(d.clone())),
+            IconKind::WebClip => Some(Stray::WebClip(d)),
             IconKind::App { bundle }
                 if self.p.added_apps == AddedApps::InstalledDuringWrite
                     && !self.used.ignored.contains(bundle)
@@ -512,21 +603,19 @@ impl Cx<'_> {
         }
     }
 
+    /// Match one read page against one target page. `keys` are their canonical keys.
     fn match_page(
         &self,
         index: usize,
-        r: &Page,
-        e: &Page,
+        (r, e): (&Page, &Page),
+        (rk, ek): (&[CanonKey], &[CanonKey]),
         read: &Layout,
         strays: bool,
-        found: &mut Found,
-    ) -> Result<(), ()> {
-        // What decode left out of the model must be the same (see `canon`).
-        let dropped = |p: &Page| p.unmodeled.as_ref().map(crate::raw::RawDict::content_hash);
-        if dropped(r) != dropped(e) {
-            return Err(());
-        }
+    ) -> Result<Found, ()> {
         let mut page = Found::default();
+        if exact_page(r) || exact_page(e) {
+            return if rk == ek { Ok(page) } else { Err(()) };
+        }
         let mut read_entries = Vec::new();
         for t in screen_order(read.grid(), r) {
             match strays.then(|| self.stray(t)).flatten() {
@@ -540,11 +629,7 @@ impl Cx<'_> {
             .map(Entry::new)
             .collect();
         match_entries(index, &read_entries, &expect_entries, &mut page)?;
-        found.reflowed.append(&mut page.reflowed);
-        found.web_clips.append(&mut page.web_clips);
-        found.widget_ids.append(&mut page.widget_ids);
-        found.apps.append(&mut page.apps);
-        Ok(())
+        Ok(page)
     }
 
     // ---- mismatches and hints ----------------------------------------------------------
@@ -562,6 +647,9 @@ impl Cx<'_> {
         };
         let mut out = Vec::new();
 
+        if self.rc.top() != self.ec.top() {
+            out.push(hx.mismatch(Site::TopLevel, &[], &[], None));
+        }
         if self.rc.dock() != self.ec.dock() {
             out.push(hx.mismatch(Site::Dock, self.ec.dock(), self.rc.dock(), None));
         }
@@ -577,7 +665,7 @@ impl Cx<'_> {
             let actual = self.rc.pages().get(i).map_or(&[][..], Vec::as_slice);
             if let (Some(r), Some(e)) = (rp.get(i), ep.get(i))
                 && self
-                    .match_page(i, r, e, read, true, &mut Found::default())
+                    .match_page(i, (r, e), (actual, expected), read, true)
                     .is_ok()
             {
                 continue;
@@ -620,17 +708,20 @@ impl HintCx<'_, '_> {
         pinned: bool,
     ) -> Option<PitfallHint> {
         let cx = self.cx;
-        if let Site::PageCount { .. } = at {
-            let truncated = cx.rc.pages().len() < cx.ec.pages().len()
-                && cx.ec.pages().starts_with(cx.rc.pages());
-            return truncated.then_some(PitfallHint::PagesTruncated);
+        match at {
+            Site::TopLevel => return None,
+            Site::PageCount { .. } => {
+                let truncated = cx.rc.pages().len() < cx.ec.pages().len()
+                    && cx.ec.pages().starts_with(cx.rc.pages());
+                return truncated.then_some(PitfallHint::PagesTruncated);
+            }
+            Site::Dock | Site::Page(_) => {}
         }
 
         // P5: a folder of the target is gone and no folder of that name is in the read.
-        let folder_gone = exp.iter().any(|k| {
-            matches!(k, CanonKey::Folder { name, .. }
-                if !act.contains(k) && !self.read_folders.contains(name))
-        });
+        let folder_gone = exp.iter().any(
+            |k| matches!(k, CanonKey::Folder { name, .. } if !self.read_folders.contains(name)),
+        );
         if folder_gone {
             return Some(PitfallHint::FolderVanished);
         }
@@ -653,7 +744,8 @@ impl HintCx<'_, '_> {
                 if !cx.expect_ids.contains(id)
                     && (cx.before_ids.contains(id)
                         || matches!(id, ItemId::Display(d)
-                            if cx.before_sent.contains(d) && !cx.expect_sent.contains(d))))
+                            if cx.before_census.contains_key(d)
+                                && !cx.expect_census.contains_key(d))))
         });
         if web_back {
             return Some(PitfallHint::WebItemReturned);
@@ -688,13 +780,14 @@ fn same_multiset(a: &[CanonKey], b: &[CanonKey]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut left: Vec<&CanonKey> = b.iter().collect();
-    a.iter().all(|k| {
-        left.iter()
-            .position(|x| *x == k)
-            .map(|i| left.swap_remove(i))
-            .is_some()
-    })
+    let mut left: HashMap<&CanonKey, isize> = HashMap::new();
+    for k in a {
+        *left.entry(k).or_default() += 1;
+    }
+    for k in b {
+        *left.entry(k).or_default() -= 1;
+    }
+    left.values().all(|n| *n == 0)
 }
 
 /// Match the entries of one page (the read side already has its strays removed).
@@ -702,65 +795,23 @@ fn match_entries(page: usize, r: &[Entry], e: &[Entry], found: &mut Found) -> Re
     if r.len() != e.len() {
         return Err(());
     }
-    if r.iter().zip(e).all(|(a, b)| relaxed_eq(a, b)) {
-        for (a, b) in r.iter().zip(e) {
-            if a.key != b.key
-                && let Some(id) = b.widget_display()
-            {
-                found.widget_ids.push(id.clone());
-            }
-        }
-        return Ok(());
-    }
-
-    // Widgets reflowed: the other items keep their order, the widgets are the same multiset.
-    let rest = |v: &[Entry]| -> Vec<CanonKey> {
-        v.iter()
-            .filter(|x| !x.widget)
-            .map(|x| x.key.clone())
+    // In place, or widgets reflowed. Either way `pairs` holds the widget pairs.
+    let pairs = if r.iter().zip(e).all(|(a, b)| relaxed_eq(a, b)) {
+        (0..r.len())
+            .filter(|&i| r[i].widget)
+            .map(|i| (i, i))
             .collect()
+    } else {
+        reflow_pairs(r, e)?
     };
-    if rest(r) != rest(e) {
-        return Err(());
-    }
-    let rw: Vec<usize> = (0..r.len()).filter(|&i| r[i].widget).collect();
-    let ew: Vec<usize> = (0..e.len()).filter(|&i| e[i].widget).collect();
-    if rw.len() != ew.len() {
-        return Err(());
-    }
-    // Pair exact keys first, then keys that differ only in a missing id.
-    let mut taken = vec![false; ew.len()];
-    let mut pair: Vec<Option<usize>> = vec![None; rw.len()];
-    for relaxed in [false, true] {
-        for (ri, &rpos) in rw.iter().enumerate() {
-            if pair[ri].is_some() {
-                continue;
-            }
-            let hit = ew.iter().enumerate().position(|(ei, &epos)| {
-                !taken[ei]
-                    && if relaxed {
-                        relaxed_eq(&r[rpos], &e[epos])
-                    } else {
-                        r[rpos].key == e[epos].key
-                    }
-            });
-            if let Some(ei) = hit {
-                taken[ei] = true;
-                pair[ri] = Some(ei);
-            }
-        }
-    }
     let mut moved = Vec::new();
-    let mut ids = Vec::new();
-    for (ri, &rpos) in rw.iter().enumerate() {
-        let ei = pair[ri].ok_or(())?;
-        let epos = ew[ei];
+    for &(rpos, epos) in &pairs {
         if let Some(id) = e[epos].widget_display() {
             if rpos != epos {
                 moved.push((epos, id.clone()));
             }
             if r[rpos].key != e[epos].key {
-                ids.push(id.clone());
+                found.widget_ids.push(id.clone());
             }
         }
     }
@@ -771,6 +822,109 @@ fn match_entries(page: usize, r: &[Entry], e: &[Entry], found: &mut Found) -> Re
             ids: moved.into_iter().map(|(_, id)| id).collect(),
         });
     }
-    found.widget_ids.extend(ids);
+    found.ambiguous |= ambiguous(r, e, &pairs);
     Ok(())
+}
+
+/// The fields a relaxed widget pair must share: all but the id of a single widget (P26).
+type RelaxKey<'k> = (
+    &'k DisplayId,
+    WidgetSize,
+    Option<&'k Arc<str>>,
+    Option<&'k BundleId>,
+);
+
+fn relax_key(k: &CanonKey) -> Option<RelaxKey<'_>> {
+    match k {
+        CanonKey::Widget {
+            id,
+            size,
+            kind,
+            container,
+            body: WidgetKey::Single(_),
+        } => Some((id, *size, kind.as_ref(), container.as_ref())),
+        _ => None,
+    }
+}
+
+/// Widgets reflowed: the other items keep their order and the widgets are the same multiset.
+/// Pairs each read widget with a target widget: exact keys first, then keys that differ only in
+/// a missing id. Returns `(read position, target position)` for every widget.
+fn reflow_pairs(r: &[Entry], e: &[Entry]) -> Result<Vec<(usize, usize)>, ()> {
+    fn rest(v: &[Entry]) -> impl Iterator<Item = &CanonKey> {
+        v.iter().filter(|x| !x.widget).map(|x| &x.key)
+    }
+    if !rest(r).eq(rest(e)) {
+        return Err(());
+    }
+    let rw: Vec<usize> = (0..r.len()).filter(|&i| r[i].widget).collect();
+    let ew: Vec<usize> = (0..e.len()).filter(|&i| e[i].widget).collect();
+    if rw.len() != ew.len() {
+        return Err(());
+    }
+    let mut taken = vec![false; e.len()];
+    let mut pair: Vec<Option<usize>> = vec![None; rw.len()];
+    let mut exact: HashMap<&CanonKey, VecDeque<usize>> = HashMap::new();
+    for &epos in &ew {
+        exact.entry(&e[epos].key).or_default().push_back(epos);
+    }
+    for (ri, &rpos) in rw.iter().enumerate() {
+        if let Some(epos) = exact.get_mut(&r[rpos].key).and_then(VecDeque::pop_front) {
+            taken[epos] = true;
+            pair[ri] = Some(epos);
+        }
+    }
+    let mut relaxed: HashMap<RelaxKey<'_>, Vec<usize>> = HashMap::new();
+    for &epos in &ew {
+        if let Some(k) = relax_key(&e[epos].key) {
+            relaxed.entry(k).or_default().push(epos);
+        }
+    }
+    for (ri, &rpos) in rw.iter().enumerate() {
+        if pair[ri].is_some() {
+            continue;
+        }
+        let hit = relax_key(&r[rpos].key)
+            .and_then(|k| relaxed.get(&k))
+            .and_then(|b| {
+                b.iter()
+                    .copied()
+                    .find(|&epos| !taken[epos] && relaxed_eq(&r[rpos], &e[epos]))
+            });
+        if let Some(epos) = hit {
+            taken[epos] = true;
+            pair[ri] = Some(epos);
+        }
+    }
+    rw.into_iter()
+        .zip(pair)
+        .map(|(rpos, p)| p.map(|epos| (rpos, epos)).ok_or(()))
+        .collect()
+}
+
+/// A pair that matched only because one side lacks the id, of a display id that two widgets
+/// share, where each side knows an id the other does not. Target `[a, none]` and read
+/// `[none, b]` pair up, but so could `a` with the read's `none` and `b` with the target's.
+fn ambiguous(r: &[Entry], e: &[Entry], pairs: &[(usize, usize)]) -> bool {
+    let relaxed: HashSet<&DisplayId> = pairs
+        .iter()
+        .filter(|&&(rpos, epos)| r[rpos].key != e[epos].key)
+        .filter_map(|&(_, epos)| e[epos].widget_display())
+        .collect();
+    relaxed.into_iter().any(|d| {
+        let known = |v: &[Entry]| -> HashSet<Arc<str>> {
+            v.iter()
+                .filter_map(|x| match &x.key {
+                    CanonKey::Widget {
+                        id,
+                        body: WidgetKey::Single(Some(u)),
+                        ..
+                    } if id == d => Some(u.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (rk, ek) = (known(r), known(e));
+        !rk.is_subset(&ek) && !ek.is_subset(&rk)
+    })
 }

@@ -11,17 +11,20 @@
 //! - A page with pins lists its tiles in screen order (P19): sorted by the cell
 //!   [`place_page`] gives each tile. Other pages list their tiles as they are. A read has no pins
 //!   (P18), and the phone lists a page in screen order, so both sides use one order.
-//! - Entries that decode leaves out of the model (a bare string on a page or in a folder, an
-//!   empty or malformed folder page) still count: a container that has them ends with one
-//!   [`CanonKey::Dropped`] key, a content hash of those entries.
+//! - Unmodeled content is exact. A container (the dock or one page, its folders included) that
+//!   holds something decode does not fully model (a bare string, a widget-like entry in a folder
+//!   or the dock, an empty or malformed folder page) ends with one [`CanonKey::Exact`] key: a
+//!   hash of all its raw entries, in order, with dictionary keys sorted and values typed. The
+//!   top-level entries decode does not know (G3) are kept the same way, in [`Canon::top`].
+//! - An opaque item keys on its id, its footprint when it has one, and its raw content.
 //! - A folder key holds the folder name (`displayName`, else `""`) and the keys of its pages. A
 //!   folder without a `displayName` and one named `""` have the same key, as in IS.
 //! - An item with no usable display id has an [`ItemId::Anon`] id, which is a hash of its raw
-//!   dictionary. The hash leaves out date values, so a new `iconModDate` keeps the id.
+//!   dictionary. The hash leaves out `iconModDate` and every date-valued field, so the phone's
+//!   new dates keep the id. Every raw hash here leaves them out the same way.
 //! - A single widget keys on the id it answers to (RJ): `uniqueIdentifier`, else
 //!   `userSelectedElementIdentifier`. A stack keys on its elements, never on its selection (P14).
 //!   A single widget and a stack with no elements are different keys.
-//! - An opaque item keys on its id and its footprint, when it has one.
 
 use std::fmt;
 use std::sync::Arc;
@@ -30,7 +33,7 @@ use sha2::{Digest, Sha256};
 
 use crate::id::{BundleId, DisplayId, ItemId};
 use crate::item::{DockTile, Folder, Icon, IconKind, Shape, Tile, Widget, WidgetBody, WidgetSize};
-use crate::layout::{Grid, Layout, Page};
+use crate::layout::{Exact, Grid, Layout, Page};
 use crate::place::place_page;
 use crate::raw::RawDict;
 
@@ -84,17 +87,19 @@ pub enum CanonKey {
         body: WidgetKey,
     },
     /// A widget-like item we cannot model (P37). `footprint` is `None` when it has no known size.
+    /// `raw` is the content hash of its dictionary: the comparator sees any change in it.
     Opaque {
         id: ItemId,
         footprint: Option<Shape>,
+        raw: u128,
     },
     Other {
         kind: KindTag,
         id: ItemId,
     },
-    /// The entries decode left out of the model in this container (the dock or one page,
-    /// folders included), as a content hash. Always last in its list.
-    Dropped(u128),
+    /// The container (the dock or one page, folders included) holds something decode does not
+    /// fully model. The hash of all its raw entries, in order. Always last in its list.
+    Exact(u128),
 }
 
 /// What tells two widgets with one display id apart.
@@ -114,11 +119,17 @@ pub enum WidgetKey {
 /// The canonical form of a layout: the dock and every non-empty page, in order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Canon {
+    top: Option<u128>,
     dock: Vec<CanonKey>,
     pages: Vec<Vec<CanonKey>>,
 }
 
 impl Canon {
+    /// The hash of the top-level entries decode does not know (G3), or `None`.
+    pub fn top(&self) -> Option<u128> {
+        self.top
+    }
+
     pub fn dock(&self) -> &[CanonKey] {
         &self.dock
     }
@@ -166,20 +177,21 @@ impl fmt::Debug for Fingerprint {
 
 /// The canonical form of `l`. See the module docs for what it keeps and what it drops.
 pub fn canon(l: &Layout) -> Canon {
-    let with_dropped = |mut keys: Vec<CanonKey>, dropped: Option<&RawDict>| {
-        keys.extend(dropped.map(|d| CanonKey::Dropped(d.content_hash())));
+    let with_exact = |mut keys: Vec<CanonKey>, exact: Option<&Exact>| {
+        keys.extend(exact.map(|e| CanonKey::Exact(e.hash)));
         keys
     };
     Canon {
-        dock: with_dropped(l.dock().iter().map(dock_key).collect(), l.dock_unmodeled()),
+        top: l.top_exact().map(|e| e.hash),
+        dock: with_exact(l.dock().iter().map(dock_key).collect(), l.dock_exact()),
         pages: non_empty(l)
             .map(|p| {
-                with_dropped(
+                with_exact(
                     screen_order(l.grid(), p)
                         .into_iter()
                         .map(tile_key)
                         .collect(),
-                    p.unmodeled.as_ref(),
+                    p.exact.as_ref(),
                 )
             })
             .collect(),
@@ -220,6 +232,7 @@ pub(crate) fn tile_key(t: &Tile) -> CanonKey {
         Tile::Opaque(o) => CanonKey::Opaque {
             id: o.id().clone(),
             footprint: o.footprint(),
+            raw: o.raw().content_hash(),
         },
     }
 }
@@ -294,7 +307,8 @@ fn widget_key(w: &Widget) -> CanonKey {
 /// SHA-256 over a length-prefixed binary encoding of the canonical form (not JSON).
 ///
 /// Every string and list is written with a `u64` little-endian length, every enum with a tag
-/// byte, and the encoding starts with a version byte, so no two forms share an encoding.
+/// byte, and the encoding starts with a version byte, so no two forms share an encoding. A
+/// [`Canon::top`] hash comes last, only when there is one.
 pub fn fingerprint(c: &Canon) -> Fingerprint {
     let mut h = Sha256::new();
     h.update([ENCODING_VERSION]);
@@ -302,6 +316,10 @@ pub fn fingerprint(c: &Canon) -> Fingerprint {
     put_len(&mut h, c.pages.len());
     for p in &c.pages {
         put_keys(&mut h, p);
+    }
+    if let Some(top) = c.top {
+        h.update([5]);
+        h.update(top.to_le_bytes());
     }
     Fingerprint(h.finalize().into())
 }
@@ -405,9 +423,10 @@ fn put_key(h: &mut Sha256, k: &CanonKey) {
             h.update([2, kind.byte()]);
             put_id(h, id);
         }
-        CanonKey::Opaque { id, footprint } => {
+        CanonKey::Opaque { id, footprint, raw } => {
             h.update([3]);
             put_id(h, id);
+            h.update(raw.to_le_bytes());
             h.update([match footprint {
                 None => 0,
                 Some(Shape::S1x1) => 1,
@@ -416,7 +435,7 @@ fn put_key(h: &mut Sha256, k: &CanonKey) {
                 Some(Shape::W4x4) => 4,
             }]);
         }
-        CanonKey::Dropped(hash) => {
+        CanonKey::Exact(hash) => {
             h.update([4]);
             h.update(hash.to_le_bytes());
         }

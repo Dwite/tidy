@@ -166,6 +166,8 @@ Encode rebuilds an item only for the transforms in spec §7.2. All other items g
 
 - Matching needs member overlap. Two empty member sets do not match by overlap: an empty folder reuses a key only by name, and a page with no modeled item (only entries decode drops) only when its raw items are the same. When either side has more than 512 folders or pages, none of that kind reuses a key: scoring only some could hide a tie.
 - One `Session` per phone owns the only key allocator (crate-private `KeyAlloc`), the base (the last `Layout` read from the phone), the draft and its undo stack. Reads and the edits that make a page or a folder go through it, so a key is handed out once per session. Undo does not rewind the allocator. A re-read matches against the base, never the draft: the phone does not hold edits that were not written, and matching an unchanged phone against a draft with two pages swapped would swap their notes. Only the readback after an apply matches against the draft that was written. A key that undo, an edit or a re-read removed never comes back on other content. The allocator never repeats a key: past `u32::MAX` of one kind, reads and edits that need one fail with `KeysExhausted`.
+- A read commits only on success. Decode runs on a copy of the allocator, and the session keeps the copy only on `Ok`, so a rejected or failed read changes nothing, key counters included.
+- The readback after an apply takes the draft's keys only with a `TargetHeld` proof from `Session::compare_readback`. The proof binds the exact inputs of that match: the SHA-256 of the reply bytes, the grid, a per-session id, and the draft revision. The revision goes up on every edit, undo, redo and read, and never goes down, so a proof never fits another reply, another session or another draft. That includes a draft that an undo and the same edit again made equal to the matched one: its new page has a new key. The pure `compare` gives no proof.
 
 ```rust
 pub struct Session { /* keys: KeyAlloc, history: undo + redo stacks of Layout */ }
@@ -174,9 +176,13 @@ impl Session {
         -> Result<(Session, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply
     pub fn reread(&mut self, reply: &RawReply, grid: Arc<Grid>)
         -> Result<Vec<DecodeNote>, DecodeError>;   // prev = base; drops the draft, undo and redo
+    pub fn compare_readback(&self, reply: &RawReply, grid: Arc<Grid>, before: &Layout,
+                            used: &WriteFacts, p: &ReadbackPolicy)
+        -> Result<Verdict, DecodeError>;           // compare(read, draft, before); a Match holds
+                                                   // the TargetHeld proof for this reply and draft
     pub fn readback_after_apply(&mut self, reply: &RawReply, grid: Arc<Grid>, held: &TargetHeld)
-        -> Result<Vec<DecodeNote>, DecodeError>;   // keys from the draft by position; needs the
-                                                   // proof of a Match of this read and this draft
+        -> Result<Vec<DecodeNote>, DecodeError>;   // keys from the draft by position; NotVerified
+                                                   // unless held fits reply, grid, session, revision
     pub fn base(&self) -> &Layout;                 // last read
     pub fn layout(&self) -> &Layout;               // draft
 }
@@ -315,17 +321,22 @@ pub enum CanonKey {                               // spec §8.1, plus RJ widget-
     Folder { name: Arc<str> /* displayName or "" */, pages: Vec<Vec<CanonKey>> },
     Widget { id: DisplayId, size: WidgetSize, kind: Option<Arc<str>>, container: Option<BundleId>,
              body: WidgetKey /* Single(unique, else selection) | Stack { unique, elements } */ },
-    Opaque { id: ItemId, footprint: Option<Shape> },
+    Opaque { id: ItemId, footprint: Option<Shape>, raw: u128 /* content hash */ },
     Other  { kind: KindTag, id: ItemId },
-    Dropped(u128),                                // entries decode left out of the container
+    Exact(u128),                                  // the container holds unmodeled content: hash of
+                                                  // all its raw entries, in order; always last
 }
-pub fn canon(l: &Layout) -> Canon;                // dock + pages; ignores dates, versions, selection (P14)
+pub fn canon(l: &Layout) -> Canon;                // top-level unknowns + dock + pages; ignores dates,
+                                                  // iconModDate, versions, selection (P14)
 pub fn fingerprint(c: &Canon) -> Fingerprint;     // SHA-256 over a length-prefixed binary encoding (not JSON)
 
 pub fn compare(read: &Layout, expect: &Layout, before: &Layout, used: &WirePayload, p: &ReadbackPolicy) -> Verdict;
 pub enum Verdict {
-    Match { tolerated: Vec<Tolerance>, unverified: Vec<Unverifiable>, held: TargetHeld },
+    Match { tolerated: Vec<Tolerance>, unverified: Vec<Unverifiable>,
+            held: Option<TargetHeld> },           // Some only from Session::compare_readback
     Unchanged,                                    // read == before: the write did not land
+    Inconclusive { tolerated: Vec<Tolerance> },   // G9: before is also within tolerance, or a
+                                                  // widget pairing is ambiguous; keep polling
     Mismatch(Vec<Mismatch>),
 }
 pub enum Tolerance {
@@ -347,10 +358,15 @@ pub enum PitfallHint {
 ```
 
 Rules:
+- `Match` is never returned for a read the user would see as different from the target. When unsure, the verdict is `Inconclusive` or a mismatch.
+- Unmodeled content is exact. A container (the dock, a page, its folders and folder pages) that holds an entry decode does not fully model (a bare string, an opaque tile, an icon of unknown kind, a widget-like entry inside a folder or the dock, a malformed or empty folder page) compares by its exact raw content, in order: dictionary keys sorted, values typed, volatile fields (`iconModDate`, date values) left out. Decode stores the hash of such a container's whole entry list, so an entry keeps its slot. Such a container is locked or read-only, so the draft keeps that hash. An opaque tile keys on its raw content too, so a page that holds one compares exactly even after an edit. Tolerances apply only to fully modeled containers. A page whose only entry is unmodeled is not an empty page. Top-level entries decode does not know (G3) are exact the same way.
 - Dock exact. Page count exact after empty pages are dropped (P17). Order exact except the tolerances.
 - Widget reflow: per page, the non-widget subsequence is equal and the widget multiset is equal.
+- Widget ids (P26): a single widget with no id on one side matches. When two widgets share a display id and each side knows an id the other does not, the pairing is a guess: `Inconclusive`.
+- G8 and C7 count ids over everything a layout holds: each item's id as sent (also a repeated copy that decode made anonymous) and every id in unmodeled content, bare strings included. A stray must occur once in the read and never in `before` or the target.
 - C7 narrowed: an extra app on a page is tolerated only if it was absent from the inventory used to build `ignored` (installed during the write). An extra app that was IN `used.ignored` is the P1/P2 bug signature and always fails. Reason: UJ's broad rule would hide exactly the bug tidy exists to prevent.
 - `PitfallHint` costs nothing at runtime and turns a failed real-phone test into a named cause. `[inf]` value; cheap to keep.
+- The apply engine compares through `Session::compare_readback` and passes the `TargetHeld` of its `Match` to `Session::readback_after_apply` (see §2.5).
 
 ---
 

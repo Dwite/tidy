@@ -11,13 +11,16 @@
 //! A re-read matches keys against the base, never the draft. The draft can hold anything, for
 //! example two pages with their contents swapped. Matching an unchanged phone against it would
 //! move every note to the other page. Only [`Session::readback_after_apply`] takes keys from the
-//! draft, and only with the [`TargetHeld`] proof that [`compare`](crate::compare()) gives for a
-//! read that holds the draft.
+//! draft, and only with the [`TargetHeld`] proof that [`Session::compare_readback`] gives for the
+//! exact reply it matched against this draft.
+//!
+//! A read changes nothing until it succeeds: decode runs on a copy of the key allocator, and the
+//! session keeps the copy only on `Ok`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::canon::{canon, fingerprint};
-use crate::compare::TargetHeld;
+use crate::compare::{ReadbackPolicy, TargetHeld, Verdict, WriteFacts, compare};
 use crate::decode::{DecodeError, DecodeNote, Prev, decode};
 use crate::edit::{EditError, Place};
 use crate::history::History;
@@ -29,6 +32,11 @@ use crate::raw::RawReply;
 /// The layout of one phone while it is edited. See the module docs.
 #[derive(Debug)]
 pub struct Session {
+    /// Unique in the process. A proof of another session never fits this one.
+    id: u64,
+    /// Goes up by one on every change of the draft or the base, and never goes down. A proof
+    /// fits only the revision it was made for.
+    revision: u64,
     keys: KeyAlloc,
     /// The last layout read from the phone. Re-reads match keys against it.
     base: Layout,
@@ -39,10 +47,13 @@ pub struct Session {
 impl Session {
     /// Start a session from the first read of a phone. The layout is the base and the draft.
     pub fn read(reply: &RawReply, grid: Arc<Grid>) -> Result<(Self, Vec<DecodeNote>), DecodeError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let mut keys = KeyAlloc::new();
         let (layout, notes) = decode(reply, grid, Prev::None, &mut keys)?;
         Ok((
             Self {
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                revision: 0,
                 keys,
                 base: layout.clone(),
                 history: History::new(layout),
@@ -62,34 +73,66 @@ impl Session {
         reply: &RawReply,
         grid: Arc<Grid>,
     ) -> Result<Vec<DecodeNote>, DecodeError> {
-        let (layout, notes) = decode(reply, grid, Prev::Matched(&self.base), &mut self.keys)?;
+        let mut keys = self.keys.clone();
+        let (layout, notes) = decode(reply, grid, Prev::Matched(&self.base), &mut keys)?;
+        self.keys = keys;
         self.set_base(layout);
         Ok(notes)
     }
 
-    /// Take the read that [`compare`](crate::compare()) matched against the current draft.
-    /// `held` comes from that [`Verdict::Match`](crate::Verdict::Match). Every page and folder
-    /// keeps the key of the draft page or folder it matched, even when a tolerance (a stray web
-    /// clip, say) changed its members, so pages and folders the draft made keep theirs too.
+    /// Compare the read a write left on the phone with the draft, the target of that write.
+    /// `before` is the read before the write. See [`compare`] for the verdicts.
+    ///
+    /// A [`Verdict::Match`] carries the [`TargetHeld`] proof for
+    /// [`Session::readback_after_apply`]. It binds this reply's bytes, `grid`, this session and
+    /// the draft's current revision. Nothing in the session changes.
+    pub fn compare_readback(
+        &self,
+        reply: &RawReply,
+        grid: Arc<Grid>,
+        before: &Layout,
+        used: &WriteFacts,
+        p: &ReadbackPolicy,
+    ) -> Result<Verdict, DecodeError> {
+        // The keys of the read do not matter to `compare`, so they come from a throwaway
+        // allocator, never from the session's.
+        let (read, _) = decode(reply, grid.clone(), Prev::None, &mut KeyAlloc::new())?;
+        Ok(match compare(&read, self.layout(), before, used, p) {
+            Verdict::Match {
+                tolerated,
+                unverified,
+                ..
+            } => Verdict::Match {
+                tolerated,
+                unverified,
+                held: Some(TargetHeld::new(reply, grid, self.id, self.revision)),
+            },
+            other => other,
+        })
+    }
+
+    /// Take the read that [`Session::compare_readback`] matched against the current draft.
+    /// `held` comes from that [`Verdict::Match`]. Every page and folder keeps the key of the
+    /// draft page or folder it matched, even when a tolerance (a stray web clip, say) changed
+    /// its members, so pages and folders the draft made keep theirs too.
     ///
     /// For any read without a `Match`, the phone may not hold the draft: use
     /// [`Session::reread`]. The phone is the new base and the new draft, so undo and redo are
-    /// cleared. On `Err` nothing changes. [`DecodeError::NotVerified`]: `reply` is not the
-    /// read `held` is for, or the draft changed since.
+    /// cleared. On `Err` nothing changes, the key allocator included.
+    /// [`DecodeError::NotVerified`]: `held` is not for this reply, this grid, this session or
+    /// this draft revision. Any edit, undo, redo or read since the match changes the revision.
     pub fn readback_after_apply(
         &mut self,
         reply: &RawReply,
         grid: Arc<Grid>,
         held: &TargetHeld,
     ) -> Result<Vec<DecodeNote>, DecodeError> {
-        let draft = self.history.layout();
-        if fingerprint(&canon(draft)) != held.target() {
+        if !held.is_for(reply, &grid, self.id, self.revision) {
             return Err(DecodeError::NotVerified);
         }
-        let (layout, notes) = decode(reply, grid, Prev::Held(draft), &mut self.keys)?;
-        if fingerprint(&canon(&layout)) != held.read() {
-            return Err(DecodeError::NotVerified);
-        }
+        let mut keys = self.keys.clone();
+        let (layout, notes) = decode(reply, grid, Prev::Held(self.layout()), &mut keys)?;
+        self.keys = keys;
         self.set_base(layout);
         Ok(notes)
     }
@@ -97,6 +140,15 @@ impl Session {
     fn set_base(&mut self, layout: Layout) {
         self.base = layout.clone();
         self.history = History::new(layout);
+        self.revision += 1;
+    }
+
+    /// Count a change of the draft when `changed`, and pass `out` through.
+    fn bump<T>(revision: &mut u64, changed: bool, out: T) -> T {
+        if changed {
+            *revision += 1;
+        }
+        out
     }
 
     /// The draft: the base plus the edits.
@@ -119,34 +171,45 @@ impl Session {
 
     /// Step back. Returns `false` when there is nothing to undo.
     pub fn undo(&mut self) -> bool {
-        self.history.undo()
+        let done = self.history.undo();
+        Self::bump(&mut self.revision, done, done)
     }
 
     /// Step forward. Returns `false` when there is nothing to redo.
     pub fn redo(&mut self) -> bool {
-        self.history.redo()
+        let done = self.history.redo();
+        Self::bump(&mut self.revision, done, done)
     }
 
-    // Each edit below runs the `Layout` op of the same name on the current layout. On `Ok` the
-    // result becomes current and the old layout goes on the undo stack. On `Err` nothing changes.
+    /// Run `f` on the draft. On `Ok` the result becomes the draft and the old one goes on the
+    /// undo stack. On `Err` nothing changes.
+    fn edit(
+        &mut self,
+        f: impl FnOnce(&Layout, &mut KeyAlloc) -> Result<Layout, EditError>,
+    ) -> Result<&Layout, EditError> {
+        let keys = &mut self.keys;
+        let out = self.history.apply(|l| f(l, keys));
+        Self::bump(&mut self.revision, out.is_ok(), out)
+    }
+
+    // Each edit below runs the `Layout` op of the same name through `edit`.
 
     pub fn move_item(&mut self, item: &ItemId, to: Place) -> Result<&Layout, EditError> {
-        self.history.apply(|l| l.move_item(item, to))
+        self.edit(|l, _| l.move_item(item, to))
     }
 
     pub fn move_to_new_page(&mut self, item: &ItemId, index: u8) -> Result<&Layout, EditError> {
-        let keys = &mut self.keys;
-        self.history
-            .apply(|l| l.move_to_new_page(item, index, keys))
+        self.edit(|l, keys| l.move_to_new_page(item, index, keys))
     }
 
     /// Returns the removed icon, as data for the caller.
     pub fn to_library(&mut self, item: &ItemId) -> Result<Icon, EditError> {
-        self.history.apply_with(|l| l.to_library(item))
+        let out = self.history.apply_with(|l| l.to_library(item));
+        Self::bump(&mut self.revision, out.is_ok(), out)
     }
 
     pub fn from_library(&mut self, icon: Icon, to: Place) -> Result<&Layout, EditError> {
-        self.history.apply(|l| l.from_library(icon, to))
+        self.edit(|l, _| l.from_library(icon, to))
     }
 
     pub fn from_library_to_new_page(
@@ -154,9 +217,7 @@ impl Session {
         icon: Icon,
         index: u8,
     ) -> Result<&Layout, EditError> {
-        let keys = &mut self.keys;
-        self.history
-            .apply(|l| l.from_library_to_new_page(icon, index, keys))
+        self.edit(|l, keys| l.from_library_to_new_page(icon, index, keys))
     }
 
     pub fn create_folder(
@@ -165,25 +226,23 @@ impl Session {
         onto: &ItemId,
         name: &str,
     ) -> Result<&Layout, EditError> {
-        let keys = &mut self.keys;
-        self.history
-            .apply(|l| l.create_folder(dragged, onto, name, keys))
+        self.edit(|l, keys| l.create_folder(dragged, onto, name, keys))
     }
 
     pub fn rename_folder(&mut self, key: FolderKey, name: &str) -> Result<&Layout, EditError> {
-        self.history.apply(|l| l.rename_folder(key, name))
+        self.edit(|l, _| l.rename_folder(key, name))
     }
 
     pub fn dissolve_folder(&mut self, key: FolderKey) -> Result<&Layout, EditError> {
-        self.history.apply(|l| l.dissolve_folder(key))
+        self.edit(|l, _| l.dissolve_folder(key))
     }
 
     pub fn pin(&mut self, item: &ItemId, cell: Cell) -> Result<&Layout, EditError> {
-        self.history.apply(|l| l.pin(item, cell))
+        self.edit(|l, _| l.pin(item, cell))
     }
 
     pub fn unpin(&mut self, item: &ItemId) -> Result<&Layout, EditError> {
-        self.history.apply(|l| l.unpin(item))
+        self.edit(|l, _| l.unpin(item))
     }
 }
 
@@ -194,7 +253,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::compare::{ReadbackPolicy, WriteFacts, compare};
+    use crate::compare::{ReadbackPolicy, WriteFacts};
     use crate::decode::DecodeError;
     use crate::edit::EditError;
     use crate::id::{KeyKind, KeysExhausted};
@@ -284,14 +343,15 @@ mod tests {
         s.move_to_new_page(&id(1), 2).unwrap();
         let draft: Vec<_> = s.layout().pages().iter().map(|p| p.key()).collect();
         let r = reply(&[&[2], &[3, 4], &[1]]);
-        let read = Session::read(&r, Arc::new(Grid::default())).unwrap().0;
-        let v = compare(
-            read.layout(),
-            s.layout(),
-            s.base(),
-            &WriteFacts::default(),
-            &ReadbackPolicy::default(),
-        );
+        let v = s
+            .compare_readback(
+                &r,
+                Arc::new(Grid::default()),
+                &s.base().clone(),
+                &WriteFacts::default(),
+                &ReadbackPolicy::default(),
+            )
+            .unwrap();
         s.readback_after_apply(&r, Arc::new(Grid::default()), v.held().unwrap())
             .unwrap();
         let read: Vec<_> = s.layout().pages().iter().map(|p| p.key()).collect();

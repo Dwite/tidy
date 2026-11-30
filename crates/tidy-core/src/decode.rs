@@ -19,8 +19,8 @@ use crate::item::{
     Class, DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Tile, Widget, anon_id,
     classify, icon_display_id, widget_display_id,
 };
-use crate::keys::{Score, unambiguous_matches};
-use crate::layout::{Grid, Layout, Page, PageLock, Pins, ReadOnly};
+use crate::keys::{Score, Side, unambiguous_matches};
+use crate::layout::{Exact, Grid, Layout, Page, PageLock, Pins, ReadOnly};
 use crate::nonempty::NonEmptyVec;
 use crate::place::place_page;
 use crate::raw::{RawDict, RawReply};
@@ -142,37 +142,38 @@ pub fn error_envelope(reply: &RawReply) -> Option<Arc<str>> {
 struct TopLevel<'a> {
     dock: &'a [Value],
     pages: Vec<(usize, &'a [Value])>,
-    unknown_top: bool,
+    /// Top-level entries we do not model, by where they were (G3). Empty when there are none.
+    unknown: Dictionary,
+}
+
+impl TopLevel<'_> {
+    fn unknown(&mut self, at: String, v: Value, notes: &mut Vec<DecodeNote>) {
+        notes.push(DecodeNote::UnknownTopLevelShape);
+        self.unknown.insert(at, v);
+    }
 }
 
 fn split_top_level<'a>(root: &'a Value, notes: &mut Vec<DecodeNote>) -> TopLevel<'a> {
     let mut top = TopLevel {
         dock: &[],
         pages: Vec::new(),
-        unknown_top: false,
+        unknown: Dictionary::new(),
     };
     match root {
         Value::Array(lists) => {
             if lists.is_empty() {
-                notes.push(DecodeNote::UnknownTopLevelShape);
-                top.unknown_top = true;
+                top.unknown("root".to_owned(), root.clone(), notes);
             }
             for (i, v) in lists.iter().enumerate() {
                 match v {
                     Value::Array(items) if i == 0 => top.dock = items,
                     Value::Array(items) => top.pages.push((i - 1, items)),
-                    _ => {
-                        notes.push(DecodeNote::UnknownTopLevelShape);
-                        top.unknown_top = true;
-                    }
+                    _ => top.unknown(format!("list {i}"), v.clone(), notes),
                 }
             }
         }
         Value::Dictionary(d) => split_legacy_dictionary(d, &mut top, notes),
-        _ => {
-            notes.push(DecodeNote::UnknownTopLevelShape);
-            top.unknown_top = true;
-        }
+        _ => top.unknown("root".to_owned(), root.clone(), notes),
     }
     top
 }
@@ -182,30 +183,35 @@ fn split_legacy_dictionary<'a>(
     top: &mut TopLevel<'a>,
     notes: &mut Vec<DecodeNote>,
 ) {
-    for k in d.keys() {
+    for (k, v) in d {
         if !KNOWN_TOP_LEVEL.contains(&k.as_str()) {
             notes.push(DecodeNote::UnknownTopLevelKey(Arc::from(k.as_str())));
-            top.unknown_top = true;
+            top.unknown.insert(format!("key {k}"), v.clone());
         }
     }
-    if let Some(Value::Array(items)) = d.get("buttonBar") {
-        top.dock = items;
-    } else {
-        notes.push(DecodeNote::UnknownTopLevelShape);
-        top.unknown_top = true;
+    match d.get("buttonBar") {
+        Some(Value::Array(items)) => top.dock = items,
+        other => top.unknown(
+            "buttonBar".to_owned(),
+            other.cloned().unwrap_or(Value::Boolean(false)),
+            notes,
+        ),
     }
-    if let Some(Value::Array(lists)) = d.get("iconLists") {
-        for (i, v) in lists.iter().enumerate() {
-            if let Value::Array(items) = v {
-                top.pages.push((i, items));
-            } else {
-                notes.push(DecodeNote::UnknownTopLevelShape);
-                top.unknown_top = true;
+    match d.get("iconLists") {
+        Some(Value::Array(lists)) => {
+            for (i, v) in lists.iter().enumerate() {
+                if let Value::Array(items) = v {
+                    top.pages.push((i, items));
+                } else {
+                    top.unknown(format!("iconLists {i}"), v.clone(), notes);
+                }
             }
         }
-    } else {
-        notes.push(DecodeNote::UnknownTopLevelShape);
-        top.unknown_top = true;
+        other => top.unknown(
+            "iconLists".to_owned(),
+            other.cloned().unwrap_or(Value::Boolean(false)),
+            notes,
+        ),
     }
 }
 
@@ -213,10 +219,8 @@ fn split_legacy_dictionary<'a>(
 struct DraftPage {
     source_index: usize,
     tiles: Vec<Tile>,
-    /// What decode left out of the model on this page (see `Page::unmodeled`).
-    unmodeled: Option<RawDict>,
-    /// An item inside broke our model.
-    non_model: bool,
+    /// `Some` when an item inside broke our model (see `Page::exact`).
+    exact: Option<Exact>,
 }
 
 struct Cx<'g> {
@@ -224,11 +228,6 @@ struct Cx<'g> {
     notes: Vec<DecodeNote>,
     /// Hands out placeholder folder keys. Real keys come from the session's `KeyAlloc`.
     tmp: KeyAlloc,
-    /// The entries of the current container (the dock or one page) left out of the model, each
-    /// as `[where, entry]`, in reading order.
-    dropped: Vec<Value>,
-    /// Folders seen so far in the current container. Names the folder of a dropped entry.
-    folders: usize,
 }
 
 fn icon_of(raw: RawDict, kind: IconKind) -> Icon {
@@ -251,45 +250,14 @@ impl Cx<'_> {
         v.as_dictionary().map(|d| RawDict::new(d.clone()))
     }
 
-    /// Start a container: the dock or one page.
-    fn begin_container(&mut self) {
-        self.dropped.clear();
-        self.folders = 0;
-    }
-
-    /// Record an entry the model leaves out, so a readback still sees it (see `canon`).
-    fn drop_entry(&mut self, at: String, entry: Value) {
-        self.dropped
-            .push(Value::Array(vec![Value::String(at), entry]));
-    }
-
-    /// What the current container left out, or `None`.
-    fn end_container(&mut self) -> Option<RawDict> {
-        (!self.dropped.is_empty()).then(|| {
-            let mut wrap = Dictionary::new();
-            wrap.insert(
-                "dropped".to_owned(),
-                Value::Array(std::mem::take(&mut self.dropped)),
-            );
-            RawDict::new(wrap)
-        })
-    }
-
     /// One folder page. `None` when it has no icons. The flag says something broke the model.
-    /// `at` names the page for a dropped entry.
-    fn folder_page(
-        &mut self,
-        items: &[Value],
-        site: NoteSite,
-        at: &str,
-    ) -> (Option<FolderPage>, bool) {
+    fn folder_page(&mut self, items: &[Value], site: NoteSite) -> (Option<FolderPage>, bool) {
         let mut broke = false;
         let mut icons = Vec::with_capacity(items.len());
         for item in items {
             let Some(child) = Self::dict(item) else {
                 broke = true;
                 self.notes.push(DecodeNote::NonDictionaryItem(site));
-                self.drop_entry(at.to_owned(), item.clone());
                 continue;
             };
             icons.push(match classify(&child) {
@@ -313,27 +281,22 @@ impl Cx<'_> {
         if page.is_none() {
             broke = true;
             self.notes.push(DecodeNote::EmptyFolderPageDropped(site));
-            self.drop_entry(at.to_owned(), Value::Array(Vec::new()));
         }
         (page, broke)
     }
 
     /// Returns the folder and whether something inside broke our model.
     fn folder(&mut self, raw: &RawDict, site: NoteSite) -> Result<(Folder, bool), KeysExhausted> {
-        let at = format!("folder {}", self.folders);
-        self.folders += 1;
         let mut non_model = false;
         let mut pages = Vec::new();
         if let Some(Value::Array(lists)) = raw.get("iconLists") {
-            for (i, list) in lists.iter().enumerate() {
-                let page_at = format!("{at} page {i}");
+            for list in lists {
                 let Value::Array(items) = list else {
                     non_model = true;
                     self.notes.push(DecodeNote::FolderWithoutPages(site));
-                    self.drop_entry(page_at, list.clone());
                     continue;
                 };
-                let (page, broke) = self.folder_page(items, site, &page_at);
+                let (page, broke) = self.folder_page(items, site);
                 non_model |= broke;
                 if let Some(p) = page {
                     pages.push(p);
@@ -342,14 +305,11 @@ impl Cx<'_> {
         } else {
             non_model = true;
             self.notes.push(DecodeNote::FolderWithoutPages(site));
-            let lists = raw.get("iconLists").cloned();
-            self.drop_entry(at.clone(), lists.unwrap_or(Value::Boolean(false)));
         }
         // `iconLists: []`. `Layout::new` refuses a folder with no page, so it is outside the model.
         if pages.is_empty() && !non_model {
             non_model = true;
             self.notes.push(DecodeNote::FolderWithoutPages(site));
-            self.drop_entry(at, Value::Array(Vec::new()));
         }
 
         let custom = match raw.get("displayName") {
@@ -563,14 +523,31 @@ fn assign_folder_keys(
     let matches = if let Prev::Held(_) = prev {
         by_position(new_info.len(), old_info.len())
     } else {
-        unambiguous_matches(new_info.len(), old_info.len(), |i, j| {
-            let s = Score::of(
-                &new_info[i].2,
-                &old_info[j].2,
-                new_info[i].1 == old_info[j].1,
-            );
-            (s.strong_overlap() || s.named_overlap()).then_some(s)
-        })
+        let split = |info: &[(FolderKey, FolderName, HashSet<ItemId>)]| {
+            info.iter()
+                .map(|(_, name, members)| (members.clone(), Some(name.clone())))
+                .unzip::<_, _, Vec<_>, Vec<_>>()
+        };
+        let (new_members, new_names) = split(&new_info);
+        let (old_members, old_names) = split(&old_info);
+        unambiguous_matches(
+            &Side {
+                members: &new_members,
+                tags: &new_names,
+            },
+            &Side {
+                members: &old_members,
+                tags: &old_names,
+            },
+            |i, j| {
+                let s = Score::of(
+                    &new_info[i].2,
+                    &old_info[j].2,
+                    new_info[i].1 == old_info[j].1,
+                );
+                (s.strong_overlap() || s.named_overlap()).then_some(s)
+            },
+        )
     };
     let mapping: HashMap<FolderKey, FolderKey> = new_info
         .iter()
@@ -629,18 +606,14 @@ pub(crate) fn decode(
         grid: &grid,
         notes,
         tmp: KeyAlloc::new(),
-        dropped: Vec::new(),
-        folders: 0,
     };
 
     // Items.
     let mut dock_model_break = false;
     let mut dock: Vec<DockTile> = Vec::with_capacity(top.dock.len());
-    cx.begin_container();
     for item in top.dock {
         let Some(raw) = Cx::dict(item) else {
             cx.notes.push(DecodeNote::NonDictionaryItem(NoteSite::Dock));
-            cx.drop_entry("item".to_owned(), item.clone());
             dock_model_break = true;
             continue;
         };
@@ -648,17 +621,15 @@ pub(crate) fn decode(
         dock_model_break |= broke;
         dock.push(t);
     }
-    let dock_unmodeled = cx.end_container();
+    let dock_exact = dock_model_break.then(|| Exact::of(top.dock));
     let mut drafts: Vec<DraftPage> = Vec::with_capacity(top.pages.len());
     for (source_index, items) in &top.pages {
         let site = NoteSite::Page(*source_index);
         let mut tiles = Vec::with_capacity(items.len());
         let mut non_model = false;
-        cx.begin_container();
         for item in *items {
             let Some(raw) = Cx::dict(item) else {
                 cx.notes.push(DecodeNote::NonDictionaryItem(site));
-                cx.drop_entry("item".to_owned(), item.clone());
                 non_model = true;
                 continue;
             };
@@ -675,8 +646,7 @@ pub(crate) fn decode(
         drafts.push(DraftPage {
             source_index: *source_index,
             tiles,
-            unmodeled: cx.end_container(),
-            non_model,
+            exact: non_model.then(|| Exact::of(items)),
         });
     }
 
@@ -708,7 +678,8 @@ pub(crate) fn decode(
     }
     let grid_mismatch =
         dock.len() > usize::from(grid.dock_slots) || pages.len() > usize::from(grid.max_pages);
-    let read_only = if top.unknown_top {
+    let top_exact = (!top.unknown.is_empty()).then(|| Exact::of(&[Value::Dictionary(top.unknown)]));
+    let read_only = if top_exact.is_some() {
         Some(ReadOnly::UnknownTopLevel)
     } else if grid_mismatch {
         Some(ReadOnly::GridMismatch)
@@ -719,15 +690,19 @@ pub(crate) fn decode(
     };
 
     Ok((
-        Layout::from_decoded(grid, dock, pages, read_only, dock_unmodeled),
+        Layout::from_decoded(grid, dock, pages, read_only, dock_exact, top_exact),
         notes,
     ))
 }
 
+fn exact_hash(e: Option<&Exact>) -> Option<u128> {
+    e.map(|e| e.hash)
+}
+
 /// Give each draft page a lock and a key (G5), and reuse unchanged pages from `prev`.
 ///
-/// A page with no tiles has no members to match on. It reuses a key only when the entries
-/// decode left out are the same as the old page's.
+/// A page with no tiles has no members to match on. It reuses a key only when its raw content
+/// (see `Page::exact`) is the same as the old page's.
 fn build_pages(
     drafts: Vec<DraftPage>,
     prev: Prev<'_>,
@@ -736,7 +711,10 @@ fn build_pages(
     notes: &mut Vec<DecodeNote>,
 ) -> Result<Vec<Arc<Page>>, KeysExhausted> {
     let new_members: Vec<HashSet<ItemId>> = drafts.iter().map(|d| page_members(&d.tiles)).collect();
-    let new_unmodeled: Vec<Option<RawDict>> = drafts.iter().map(|d| d.unmodeled.clone()).collect();
+    let new_exact: Vec<Option<u128>> = drafts
+        .iter()
+        .map(|d| exact_hash(d.exact.as_ref()))
+        .collect();
     // Every decoded page counts (decode skips `[]`), so only the old side can have empty pages.
     let old_pages: Vec<&Arc<Page>> = prev
         .layout()
@@ -744,25 +722,38 @@ fn build_pages(
         .unwrap_or_default();
     let old_members: Vec<HashSet<ItemId>> =
         old_pages.iter().map(|p| page_members(p.tiles())).collect();
+    let old_exact: Vec<Option<u128>> = old_pages
+        .iter()
+        .map(|p| exact_hash(p.exact.as_ref()))
+        .collect();
     let matches = if let Prev::Held(_) = prev {
         by_position(drafts.len(), old_pages.len())
     } else {
-        unambiguous_matches(drafts.len(), old_pages.len(), |i, j| {
-            let s = Score::of(&new_members[i], &old_members[j], false);
-            let eligible = if s.both_empty() {
-                new_unmodeled[i].is_some() && new_unmodeled[i] == old_pages[j].unmodeled
-            } else {
-                s.strong_overlap()
-            };
-            eligible.then_some(s)
-        })
+        unambiguous_matches(
+            &Side {
+                members: &new_members,
+                tags: &new_exact,
+            },
+            &Side {
+                members: &old_members,
+                tags: &old_exact,
+            },
+            |i, j| {
+                let s = Score::of(&new_members[i], &old_members[j], false);
+                let eligible = if s.both_empty() {
+                    new_exact[i].is_some() && new_exact[i] == old_exact[j]
+                } else {
+                    s.strong_overlap()
+                };
+                eligible.then_some(s)
+            },
+        )
     };
     drafts
         .into_iter()
-        .zip(new_unmodeled)
         .zip(matches)
-        .map(|((d, unmodeled), m)| {
-            let (lock, overflow) = page_lock(&d.tiles, d.non_model, grid);
+        .map(|(d, m)| {
+            let (lock, overflow) = page_lock(&d.tiles, d.exact.is_some(), grid);
             if overflow {
                 notes.push(DecodeNote::PageOverCapacity {
                     page: d.source_index,
@@ -774,7 +765,7 @@ fn build_pages(
                 tiles: d.tiles,
                 pins: Pins::default(),
                 lock,
-                unmodeled,
+                exact: d.exact,
             };
             // `==` compares raw dictionaries with `RawDict::same_repr` (see the dock above).
             Ok(match m {

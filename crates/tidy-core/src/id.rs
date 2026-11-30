@@ -159,7 +159,10 @@ pub enum KeyKind {
 ///
 /// Keys count up from 1 to `u32::MAX`. After that the kind is exhausted and every request fails
 /// with [`KeysExhausted`]. It never repeats a key.
-#[derive(Debug)]
+///
+/// `Clone` lets a session try a read on a copy and keep exactly one of the two: the copy on
+/// success, the original on failure.
+#[derive(Clone, Debug)]
 pub(crate) struct KeyAlloc {
     /// The next key of each kind. `None` once `u32::MAX` was handed out.
     next_folder: Option<NonZeroU32>,
