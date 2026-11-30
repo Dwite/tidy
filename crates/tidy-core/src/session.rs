@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use crate::change::{Conflict, ConflictReason, Library, diff, replay};
+use crate::change::{Conflict, ConflictReason, diff, replay};
 use crate::decode::{DecodeError, DecodeNote, decode};
 use crate::edit::{EditError, Place};
 use crate::history::History;
@@ -71,15 +71,15 @@ impl Session {
     /// Read the phone again and keep the user's edits. This is [`Session::reread`] for an app
     /// that holds a draft the user does not want to lose.
     ///
-    /// The draft's edits are the change list `diff(old base, draft)`. The phone is the new base.
-    /// The list is replayed onto the new base, and the result is the new draft. The edits that
-    /// no longer apply (the app is gone, the page is gone, the item went elsewhere, the page is
-    /// full or locked, see [`ConflictReason`]) are not applied, and come back as conflicts for the
-    /// app to show. Nothing is applied half way, and nothing is guessed.
+    /// The phone is the new base. The new draft is [`replay`] of the old base, the draft and the
+    /// new read: each part of the layout (the dock, a page, a folder, the page list) comes from
+    /// the draft when only the user changed it, and from the phone otherwise. The edits that touch
+    /// a part the phone changed too are not kept, and come back as conflicts for the app to show
+    /// (see [`ConflictReason`]). When the rest does not merge safely without them, no edit is kept
+    /// and every edit is a conflict. Nothing is guessed.
     ///
-    /// `lib` supplies the apps that the draft brought in from the App Library: the icons that
-    /// [`Session::to_library`] gave to the caller. The edits are one undo step: undo goes to the
-    /// new base, and redo is cleared. With no edits the draft is the new base.
+    /// The edits are one undo step: undo goes to the new base, and redo is cleared. With no edits
+    /// the draft is the new base.
     ///
     /// Keys: pages and folders of the draft that the phone does not have (the draft made them)
     /// keep the keys the draft gave them. Pages and folders of the new base match the old base
@@ -90,19 +90,19 @@ impl Session {
         &mut self,
         reply: &RawReply,
         grid: Arc<Grid>,
-        lib: &Library,
     ) -> Result<(Vec<DecodeNote>, Vec<Conflict>), DecodeError> {
-        let edits = diff(&self.base, self.history.layout());
+        let old = self.base.clone();
+        let draft = self.history.layout().clone();
         let notes = self.reread(reply, grid)?;
-        let conflicts = match replay(&self.base, &edits, lib) {
+        let conflicts = match replay(&old, &draft, &self.base) {
             Ok(r) => {
-                if !edits.is_empty() && r.layout != self.base {
+                if r.layout != self.base {
                     self.history.push(r.layout);
                 }
                 r.conflicts
             }
             // The new base is view-only: it refuses every edit.
-            Err(e) => edits
+            Err(e) => diff(&old, &draft)
                 .iter()
                 .map(|c| Conflict {
                     change: c.clone(),
@@ -348,34 +348,33 @@ mod tests {
             .0
     }
 
+    fn on_page(p: crate::id::PageKey, index: u8) -> Place {
+        Place {
+            container: crate::edit::Container::Page(p),
+            index,
+        }
+    }
+
     #[test]
     fn the_edits_move_onto_the_new_base() {
-        let mut s = read(&[&[1, 2, 3], &[4, 5]]);
+        let mut s = read(&[&[1, 2, 3], &[4, 5], &[6, 7]]);
         let p2 = s.layout().pages()[1].key();
-        s.move_item(
-            &id(1),
-            Place {
-                container: crate::edit::Container::Page(p2),
-                index: 0,
-            },
-        )
-        .unwrap();
+        s.move_item(&id(1), on_page(p2, 0)).unwrap();
         s.move_to_new_page(&id(5), 2).unwrap();
-        // The phone got app 9 on page 1 meanwhile.
+        // The phone got app 9 on page 3 meanwhile.
         let (_, conflicts) = s
             .reread_keeping_edits(
-                &reply(&[&[9, 1, 2, 3], &[4, 5]]),
+                &reply(&[&[1, 2, 3], &[4, 5], &[9, 6, 7]]),
                 Arc::new(Grid::default()),
-                &Library::new(),
             )
             .unwrap();
         assert_eq!(conflicts, vec![]);
-        // The phone's page 1 keeps app 9, and the edits are on top of it.
-        assert_eq!(tile_ids(s.layout(), 0), [id(9), id(2), id(3)]);
+        assert_eq!(tile_ids(s.layout(), 0), [id(2), id(3)]);
         assert_eq!(tile_ids(s.layout(), 1), [id(1), id(4)]);
         assert_eq!(tile_ids(s.layout(), 2), [id(5)]);
+        assert_eq!(tile_ids(s.layout(), 3), [id(9), id(6), id(7)]);
         // The base is what the phone sent, and one undo gets back to it.
-        assert_eq!(tile_ids(s.base(), 0), [id(9), id(1), id(2), id(3)]);
+        assert_eq!(tile_ids(s.base(), 2), [id(9), id(6), id(7)]);
         assert!(s.can_undo());
         assert!(s.undo());
         assert_eq!(s.layout(), s.base());
@@ -383,27 +382,39 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_that_no_longer_applies_is_reported_and_the_rest_is_kept() {
-        let mut s = read(&[&[1, 2, 3], &[4, 5]]);
-        let p2 = s.layout().pages()[1].key();
-        let to_p2 = |index| Place {
-            container: crate::edit::Container::Page(p2),
-            index,
-        };
-        s.move_item(&id(3), to_p2(0)).unwrap();
-        s.move_item(&id(1), to_p2(0)).unwrap();
-        // The phone lost app 3.
+    fn an_edit_of_a_page_the_phone_changed_is_reported_and_the_rest_is_kept() {
+        let mut s = read(&[&[1, 2, 3], &[4, 5], &[6, 7]]);
+        let (p1, p3) = (s.layout().pages()[0].key(), s.layout().pages()[2].key());
+        s.move_item(&id(3), on_page(p1, 0)).unwrap();
+        s.move_item(&id(7), on_page(p3, 0)).unwrap();
+        // The phone got app 9 on page 1.
         let (_, conflicts) = s
             .reread_keeping_edits(
-                &reply(&[&[1, 2], &[4, 5]]),
+                &reply(&[&[1, 2, 3, 9], &[4, 5], &[6, 7]]),
                 Arc::new(Grid::default()),
-                &Library::new(),
             )
             .unwrap();
         assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].reason, ConflictReason::ItemMissing);
-        assert_eq!(tile_ids(s.layout(), 0), [id(2)]);
-        assert_eq!(tile_ids(s.layout(), 1), [id(1), id(4), id(5)]);
+        assert_eq!(
+            conflicts[0].reason,
+            ConflictReason::BothChanged(crate::change::Part::Page(p1))
+        );
+        assert_eq!(tile_ids(s.layout(), 0), [id(1), id(2), id(3), id(9)]);
+        assert_eq!(tile_ids(s.layout(), 2), [id(7), id(6)]);
+    }
+
+    #[test]
+    fn no_edit_is_kept_when_the_rest_needs_the_one_that_conflicts() {
+        let mut s = read(&[&[1, 2, 3], &[4, 5]]);
+        let p2 = s.layout().pages()[1].key();
+        s.move_item(&id(3), on_page(p2, 0)).unwrap();
+        s.move_item(&id(1), on_page(p2, 0)).unwrap();
+        // The phone lost app 3. Page 2 alone would show app 1 twice.
+        let (_, conflicts) = s
+            .reread_keeping_edits(&reply(&[&[1, 2], &[4, 5]]), Arc::new(Grid::default()))
+            .unwrap();
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(s.layout(), s.base());
     }
 
     #[test]
@@ -417,11 +428,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let (_, conflicts) = s
-            .reread_keeping_edits(
-                &reply(&[&[1, 2, 3, 4]]),
-                Arc::new(Grid::default()),
-                &Library::new(),
-            )
+            .reread_keeping_edits(&reply(&[&[1, 2, 3, 4]]), Arc::new(Grid::default()))
             .unwrap();
         assert_eq!(conflicts, vec![]);
         assert_eq!(s.layout().pages().len(), 2);
@@ -436,26 +443,15 @@ mod tests {
     }
 
     #[test]
-    fn an_app_that_came_from_the_library_comes_back_from_the_caller() {
+    fn an_app_that_came_from_the_library_is_in_the_draft() {
         let mut s = read(&[&[1, 2, 3]]);
         let icon = s.to_library(&id(3)).unwrap();
         let p1 = s.layout().pages()[0].key();
-        s.from_library(
-            icon.clone(),
-            Place {
-                container: crate::edit::Container::Page(p1),
-                index: 0,
-            },
-        )
-        .unwrap();
+        s.from_library(icon, on_page(p1, 0)).unwrap();
         s.to_library(&id(2)).unwrap();
-        // The phone has app 2 and 3 on screen as before. App 3 is on screen already.
-        let mut lib = Library::new();
-        lib.insert_icon(icon);
         let (_, conflicts) = s
-            .reread_keeping_edits(&reply(&[&[1, 2, 3]]), Arc::new(Grid::default()), &lib)
+            .reread_keeping_edits(&reply(&[&[1, 2, 3]]), Arc::new(Grid::default()))
             .unwrap();
-        // `to_library(3)` then `from_library(3)` leaves app 3 on screen, moved to the front.
         assert_eq!(conflicts, vec![]);
         assert_eq!(tile_ids(s.layout(), 0), [id(3), id(1)]);
     }
@@ -474,33 +470,19 @@ mod tests {
     fn an_app_the_phone_shows_twice_is_not_brought_in_or_sent_away() {
         let mut s = read(&[&[1, 2], &[4]]);
         let p1 = s.layout().pages()[0].key();
-        let icon = crate::testkit::app(3);
-        s.from_library(
-            icon.clone(),
-            Place {
-                container: crate::edit::Container::Page(p1),
-                index: 1,
-            },
-        )
-        .unwrap();
+        s.from_library(crate::testkit::app(3), on_page(p1, 1))
+            .unwrap();
         s.to_library(&id(4)).unwrap();
-        let mut lib = Library::new();
-        lib.insert_icon(icon);
         // The phone shows app 3 twice and app 4 twice. Decode gives each copy an anonymous id.
         let (_, conflicts) = s
-            .reread_keeping_edits(
-                &reply(&[&[1, 2, 3, 3], &[4, 4]]),
-                Arc::new(Grid::default()),
-                &lib,
-            )
+            .reread_keeping_edits(&reply(&[&[1, 2, 3, 3], &[4, 4]]), Arc::new(Grid::default()))
             .unwrap();
-        let reasons: Vec<_> = conflicts.iter().map(|c| c.reason.clone()).collect();
-        assert_eq!(
-            reasons,
-            vec![
-                ConflictReason::Duplicated { copies: 2 },
-                ConflictReason::Duplicated { copies: 2 }
-            ]
+        assert_ne!(conflicts, vec![]);
+        assert!(
+            conflicts
+                .iter()
+                .all(|c| matches!(c.reason, ConflictReason::BothChanged(_))),
+            "{conflicts:?}"
         );
         assert_eq!(copies_of(s.layout(), 3), 2);
         assert_eq!(copies_of(s.layout(), 4), 2);
@@ -523,7 +505,7 @@ mod tests {
         let many: Vec<Vec<u32>> = (1..=16).map(|n| vec![n]).collect();
         let many: Vec<&[u32]> = many.iter().map(Vec::as_slice).collect();
         let (_, conflicts) = s
-            .reread_keeping_edits(&reply(&many), Arc::new(Grid::default()), &Library::new())
+            .reread_keeping_edits(&reply(&many), Arc::new(Grid::default()))
             .unwrap();
         assert_eq!(conflicts.len(), 1);
         assert!(matches!(
@@ -543,7 +525,7 @@ mod tests {
         ))
         .unwrap();
         assert!(
-            s.reread_keeping_edits(&bad, Arc::new(Grid::default()), &Library::new())
+            s.reread_keeping_edits(&bad, Arc::new(Grid::default()))
                 .is_err()
         );
         assert_eq!(s.layout(), &draft);
@@ -554,11 +536,7 @@ mod tests {
     fn no_edits_make_the_draft_the_new_base() {
         let mut s = read(&[&[1, 2, 3]]);
         let (_, conflicts) = s
-            .reread_keeping_edits(
-                &reply(&[&[1, 2, 3, 4]]),
-                Arc::new(Grid::default()),
-                &Library::new(),
-            )
+            .reread_keeping_edits(&reply(&[&[1, 2, 3, 4]]), Arc::new(Grid::default()))
             .unwrap();
         assert_eq!(conflicts, vec![]);
         assert_eq!(s.layout(), s.base());

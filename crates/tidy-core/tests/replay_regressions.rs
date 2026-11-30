@@ -1,9 +1,10 @@
-//! Replay onto a changed base, the cases of the PR 9 review, round 2. Each one put an item
-//! somewhere the draft did not, removed another item than the draft did, or showed an item
-//! twice, and reported no conflict. Each must come back as a conflict now.
+//! Replay onto a changed phone, the cases of the PR 9 review, round 3. The per-change replay put
+//! an item somewhere the draft did not, acted on another item than the draft meant, or kept a
+//! change whose effect was gone, and reported no conflict. The three-way merge must give a
+//! conflict or the right layout, never the wrong one.
 //!
 //! The layouts are read from synthetic replies. Separate reads of similar replies give the same
-//! page and folder keys, so a list made between two of them replays onto a third.
+//! page and folder keys, which is how a phone could show a key the draft made.
 
 mod common;
 
@@ -12,11 +13,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use plist::{Dictionary, Value};
 use tidy_core::{
-    Container, DockTile, Grid, ItemId, Layout, Library, Place, RawReply, Session, Tile, diff,
-    replay,
+    Cell, Conflict, ConflictReason, Container, DockTile, FolderName, Grid, ItemId, Layout, Part,
+    Place, RawReply, Session, Tile, replay,
 };
 
-use common::{all_ids, display, folders};
+use common::{display, folders};
 
 fn dict(pairs: &[(&str, Value)]) -> Value {
     let mut d = Dictionary::new();
@@ -35,13 +36,13 @@ fn app(name: &str) -> Value {
     dict(&[("bundleIdentifier", s(&id)), ("displayIdentifier", s(&id))])
 }
 
-fn widget(name: &str, size: &str) -> Value {
-    dict(&[
-        ("elementType", s("widget")),
-        ("iconType", s("custom")),
-        ("displayIdentifier", s(&format!("com.example.{name}"))),
-        ("gridSize", s(size)),
-    ])
+/// A web clip. Without a display id the read gives it an anonymous id.
+fn clip(name: Option<&str>) -> Value {
+    let url = ("webClipURL", s("https://example.invalid/"));
+    match name {
+        Some(n) => dict(&[("displayIdentifier", s(&format!("com.example.{n}"))), url]),
+        None => dict(&[url]),
+    }
 }
 
 fn folder(name: &str, pages: Vec<Vec<Value>>) -> Value {
@@ -80,252 +81,240 @@ fn apps(names: &[&str]) -> Vec<Value> {
     names.iter().map(|n| app(n)).collect()
 }
 
-/// Every library item of the layouts: what a caller that kept them would hold.
-fn library(layouts: &[&Layout]) -> Library {
-    let mut lib = Library::new();
-    for l in layouts {
-        let from = Library::from_layout(l);
-        for id in all_ids(l) {
-            if let Some(t) = from.get(&id) {
-                lib.insert(t.clone());
-            }
-        }
-    }
-    lib
+fn at(container: Container, index: u8) -> Place {
+    Place { container, index }
 }
 
-/// How many items on screen were read with display id `name`, under any id.
-fn shown(l: &Layout, name: &str) -> usize {
-    let want = format!("com.example.{name}");
-    let is = |raw: &tidy_core::RawDict| raw.get_str("displayIdentifier") == Some(want.as_str());
-    let mut n = 0;
-    for t in l.dock() {
-        match t {
-            DockTile::Icon(i) => n += usize::from(is(i.raw())),
-            DockTile::Folder(f) => n += f.icons().filter(|i| is(i.raw())).count(),
-        }
-    }
-    for p in l.pages() {
-        for t in p.tiles() {
-            n += match t {
-                Tile::Icon(i) => usize::from(is(i.raw())),
-                Tile::Folder(f) => f.icons().filter(|i| is(i.raw())).count(),
-                Tile::Widget(w) => usize::from(is(w.raw())),
-                Tile::Opaque(o) => usize::from(is(o.raw())),
-            };
-        }
-    }
-    n
+/// Read `base`, make the draft with `edit`, then read `phone` keeping the edits.
+fn merge(
+    base: &RawReply,
+    edit: impl FnOnce(&mut Session),
+    phone: &RawReply,
+) -> (Session, Vec<Conflict>) {
+    let mut session = read(base);
+    edit(&mut session);
+    let (_, conflicts) = session.reread_keeping_edits(phone, grid()).unwrap();
+    (session, conflicts)
 }
 
-/// Review finding 1. The draft moves A out of a folder `[[A],[B],[C]]` to the dock, and puts X
-/// beside C, which is folder page 2 once A's page is gone. The phone filled the dock, so A's
-/// move does not fit. Without it, folder page 2 is the page of B: X must not go there.
+fn dock_ids(l: &Layout) -> Vec<ItemId> {
+    l.dock().iter().map(DockTile::id).collect()
+}
+
+fn page_ids(l: &Layout, i: usize) -> Vec<ItemId> {
+    l.pages()[i].tiles().iter().map(Tile::id).collect()
+}
+
+/// Finding 1. Two copies of a web clip without a display id, `[X0, A, X1, B, C]`. The draft moves
+/// the first copy to the dock; the phone deletes that copy, so the read numbers the survivor as
+/// the first copy. Replay must not move the survivor.
 #[test]
-fn an_icon_bound_for_a_folder_page_does_not_land_beside_other_icons() {
-    let dock = || apps(&["d1", "d2", "d3"]);
+fn finding_1_an_anonymous_copy_renumbered_by_the_phone_is_not_moved() {
     let base = reply(
-        dock(),
+        vec![],
+        vec![vec![clip(None), app("a"), clip(None), app("b"), app("c")]],
+    );
+    let phone = reply(vec![], vec![vec![app("a"), clip(None), app("b"), app("c")]]);
+    let (s, conflicts) = merge(
+        &base,
+        |s| {
+            let first = s.layout().pages()[0].tiles()[0].id();
+            s.move_item(&first, at(Container::Dock, 0)).unwrap();
+        },
+        &phone,
+    );
+    assert_ne!(conflicts, vec![]);
+    assert_eq!(s.layout(), s.base());
+    assert_eq!(s.layout().dock(), []);
+    assert_eq!(s.layout().pages()[0].tiles().len(), 4);
+}
+
+/// Finding 2. The draft puts X in the dock between A and B; the phone put Z in front. The dock
+/// changed on both sides: X must not land between Z and A.
+#[test]
+fn finding_2_a_dock_insert_beside_a_phone_insert_is_a_conflict() {
+    let base = reply(apps(&["a", "b"]), vec![apps(&["x", "p"])]);
+    let phone = reply(apps(&["z", "a", "b"]), vec![apps(&["x", "p"])]);
+    let (s, conflicts) = merge(
+        &base,
+        |s| {
+            s.move_item(&id("x"), at(Container::Dock, 1)).unwrap();
+        },
+        &phone,
+    );
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].reason, ConflictReason::BothChanged(Part::Dock));
+    assert_eq!(dock_ids(s.layout()), [id("z"), id("a"), id("b")]);
+    assert_eq!(page_ids(s.layout(), 0), [id("x"), id("p")]);
+}
+
+/// Finding 3. The draft puts X beside A in folder `[[A], [B, C]]`; the phone swapped A for Z.
+/// X must not land beside Z.
+#[test]
+fn finding_3_an_icon_for_a_folder_page_the_phone_replaced_is_a_conflict() {
+    let base = reply(
+        vec![],
         vec![vec![
-            folder("F", vec![apps(&["a"]), apps(&["b"]), apps(&["c"])]),
+            folder("F", vec![apps(&["a"]), apps(&["b", "c"])]),
             app("x"),
         ]],
     );
-    let mut s = read(&base);
-    let key = folders(s.layout())[0].key();
-    s.move_item(
-        &id("a"),
-        Place {
-            container: Container::Dock,
-            index: 3,
+    let phone = reply(
+        vec![],
+        vec![vec![
+            folder("F", vec![apps(&["z"]), apps(&["b", "c"])]),
+            app("x"),
+        ]],
+    );
+    let (s, conflicts) = merge(
+        &base,
+        |s| {
+            let key = folders(s.layout())[0].key();
+            s.move_item(&id("x"), at(Container::Folder { key, page: 0 }, 1))
+                .unwrap();
         },
-    )
-    .unwrap();
-    s.move_item(
-        &id("x"),
-        Place {
-            container: Container::Folder { key, page: 1 },
-            index: 1,
+        &phone,
+    );
+    assert_ne!(conflicts, vec![]);
+    assert_eq!(s.layout(), s.base());
+    let f = folders(s.layout())[0];
+    let first: Vec<ItemId> = f.pages()[0].icons().map(|i| i.id().clone()).collect();
+    assert_eq!(first, [id("z")]);
+}
+
+/// Finding 4. The draft pins app A; the phone replaced it with a web clip that has A's display
+/// id. The pin must not go to the web clip.
+#[test]
+fn finding_4_a_pin_does_not_go_to_a_replacement_item() {
+    let base = reply(vec![], vec![apps(&["a", "b"])]);
+    let phone = reply(vec![], vec![vec![clip(Some("a")), app("b")]]);
+    let (s, conflicts) = merge(
+        &base,
+        |s| {
+            s.pin(&id("a"), Cell::new(5).unwrap()).unwrap();
         },
-    )
-    .unwrap();
+        &phone,
+    );
+    assert_eq!(conflicts.len(), 1);
+    assert!(s.layout().pages()[0].pins().is_empty());
+    assert_eq!(s.layout(), s.base());
+}
+
+/// Finding 5. The draft renames folder `Old[A, B, C]`; the phone dissolved it and made
+/// `Old[A, Z]`, which the re-read may give the old key. The rename must not go to the new folder.
+#[test]
+fn finding_5_a_rename_does_not_go_to_a_folder_the_phone_made_again() {
+    let base = reply(
+        vec![],
+        vec![vec![folder("Old", vec![apps(&["a", "b", "c"])]), app("p")]],
+    );
+    let phone = reply(
+        vec![],
+        vec![vec![
+            folder("Old", vec![apps(&["a", "z"])]),
+            app("b"),
+            app("c"),
+            app("p"),
+        ]],
+    );
+    let (s, conflicts) = merge(
+        &base,
+        |s| {
+            let key = folders(s.layout())[0].key();
+            s.rename_folder(key, "New").unwrap();
+        },
+        &phone,
+    );
+    assert_eq!(conflicts.len(), 1);
+    let names: Vec<&FolderName> = folders(s.layout()).iter().map(|f| f.name()).collect();
+    assert_eq!(names, [&FolderName::Custom(Arc::from("Old"))]);
+}
+
+/// Finding 6, folders. The draft makes folder "Draft"; a phone read made elsewhere shows a folder
+/// "Other" under the same key. The new folder must not take the phone's folder.
+#[test]
+fn finding_6_a_new_folder_over_a_phone_folder_with_its_key_is_a_conflict() {
+    let base_reply = reply(vec![], vec![apps(&["a", "b", "c"])]);
+    let mut s = read(&base_reply);
+    let base = s.layout().clone();
+    s.create_folder(&id("a"), &id("b"), "Draft").unwrap();
     let draft = s.layout().clone();
-    let pages: Vec<Vec<ItemId>> = folders(&draft)[0]
-        .pages()
-        .iter()
-        .map(|p| p.icons().map(|i| i.id().clone()).collect())
-        .collect();
-    assert_eq!(pages, vec![vec![id("b")], vec![id("c"), id("x")]]);
+    let made = folders(&draft)[0].key();
+    let fresh = read(&reply(
+        vec![],
+        vec![vec![folder("Other", vec![apps(&["y", "z"])]), app("c")]],
+    ))
+    .layout()
+    .clone();
+    assert_eq!(folders(&fresh)[0].key(), made, "the phone shows the key");
+    let r = replay(&base, &draft, &fresh).unwrap();
+    assert_ne!(r.conflicts, vec![]);
+    assert_eq!(r.layout, fresh);
+}
 
-    let mut full = dock();
-    full.push(app("d4"));
-    let phone = reply(
-        full,
-        vec![vec![
-            folder("F", vec![apps(&["a"]), apps(&["b"]), apps(&["c"])]),
-            app("x"),
-        ]],
+/// Finding 6, pages. The draft moves C to a new page; a phone read made elsewhere has a page
+/// under that key with other items. The new page must not vanish while the move is reported as
+/// kept, and must not take the phone's page.
+#[test]
+fn finding_6_a_new_page_over_a_phone_page_with_its_key_is_a_conflict() {
+    let mut s = read(&reply(vec![], vec![apps(&["a", "b", "c"])]));
+    let base = s.layout().clone();
+    s.move_to_new_page(&id("c"), 1).unwrap();
+    let draft = s.layout().clone();
+    let fresh = read(&reply(vec![], vec![apps(&["a", "b", "c"]), apps(&["q"])]))
+        .layout()
+        .clone();
+    assert_eq!(fresh.pages()[1].key(), draft.pages()[1].key());
+    let r = replay(&base, &draft, &fresh).unwrap();
+    assert_ne!(r.conflicts, vec![]);
+    assert_eq!(r.layout, fresh);
+}
+
+/// Finding 6, pages through a session. The draft moves C to a new page and the phone removed a
+/// page. The page list changed on both sides.
+#[test]
+fn finding_6_a_new_page_when_the_phone_removed_one_is_a_conflict() {
+    let base = reply(vec![], vec![apps(&["a", "b", "c"]), apps(&["d"])]);
+    let phone = reply(vec![], vec![apps(&["a", "b", "c"])]);
+    let (s, conflicts) = merge(
+        &base,
+        |s| {
+            s.move_to_new_page(&id("c"), 1).unwrap();
+        },
+        &phone,
     );
-    let (_, conflicts) = s
-        .reread_keeping_edits(&phone, grid(), &library(&[&draft]))
-        .unwrap();
-    let names: Vec<ItemId> = conflicts
-        .iter()
-        .filter_map(|c| match &c.change {
-            tidy_core::Change::Moved { item, .. } => Some(item.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(names, vec![id("a"), id("x")], "{conflicts:?}");
-    // X stays where the phone has it.
+    assert_ne!(conflicts, vec![]);
     assert_eq!(s.layout(), s.base());
 }
 
-/// Review finding 2. From `[X, A, X, B]` the draft sends the second X to the App Library. The
-/// phone put one more X in front. The anonymous id of the second X now names the first X of
-/// the draft's base: replay must not take it.
+/// Finding 7. A change list could name contradictory places (make folder F at dock 3 and move F
+/// to dock 0). Replay now takes the draft layout, which holds F in one place only: the merge
+/// keeps it where the draft has it.
 #[test]
-fn a_copy_with_an_anonymous_id_is_not_taken_when_the_phone_shows_another_copy() {
-    let mut s = read(&reply(vec![], vec![apps(&["x", "a", "x", "b"])]));
-    let second = s.layout().pages()[0].tiles()[2].id();
-    assert!(matches!(second, ItemId::Anon(_)));
-    let icon = s.to_library(&second).unwrap();
-    let mut lib = Library::new();
-    lib.insert_icon(icon);
-
-    let phone = reply(vec![], vec![apps(&["x", "x", "a", "x", "b"])]);
-    let (_, conflicts) = s.reread_keeping_edits(&phone, grid(), &lib).unwrap();
-    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
-    assert_eq!(shown(s.layout(), "x"), 3);
-    assert_eq!(s.layout(), s.base());
-}
-
-/// Review finding 2, second case. The draft brings in an X that the library holds under an
-/// anonymous id. The phone shows X now, read with its display id. Replay must not show X twice.
-#[test]
-fn an_anonymous_item_is_not_brought_in_beside_a_copy_with_a_display_id() {
-    let twice = read(&reply(vec![], vec![apps(&["x", "x"])]));
-    let Tile::Icon(anon_x) = twice.layout().pages()[0].tiles()[0].clone() else {
-        panic!("an icon");
-    };
-    assert!(matches!(anon_x.id(), ItemId::Anon(_)));
-
-    let mut s = read(&reply(vec![], vec![apps(&["a", "b"])]));
-    let page = s.layout().pages()[0].key();
-    s.from_library(
-        anon_x.clone(),
-        Place {
-            container: Container::Page(page),
-            index: 0,
-        },
-    )
-    .unwrap();
-    let mut lib = Library::new();
-    lib.insert_icon(anon_x);
-
-    let phone = reply(vec![], vec![apps(&["x", "a", "b"])]);
-    let (_, conflicts) = s.reread_keeping_edits(&phone, grid(), &lib).unwrap();
-    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
-    assert_eq!(shown(s.layout(), "x"), 1);
-}
-
-/// Review finding 3. The list removes widget W. On the phone an app with display id W took the
-/// widget's place. The change is about a widget: the app stays.
-#[test]
-fn removing_a_widget_never_removes_an_app_with_its_display_id() {
-    let a = read(&reply(vec![], vec![vec![widget("w", "small"), app("a")]]));
-    let b = read(&reply(vec![], vec![vec![app("a")]]));
-    let c = read(&reply(vec![], vec![vec![app("w"), app("a")]]));
-    let cs = diff(a.layout(), b.layout());
-    assert_eq!(cs.len(), 1, "{cs:?}");
-    let r = replay(c.layout(), &cs, &Library::new()).unwrap();
-    assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
-    assert_eq!(&r.layout, c.layout());
-}
-
-/// Review finding 4. The draft renames folder `[A, B]` and moves A out. The phone has the new
-/// name already and lost B. With A out, the folder is gone: the rename cannot hold.
-#[test]
-fn a_rename_of_a_folder_that_ends_empty_is_a_conflict() {
-    let mut s = read(&reply(
-        vec![],
-        vec![vec![folder("Old", vec![apps(&["a", "b"])]), app("c")]],
-    ));
-    let key = folders(s.layout())[0].key();
-    let page = s.layout().pages()[0].key();
-    s.rename_folder(key, "New").unwrap();
-    s.move_item(
-        &id("a"),
-        Place {
-            container: Container::Page(page),
-            index: 2,
-        },
-    )
-    .unwrap();
-
+fn finding_7_the_draft_layout_names_one_place_per_item() {
+    let base = reply(
+        apps(&["a", "b"]),
+        vec![apps(&["c", "d", "e"]), apps(&["f"])],
+    );
     let phone = reply(
-        vec![],
-        vec![vec![folder("New", vec![apps(&["a"])]), app("c")]],
+        apps(&["a", "b"]),
+        vec![apps(&["c", "d", "e"]), apps(&["f", "g"])],
     );
-    let (_, conflicts) = s
-        .reread_keeping_edits(&phone, grid(), &Library::new())
-        .unwrap();
-    assert!(
-        conflicts
-            .iter()
-            .any(|c| matches!(c.change, tidy_core::Change::FolderRenamed { .. })),
-        "{conflicts:?}"
+    let (s, conflicts) = merge(
+        &base,
+        |s| {
+            s.move_item(&id("c"), at(Container::Dock, 2)).unwrap();
+            s.create_folder(&id("d"), &id("c"), "F").unwrap();
+            let key = folders(s.layout())[0].key();
+            s.move_item(&ItemId::Folder(key), at(Container::Dock, 0))
+                .unwrap();
+        },
+        &phone,
     );
-}
-
-/// Review finding 5. The draft brings three apps in at slots 1, 2 and 4 of `[A, Small,
-/// Medium]`. On the phone a large widget took the medium one's place. Y at slot 2 does not fit
-/// any more. Without Y, Z fits in its place before the large widget, one slot earlier.
-#[test]
-fn an_arrival_behind_a_dropped_one_keeps_its_place_before_the_next_item() {
-    let a = read(&reply(
-        vec![],
-        vec![vec![
-            app("a"),
-            widget("small", "small"),
-            widget("medium", "medium"),
-        ]],
-    ));
-    let b = read(&reply(
-        vec![],
-        vec![vec![
-            app("a"),
-            app("x"),
-            app("y"),
-            widget("small", "small"),
-            app("z"),
-            widget("medium", "medium"),
-        ]],
-    ));
-    assert!(b.layout().read_only().is_none());
-    let c = read(&reply(
-        vec![],
-        vec![vec![
-            app("a"),
-            widget("small", "small"),
-            widget("large", "large"),
-        ]],
-    ));
-    let cs = diff(a.layout(), b.layout());
-    assert_eq!(cs.len(), 3, "{cs:?}");
-    let r = replay(c.layout(), &cs, &library(&[b.layout()])).unwrap();
-    let missed: Vec<ItemId> = r.conflicts.iter().map(|x| subject(&x.change)).collect();
-    assert_eq!(missed, vec![id("y")], "{:?}", r.conflicts);
-    let tiles: Vec<ItemId> = r.layout.pages()[0].tiles().iter().map(Tile::id).collect();
-    assert_eq!(
-        tiles,
-        vec![id("a"), id("x"), id("small"), id("z"), id("large")]
-    );
-}
-
-fn subject(c: &tidy_core::Change) -> ItemId {
-    match c {
-        tidy_core::Change::FromLibrary { item, .. } => item.clone(),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(conflicts, vec![]);
+    let l = s.layout();
+    let key = folders(l)[0].key();
+    assert_eq!(dock_ids(l), [ItemId::Folder(key), id("a"), id("b")]);
+    assert_eq!(page_ids(l, 0), [id("e")]);
+    assert_eq!(page_ids(l, 1), [id("f"), id("g")]);
 }

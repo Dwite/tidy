@@ -14,8 +14,8 @@ use std::fmt::Write as _;
 
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use super::replay::{Conflict, ConflictReason};
-use super::{Change, ChangeSet, ItemKind};
+use super::replay::{Conflict, ConflictReason, Part};
+use super::{Change, ChangeSet};
 use crate::edit::{Container, Place};
 use crate::id::{FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, FolderName, Tile};
@@ -135,6 +135,18 @@ impl Names {
         }
     }
 
+    /// `the page list`, `the dock`, `page 2`, `folder "Travel"`. A page is numbered as in
+    /// `after`, else as in `before`.
+    fn part(&self, p: Part) -> String {
+        match p {
+            Part::Pages => "the page list".to_owned(),
+            Part::Dock => "the dock".to_owned(),
+            Part::Page(k) if self.after.contains_key(&k) => self.page(k, true),
+            Part::Page(k) => self.page(k, false),
+            Part::Folder(k) => format!("folder {}", self.folder(k)),
+        }
+    }
+
     /// `row 2, column 3 of page 1`. A cell counts from 0 along the rows.
     fn cell(&self, cell: crate::id::Cell, page: PageKey, after: bool) -> String {
         let cols = u32::from(self.cols.max(1));
@@ -145,19 +157,6 @@ impl Names {
             n % cols + 1,
             self.page(page, after)
         )
-    }
-}
-
-fn kind_text(k: ItemKind) -> &'static str {
-    match k {
-        ItemKind::App => "an app",
-        ItemKind::WebClip => "a web clip",
-        ItemKind::WebApp => "a web app",
-        ItemKind::OtherIcon => "an unknown icon",
-        ItemKind::Widget => "a widget",
-        ItemKind::Stack => "a widget stack",
-        ItemKind::Opaque => "an unknown item",
-        ItemKind::Folder => "a folder",
     }
 }
 
@@ -354,8 +353,8 @@ impl ChangeSet {
 }
 
 impl Conflict {
-    /// One line: the change, and why it was not applied. `names` must be built with the base the
-    /// change list was replayed on as `after`, because the reasons name places in the base.
+    /// One line: the change, and why it was not kept. Build `names` with
+    /// `Names::for_layouts(base, draft)`, the layouts the change list came from.
     pub fn describe(&self, names: &Names) -> String {
         format!(
             "Not applied: {}: {}",
@@ -368,47 +367,17 @@ impl Conflict {
 impl ConflictReason {
     fn describe(&self, names: &Names) -> String {
         match self {
-            ConflictReason::ItemMissing => "the item is not on screen".to_owned(),
-            ConflictReason::KindChanged { now } => {
-                format!("the item is {} now", kind_text(*now))
+            ConflictReason::BothChanged(p) => {
+                format!("the phone changed {} too", names.part(*p))
             }
-            ConflictReason::Misplaced { at } => format!(
-                "on this layout the item would end at {}, not where the change puts it",
-                names.place(*at, true)
+            ConflictReason::Ambiguous(p) => format!(
+                "{} holds an item the phone shows twice or without an id",
+                names.part(*p)
             ),
-            ConflictReason::ItemElsewhere { now } => {
-                format!("the item is {} now", names.container_in(*now, true))
+            ConflictReason::GridChanged => "the phone has another grid now".to_owned(),
+            ConflictReason::Unmergeable => {
+                "the edits do not merge safely with the phone, so none was kept".to_owned()
             }
-            ConflictReason::AlreadyOnScreen { at } => {
-                format!(
-                    "the item is on screen already, {}",
-                    names.container_in(*at, true)
-                )
-            }
-            ConflictReason::Duplicated { copies } => {
-                format!("the phone shows the item {copies} times now")
-            }
-            ConflictReason::NotInLibrary => "the item is not in the library".to_owned(),
-            ConflictReason::NotAnApp => "the item is not an app".to_owned(),
-            ConflictReason::NotRemovable => "a folder cannot be removed".to_owned(),
-            ConflictReason::NoSuchPage(k) => format!("{} does not exist now", names.page(*k, true)),
-            ConflictReason::NoSuchFolder(k) => format!("folder #{} does not exist now", k.get()),
-            ConflictReason::NoSuchFolderPage { page, .. } => {
-                format!("the folder has no page {} now", u32::from(*page) + 1)
-            }
-            ConflictReason::Locked(k) => format!("{} is locked", names.page(*k, true)),
-            ConflictReason::CannotHold(_) => "the target cannot hold the item".to_owned(),
-            ConflictReason::NameChanged { now } => {
-                format!("the folder is named {} now", name_text(now))
-            }
-            ConflictReason::PinChanged { now } => {
-                format!("the item is pinned to cell {} now", now.get())
-            }
-            ConflictReason::NotPinnable => "the item cannot be pinned".to_owned(),
-            ConflictReason::FolderNotEmpty => "the folder still holds icons".to_owned(),
-            ConflictReason::FolderStaysEmpty => "no icon was put in the folder".to_owned(),
-            ConflictReason::FolderEmptied => "no icon is left in the folder".to_owned(),
-            ConflictReason::BreaksLimit(_) => "the target is full".to_owned(),
             ConflictReason::BaseRefused(_) => "the layout is view-only".to_owned(),
         }
     }

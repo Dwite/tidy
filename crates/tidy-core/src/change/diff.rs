@@ -6,8 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::scratch::identity;
-use super::{Change, ChangeSet, Identity, Intent, ItemKind, small, subject};
+use super::{Change, ChangeSet, ItemKind, small};
 use crate::edit::{Container, Place};
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, FolderName, Icon, Tile};
@@ -17,8 +16,6 @@ use crate::layout::Layout;
 struct Entry {
     place: Place,
     kind: ItemKind,
-    /// `None` for a folder.
-    identity: Option<Identity>,
 }
 
 #[derive(Debug)]
@@ -69,7 +66,7 @@ impl Index {
                 match t {
                     Tile::Icon(x) => ix.add_icon(x, place),
                     Tile::Folder(f) => ix.add_folder(f, place),
-                    other => ix.add(other.id(), place, ItemKind::of(other), identity(other)),
+                    other => ix.add(other.id(), place, ItemKind::of(other)),
                 }
             }
             if p.lock().is_none() {
@@ -82,35 +79,22 @@ impl Index {
         ix
     }
 
-    fn add(&mut self, id: ItemId, place: Place, kind: ItemKind, identity: Option<Identity>) {
+    fn add(&mut self, id: ItemId, place: Place, kind: ItemKind) {
         let list = self.lists.entry(place.container).or_insert_with(|| {
             self.list_order.push(place.container);
             Vec::new()
         });
         list.push(id.clone());
         self.order.push(id.clone());
-        self.items.insert(
-            id,
-            Entry {
-                place,
-                kind,
-                identity,
-            },
-        );
+        self.items.insert(id, Entry { place, kind });
     }
 
     fn add_icon(&mut self, icon: &Icon, place: Place) {
-        let tile = Tile::Icon(icon.clone());
-        self.add(
-            icon.id().clone(),
-            place,
-            ItemKind::of_icon(icon),
-            identity(&tile),
-        );
+        self.add(icon.id().clone(), place, ItemKind::of_icon(icon));
     }
 
     fn add_folder(&mut self, f: &Folder, place: Place) {
-        self.add(f.id(), place, ItemKind::Folder, None);
+        self.add(f.id(), place, ItemKind::Folder);
         let mut pages = Vec::with_capacity(f.pages().len());
         for (pi, page) in f.pages().iter().enumerate() {
             let mut ids = Vec::with_capacity(page.len());
@@ -152,7 +136,7 @@ fn shared_pages(before: &Layout, after: &Layout) -> HashSet<PageKey> {
 
 /// The icons of one folder that stay where they are. Returns each one with its page.
 ///
-/// Folder pages have no identity, only a position, and replay shapes them with one rule: the
+/// Folder pages have no identity, only a position, so the list reads them with one rule: the
 /// icons that leave go first. A page that is empty then is dropped, unless an icon that arrives
 /// is bound for the page at its place. Then the pages count from 0. Without that rule a page
 /// that vanished before a page would shift it, and every icon on it would look moved.
@@ -269,8 +253,7 @@ fn page_positions(l: &Layout) -> HashMap<PageKey, usize> {
 
 /// The changes that turn `before` into `after`. See the module docs of [`super`].
 ///
-/// `diff(a, a)` is empty. Replaying the result on `before` gives `after` ([`super::replay`]),
-/// when `after` is a layout the edit ops can reach from `before`.
+/// `diff(a, a)` is empty.
 pub fn diff(before: &Layout, after: &Layout) -> ChangeSet {
     let skip = shared_pages(before, after);
     let b = Index::build(before, &skip);
@@ -286,39 +269,7 @@ pub fn diff(before: &Layout, after: &Layout) -> ChangeSet {
     let pos_before = page_positions(before);
     let pos_after = page_positions(after);
     out.sort_by_key(|c| sort_key(c, &pos_before, &pos_after));
-    debug_assert_eq!(super::check(&out), Ok(()));
-    let intent = intent(&out, &a, &b, after);
-    ChangeSet {
-        changes: out,
-        intent,
-    }
-}
-
-/// What replay needs of `after` to check its result: see [`Intent`].
-fn intent(out: &[Change], a: &Index, b: &Index, after: &Layout) -> Intent {
-    let mut intent = Intent::default();
-    for c in out {
-        if let Some((item, to)) = subject(c) {
-            if matches!(item, ItemId::Anon(_))
-                && let Some(i) = a.items.get(item).or_else(|| b.items.get(item))
-                && let Some(id) = &i.identity
-            {
-                intent.identity.insert(item.clone(), id.clone());
-            }
-            if let Some(Place {
-                container: Container::Folder { key, .. },
-                ..
-            }) = to
-                && let Some(f) = a.folders.get(&key)
-            {
-                intent.folders.insert(key, f.pages.clone());
-            }
-        }
-        if matches!(c, Change::PageAdded { .. }) && intent.pages.is_empty() {
-            intent.pages = after.pages().iter().map(|p| p.key()).collect();
-        }
-    }
-    intent
+    ChangeSet { changes: out }
 }
 
 /// Items of `after`: new ones, moved ones, and the ones reordered inside their container.

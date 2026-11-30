@@ -1,5 +1,5 @@
 //! Benches for PR 2 and PR 4: `place_page`, one edit, `diff` and `replay` on a 15-page layout
-//! (O§12 rows 4 and 5), and `replay` of many moves that a changed base blocks.
+//! (O§12 rows 4 and 5), and `replay` of a draft whose moves conflict with the phone.
 //!
 //! No target numbers. Run `cargo bench -p tidy-core` to measure on the current machine.
 //! States are synthetic and come from `tests/common/synth.rs`.
@@ -12,7 +12,7 @@ use std::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use synth::{Shape, state};
 use tidy_core::{
-    Cell, Container, Grid, ItemId, Layout, Library, Pins, Place, Tile, diff, place_page, replay,
+    Cell, Container, Grid, ItemId, Layout, Pins, Place, Tile, diff, place_page, replay,
 };
 
 /// 15 pages of 20 folders with 3 icons each: 300 folders, and 4 free cells on every page.
@@ -34,8 +34,8 @@ fn folder_icon(l: &Layout, p: usize, f: usize) -> ItemId {
 }
 
 /// A draft that renames every folder and moves `n` folder icons onto the free cells of the
-/// first pages, and a phone on which other folder icons took those cells first. Every move of
-/// the draft is blocked; the renames apply.
+/// first pages, and a phone on which other folder icons took those cells first. The pages
+/// conflict, and without them the draft's moves lose their icons, so no edit is kept.
 fn blocked(base: &Layout, n: usize) -> (Layout, Layout) {
     let (mut draft, mut phone) = (base.clone(), base.clone());
     for p in base.pages() {
@@ -199,31 +199,42 @@ fn edited(base: &Layout, n: usize) -> Layout {
 
 fn bench_diff(c: &mut Criterion) {
     let base = fifteen_pages();
-    let lib = Library::from_layout(&base);
+    // The phone moved one app within the last page.
+    let last = Container::Page(base.pages()[14].key());
+    let moved = base.pages()[14].tiles()[3].id();
+    let phone = base
+        .move_item(
+            &moved,
+            Place {
+                container: last,
+                index: 0,
+            },
+        )
+        .expect("the phone move fits");
     for n in [1, 10, 100] {
         let after = edited(&base, n);
-        let cs = diff(&base, &after);
-        let r = replay(&base, &cs, &lib).expect("the base is editable");
-        assert_eq!(r.conflicts.len(), 0);
         c.bench_function(&format!("diff/{n}_edits_15_pages"), |b| {
             b.iter(|| diff(black_box(&base), black_box(&after)));
         });
+        let r = replay(&base, &after, &base).expect("the base is editable");
+        assert_eq!(r.conflicts.len(), 0);
+        assert_eq!(r.layout, after);
+        replay(&base, &after, &phone).expect("the phone is editable");
         c.bench_function(&format!("replay/{n}_edits_15_pages"), |b| {
-            b.iter(|| replay(black_box(&base), black_box(&cs), black_box(&lib)));
+            b.iter(|| replay(black_box(&base), black_box(&after), black_box(&phone)));
         });
     }
 }
 
 fn bench_blocked(c: &mut Criterion) {
     let base = folder_pages();
-    let lib = Library::from_layout(&base);
     for n in [15, 30, 60] {
         let (draft, phone) = blocked(&base, n);
-        let cs = diff(&base, &draft);
-        let r = replay(&phone, &cs, &lib).expect("the phone is editable");
-        assert_eq!(r.conflicts.len(), n);
-        c.bench_function(&format!("replay/{n}_blocked_moves_300_folders"), |b| {
-            b.iter(|| replay(black_box(&phone), black_box(&cs), black_box(&lib)));
+        let r = replay(&base, &draft, &phone).expect("the phone is editable");
+        assert_eq!(r.conflicts.len(), diff(&base, &draft).len());
+        assert_eq!(r.layout, phone);
+        c.bench_function(&format!("replay/{n}_conflicting_moves_300_folders"), |b| {
+            b.iter(|| replay(black_box(&base), black_box(&draft), black_box(&phone)));
         });
     }
 }
