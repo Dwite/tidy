@@ -134,8 +134,8 @@ async fn candidates(discovery: &Discovery) -> anyhow::Result<Vec<SocketAddr>> {
     let t = Instant::now();
     let mdns = mdns_sd::ServiceDaemon::new().context("start mDNS daemon")?;
     let rx = mdns.browse(SERVICE_TYPE).context("browse")?;
-    let deadline = Instant::now() + Duration::from_secs(discovery.browse_secs);
-    let mut found = Vec::new();
+    let mut deadline = Instant::now() + Duration::from_secs(discovery.browse_secs);
+    let mut found: Vec<SocketAddr> = Vec::new();
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         let Ok(Ok(event)) = tokio::time::timeout(left, rx.recv_async()).await else {
             break;
@@ -146,6 +146,10 @@ async fn candidates(discovery: &Discovery) -> anyhow::Result<Vec<SocketAddr>> {
                 if !found.contains(&addr) {
                     found.push(addr);
                 }
+            }
+            // Give other devices a short grace period, then stop.
+            if !found.is_empty() {
+                deadline = deadline.min(Instant::now() + Duration::from_millis(500));
             }
         }
     }

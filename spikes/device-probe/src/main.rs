@@ -81,6 +81,7 @@ enum Command {
         /// `wifi`: over `_remotepairing._tcp`, asks for the PIN shown on the phone.
         #[arg(long, value_enum, default_value_t = wifi::PairTransport::Usb)]
         transport: wifi::PairTransport,
+        /// RPPairing keys. Default: ~/Library/Application Support/tidy/device-probe/rp_pairing_file.plist
         #[arg(long)]
         pairing_file: Option<PathBuf>,
         #[command(flatten)]
@@ -88,6 +89,7 @@ enum Command {
     },
     /// Same as `read`, over the iOS 17+ RemotePairing TLS-PSK tunnel and RSD.
     WifiRead {
+        /// RPPairing keys. Default: ~/Library/Application Support/tidy/device-probe/rp_pairing_file.plist
         #[arg(long)]
         pairing_file: Option<PathBuf>,
         #[command(flatten)]
@@ -118,5 +120,21 @@ async fn main() -> anyhow::Result<()> {
             discovery,
             format_version,
         } => wifi::read(pairing_file, &discovery, format_version.as_deref()).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The spike is read-only: no module may call `set_icon_state*`.
+    #[test]
+    fn never_calls_set_icon_state() {
+        for src in [
+            include_str!("usb.rs"),
+            include_str!("wifi.rs"),
+            include_str!("summary.rs"),
+            include_str!("output.rs"),
+        ] {
+            assert!(!src.contains(".set_icon_state"));
+        }
     }
 }
