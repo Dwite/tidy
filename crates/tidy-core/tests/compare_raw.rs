@@ -6,7 +6,6 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use plist::Value;
@@ -302,9 +301,10 @@ fn r3_6_widget_reflow_is_linear() {
 
 // ---- the shapes of a real phone ------------------------------------------------------------
 
-/// A date with a fraction of a second, as a phone sends `iconModDate`.
-fn date(secs: u64, millis: u64) -> Value {
-    Value::Date((SystemTime::UNIX_EPOCH + Duration::from_millis(secs * 1000 + millis)).into())
+/// A date with a fraction of a second (`n`/128 s), as a phone sends `iconModDate`. It reads back
+/// on every platform, so the compare runs on Windows too.
+fn date(secs: u64, n: u64) -> Value {
+    common::dates::portable_date(secs, n)
 }
 
 fn phone_app(n: &str, t: u64) -> Value {
@@ -314,7 +314,7 @@ fn phone_app(n: &str, t: u64) -> Value {
         ("bundleVersion", s("1.2")),
         ("displayIdentifier", s(&id)),
         ("displayName", s(n)),
-        ("iconModDate", date(1_700_000_000 + t, 123 + t)),
+        ("iconModDate", date(1_700_000_000 + t, 16 + t / 3_600)),
     ])
 }
 

@@ -1,6 +1,8 @@
 //! Review round 5: no two inputs that differ in string content or date value parse to equal
 //! values. Replies are binary only; protocol messages may be XML, without CDATA or loose dates.
 
+mod common;
+
 use std::fmt::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,6 +11,8 @@ use plist::Value;
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use tidy_core::{RawError, RawMessage, RawReply};
+
+use common::dates::{date_round_trips, system_time_tick};
 
 /// A binary plist whose root is one object: `marker` then `payload`.
 fn one_object(marker: u8, payload: &[u8]) -> Bytes {
@@ -157,14 +161,44 @@ proptest! {
         }
     }
 
-    /// A date written as binary always reads back, and to the same bytes.
+    /// A date written as binary reads back to the same bytes where `SystemTime` keeps its f64
+    /// seconds (always with 1 ns steps). Elsewhere it is refused as non-canonical.
     #[test]
     fn written_binary_dates_read_back(nanos in -4_000_000_000_000_000_000i128..8_000_000_000_000_000_000) {
         let Some(t) = at_nanos(nanos) else { return Ok(()); };
         let bytes = binary(&Value::Date(t.into()));
-        let r = RawReply::parse(bytes.clone()).unwrap();
-        let again = binary(r.value());
-        prop_assert_eq!(again, bytes);
+        // The root date object: marker `0x33` right after the header, then the f64.
+        prop_assert_eq!(bytes[8], 0x33);
+        let secs = f64::from_be_bytes(bytes[9..17].try_into().unwrap());
+        if date_round_trips(secs, system_time_tick()) {
+            let r = RawReply::parse(bytes.clone()).unwrap();
+            let again = binary(r.value());
+            prop_assert_eq!(again, bytes);
+        } else {
+            prop_assert_eq!(
+                RawReply::parse(bytes),
+                Err(RawError::NonCanonicalDate { bits: secs.to_bits() })
+            );
+        }
+    }
+
+    /// The parser accepts a binary date exactly when its seconds survive this platform's
+    /// `SystemTime`, and refuses every other one as non-canonical.
+    #[test]
+    fn a_binary_date_reads_back_exactly_when_system_time_keeps_it(
+        secs in prop_oneof![
+            (-1e10f64..1e10),
+            (6e8f64..9e8),
+            (-1e3f64..1e3),
+            any::<u32>().prop_map(|n| 6e8 + f64::from(n) / 128.0),
+        ],
+    ) {
+        let parsed = RawReply::parse(one_object(0x33, &secs.to_be_bytes()));
+        if date_round_trips(secs, system_time_tick()) {
+            prop_assert!(parsed.is_ok());
+        } else {
+            prop_assert_eq!(parsed, Err(RawError::NonCanonicalDate { bits: secs.to_bits() }));
+        }
     }
 
     /// XML strings: a reply never reads XML, and a message reads each encoding as the string

@@ -173,8 +173,9 @@ mod tests {
     #[test]
     fn saves_exact_bytes_and_loads_them_back() {
         let (s, root) = store("backup-exact");
-        // Fractional date and odd whitespace: a re-encode would change both.
-        let r = reply("<array>\n <date>2026-11-30T10:11:12.345678Z</date>\n</array>");
+        // Fractional date and odd whitespace: a re-encode would change both. The fraction (3/8 s)
+        // reads back on every platform.
+        let r = reply("<array>\n <date>2026-11-30T10:11:12.375Z</date>\n</array>");
         let at = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
         let path = s.save_icon_state(&udid(), &r, at).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), r.bytes().as_ref());

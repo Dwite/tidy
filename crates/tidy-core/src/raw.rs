@@ -4,7 +4,10 @@
 //! phone sends SpringBoard replies as `bplist00`. The XML reader collapses distinct inputs to one
 //! value (it drops CDATA sections and reads a leap second as the second before it), so an XML
 //! reply could read equal to a target it is not. A binary date is accepted only in the one
-//! encoding `plist` writes for it, so two different dates never parse to one value.
+//! encoding `plist` writes for it, so two different dates never parse to one value. The check
+//! goes f64 → `SystemTime` → f64, so it depends on the step of `SystemTime`: on Windows (100 ns
+//! ticks) many real phone dates with a fraction are refused. That is a safe refusal, and tidy
+//! ships for macOS only (1 ns steps).
 //!
 //! [`RawMessage`] is for protocol messages that are XML by protocol (lockdown, usbmuxd) or whose
 //! form was never measured (Installation Proxy). It reads XML too, and refuses CDATA and any date
@@ -731,7 +734,12 @@ pub(crate) fn xml_body_to_binary(body: &str) -> Bytes {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/dates.rs"]
+mod test_dates;
+
+#[cfg(test)]
 mod tests {
+    use super::test_dates::{date_round_trips, system_time_tick};
     use super::*;
 
     fn xml_text(body: &str) -> Bytes {
@@ -1151,11 +1159,14 @@ mod tests {
         assert!(RawReply::parse(date_bits(f64::NAN)).is_err());
     }
 
-    /// Our back-conversion is the one `plist` writes, so every date it writes reads back.
+    /// Our back-conversion is the one `plist` writes. A date it writes reads back to the same
+    /// bytes where `SystemTime` keeps its f64 seconds, and is refused as non-canonical where it
+    /// does not (100 ns ticks on Windows).
     #[test]
     fn canonical_dates_agree_with_the_plist_writer() {
         let epoch = UNIX_EPOCH + PLIST_EPOCH;
-        let mut checked = 0;
+        let tick = system_time_tick();
+        let (mut read_back, mut refused) = (0, 0);
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = || {
             seed ^= seed << 13;
@@ -1182,16 +1193,69 @@ mod tests {
                 let at = out.iter().position(|&b| b == 0x33).unwrap();
                 let written = f64::from_be_bytes(out[at + 1..at + 9].try_into().unwrap());
                 assert_eq!(written.to_bits(), plist_seconds(t).to_bits());
-                let back = RawReply::parse(Bytes::from(out.clone())).unwrap();
+                let parsed = RawReply::parse(Bytes::from(out.clone()));
+                if !date_round_trips(written, tick) {
+                    let bits = written.to_bits();
+                    assert_eq!(parsed, Err(RawError::NonCanonicalDate { bits }));
+                    refused += 1;
+                    continue;
+                }
                 // Read and written again: the same bytes.
                 let mut again = Vec::new();
-                back.value().to_writer_binary(&mut again).unwrap();
+                parsed
+                    .unwrap()
+                    .value()
+                    .to_writer_binary(&mut again)
+                    .unwrap();
                 assert_eq!(again, out);
-                checked += 1;
+                read_back += 1;
             }
         }
-        assert!(checked >= 4000);
+        assert!(read_back + refused >= 4000);
+        // Whole seconds read back on every platform; with 1 ns steps every date does.
+        assert!(read_back >= 1000, "{read_back} read back");
+        if tick == 1 {
+            assert_eq!(refused, 0);
+        }
         // A real-phone-like `iconModDate` with a fraction.
-        assert!(RawReply::parse(date_bits(752_000_000.123_456_7)).is_ok());
+        let phone = 752_000_000.123_456_7;
+        assert_eq!(
+            RawReply::parse(date_bits(phone)).is_ok(),
+            date_round_trips(phone, tick)
+        );
+    }
+
+    /// Dates Windows CI refused: they read back with 1 ns steps and not with 100 ns ticks.
+    #[test]
+    fn the_system_time_step_decides_which_fractions_read_back() {
+        let tick = system_time_tick();
+        assert!(tick == 1 || tick == 100, "SystemTime steps {tick} ns");
+        for bits in [
+            4_740_223_732_801_749_594u64,
+            4_739_253_320_282_072_416,
+            4_741_800_387_009_373_536,
+            13_962_119_602_029_077_725,
+        ] {
+            let secs = f64::from_bits(bits);
+            assert!(date_round_trips(secs, 1), "{secs}");
+            assert!(!date_round_trips(secs, 100), "{secs}");
+            let parsed = RawReply::parse(date_bits(secs));
+            if tick == 1 {
+                assert!(parsed.is_ok());
+            } else {
+                assert_eq!(parsed, Err(RawError::NonCanonicalDate { bits }));
+            }
+        }
+        // Whole seconds and steps of 1/128 s read back with either step.
+        for secs in [
+            0.0,
+            -1.0,
+            752_000_000.0,
+            752_000_000.5,
+            -978_307_199.992_187_5,
+        ] {
+            assert!(date_round_trips(secs, 1) && date_round_trips(secs, 100));
+            assert!(RawReply::parse(date_bits(secs)).is_ok(), "{secs}");
+        }
     }
 }

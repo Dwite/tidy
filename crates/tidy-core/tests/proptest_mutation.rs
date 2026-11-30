@@ -22,6 +22,8 @@
 //! file. Synthetic ids only.
 #![allow(clippy::many_single_char_names, clippy::too_many_lines)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -163,9 +165,10 @@ fn dict(pairs: Vec<(&str, Value)>) -> Value {
     Value::Dictionary(d)
 }
 
-/// A date with a fraction of a second, as a phone sends `iconModDate`.
+/// A date with a fraction of a second, as a phone sends `iconModDate`. The fraction is a step of
+/// 1/128 s, so the date reads back on every platform (Windows `SystemTime` keeps 100 ns ticks).
 fn date(secs: u64, n: u32) -> Value {
-    Value::Date((SystemTime::UNIX_EPOCH + Duration::new(secs, 1_000_000 * (n % 1000))).into())
+    common::dates::portable_date(secs, u64::from(n))
 }
 
 struct Builder {
