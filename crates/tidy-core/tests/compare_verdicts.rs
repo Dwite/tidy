@@ -1,0 +1,964 @@
+//! Golden verdicts for `compare` (O§6, O§13 invariant 7, PR 3), one test per rule and, for
+//! each tolerance, one test per condition that must turn it off. Layouts come from the real
+//! decoder through `common::xml`. Synthetic ids only.
+//!
+//! Names: `before` is the read before the write, `expect` the target, `read` the readback.
+//! A test that wants `Match` makes `expect` differ from `before` in a way outside every
+//! tolerance (an app moved away), because a read that a tolerance cannot tell from `before` is
+//! `Unchanged` or `Inconclusive` (G9).
+#![allow(clippy::many_single_char_names)]
+
+mod common;
+
+use tidy_core::{
+    AddedApps, BundleId, DisplayId, Mismatch, PitfallHint, ReadbackPolicy, Site, Tolerance,
+    Unverifiable, Verdict, WriteFacts, canon, compare, fingerprint,
+};
+
+use common::xml::{It, Spec, app, apps, clip, folder, off, stack, web_app, widget, widget_with};
+
+fn bid(n: &str) -> BundleId {
+    BundleId::parse(&format!("com.example.{n}")).unwrap()
+}
+
+fn did(s: &str) -> DisplayId {
+    DisplayId::parse(s).unwrap()
+}
+
+fn facts(ignored: &[&str], inventory: &[&str]) -> WriteFacts {
+    WriteFacts::new(
+        ignored.iter().map(|n| bid(n)),
+        inventory.iter().map(|n| bid(n)),
+    )
+}
+
+fn dock() -> Vec<It> {
+    apps(&["d1", "d2", "d3"])
+}
+
+fn spec(pages: Vec<Vec<It>>) -> Spec {
+    Spec::new(dock(), pages)
+}
+
+fn run(read: &Spec, expect: &Spec, before: &Spec, f: &WriteFacts) -> Verdict {
+    run_with(read, expect, before, f, ReadbackPolicy::default())
+}
+
+fn run_with(
+    read: &Spec,
+    expect: &Spec,
+    before: &Spec,
+    f: &WriteFacts,
+    p: ReadbackPolicy,
+) -> Verdict {
+    compare(&read.layout(), &expect.layout(), &before.layout(), f, &p)
+}
+
+fn tolerated(v: &Verdict) -> &[Tolerance] {
+    match v {
+        Verdict::Match { tolerated, .. } | Verdict::Inconclusive { tolerated } => tolerated,
+        other => panic!("expected a match, got {other:?}"),
+    }
+}
+
+fn mismatches(v: &Verdict) -> &[Mismatch] {
+    match v {
+        Verdict::Mismatch(m) => m,
+        other => panic!("expected a mismatch, got {other:?}"),
+    }
+}
+
+fn hints(v: &Verdict) -> Vec<PitfallHint> {
+    mismatches(v).iter().filter_map(|m| m.hint).collect()
+}
+
+/// The base of most tests: three pages. The write moves `a4` from page 0 to the end of page 1.
+fn before() -> Spec {
+    spec(vec![apps(&["a1", "a2", "a3", "a4"]), {
+        let mut p = apps(&["b1", "b2"]);
+        p.push(folder("F", &[&["f1", "f2"]]));
+        p
+    }])
+}
+
+fn expect() -> Spec {
+    spec(vec![apps(&["a1", "a2", "a3"]), {
+        let mut p = apps(&["b1", "b2"]);
+        p.push(folder("F", &[&["f1", "f2"]]));
+        p.push(app("a4"));
+        p
+    }])
+}
+
+fn none() -> WriteFacts {
+    WriteFacts::default()
+}
+
+// ---- the order of the checks ---------------------------------------------------------------
+
+#[test]
+fn exact_read_is_a_match_with_no_tolerance() {
+    let v = run(&expect(), &expect(), &before(), &none());
+    assert_eq!(
+        v,
+        Verdict::Match {
+            tolerated: vec![],
+            unverified: vec![Unverifiable::HiddenPages],
+        }
+    );
+}
+
+#[test]
+fn exact_read_matches_even_when_before_is_the_target() {
+    // A plan that changes nothing: the phone holds the target, and also `before`.
+    let v = run(&before(), &before(), &before(), &none());
+    assert!(matches!(v, Verdict::Match { ref tolerated, .. } if tolerated.is_empty()));
+}
+
+#[test]
+fn read_equal_to_before_is_unchanged() {
+    assert_eq!(
+        run(&before(), &expect(), &before(), &none()),
+        Verdict::Unchanged
+    );
+}
+
+#[test]
+fn unchanged_is_checked_before_tolerances() {
+    // G9. The plan swaps two widgets. A read equal to `before` is within the reflow tolerance of
+    // the target, but it is `before`: the write did not land.
+    let b = spec(vec![vec![
+        app("a1"),
+        widget("w1", "small"),
+        widget("w2", "small"),
+    ]]);
+    let e = spec(vec![vec![
+        app("a1"),
+        widget("w2", "small"),
+        widget("w1", "small"),
+    ]]);
+    assert_eq!(run(&b, &e, &b, &none()), Verdict::Unchanged);
+}
+
+#[test]
+fn unchanged_ignores_empty_pages_and_session_keys() {
+    let mut r = before();
+    r.pages.push(vec![]);
+    assert_eq!(run(&r, &expect(), &before(), &none()), Verdict::Unchanged);
+}
+
+// ---- holds_target: the gate for `Session::readback_after_apply` ----------------------------
+
+#[test]
+fn only_match_holds_the_target() {
+    let exact = run(&expect(), &expect(), &before(), &none());
+    assert!(exact.holds_target());
+
+    let mut stray = expect();
+    stray.pages[0].push(clip("c9"));
+    let tolerated = run(&stray, &expect(), &before(), &none());
+    assert!(matches!(tolerated, Verdict::Match { .. }));
+    assert!(tolerated.holds_target());
+
+    assert!(!run(&before(), &expect(), &before(), &none()).holds_target());
+
+    let b = spec(vec![vec![
+        app("a1"),
+        widget("w1", "small"),
+        widget("w2", "small"),
+    ]]);
+    let e = spec(vec![vec![
+        app("a1"),
+        widget("w2", "small"),
+        widget("w1", "small"),
+    ]]);
+    let mut r = b.clone();
+    r.pages[0].push(clip("c9"));
+    let inconclusive = run(&r, &e, &b, &none());
+    assert!(matches!(inconclusive, Verdict::Inconclusive { .. }));
+    assert!(!inconclusive.holds_target());
+
+    let mut wrong = expect();
+    wrong.pages[0].swap(0, 1);
+    assert!(!run(&wrong, &expect(), &before(), &none()).holds_target());
+}
+
+// ---- G9: a tolerance is not evidence the write landed --------------------------------------
+
+#[test]
+fn before_also_within_tolerance_is_inconclusive() {
+    // `before` is within the reflow tolerance of the target. A read that is `before` plus a
+    // stray web clip is within the tolerances too, so it proves nothing. Keep polling.
+    let b = spec(vec![vec![
+        app("a1"),
+        widget("w1", "small"),
+        widget("w2", "small"),
+    ]]);
+    let e = spec(vec![vec![
+        app("a1"),
+        widget("w2", "small"),
+        widget("w1", "small"),
+    ]]);
+    let mut r = b.clone();
+    r.pages[0].push(clip("c9"));
+    let v = run(&r, &e, &b, &none());
+    assert_eq!(
+        v,
+        Verdict::Inconclusive {
+            tolerated: vec![
+                Tolerance::WidgetsReflowed {
+                    page: 0,
+                    ids: vec![did("widget.w2"), did("widget.w1")],
+                },
+                Tolerance::WebClipsAdded(vec![did("clip.c9")]),
+            ]
+        }
+    );
+}
+
+#[test]
+fn a_no_op_plan_with_a_stray_clip_is_inconclusive() {
+    let mut r = before();
+    r.pages[0].push(clip("c9"));
+    let v = run(&r, &before(), &before(), &none());
+    assert!(matches!(v, Verdict::Inconclusive { .. }), "{v:?}");
+}
+
+#[test]
+fn tolerance_counts_when_before_is_outside_it() {
+    // Same stray clip, but the target differs from `before` by a move: the read shows the move.
+    let mut r = expect();
+    r.pages[0].push(clip("c9"));
+    let v = run(&r, &expect(), &before(), &none());
+    assert_eq!(
+        v,
+        Verdict::Match {
+            tolerated: vec![Tolerance::WebClipsAdded(vec![did("clip.c9")])],
+            unverified: vec![Unverifiable::HiddenPages],
+        }
+    );
+}
+
+// ---- P25: widgets reflowed ----------------------------------------------------------------
+
+fn reflow_before() -> Spec {
+    spec(vec![
+        vec![
+            app("a1"),
+            app("a2"),
+            app("a3"),
+            app("x"),
+            widget("w1", "small"),
+            widget("w2", "small"),
+        ],
+        vec![app("p1")],
+    ])
+}
+
+fn reflow_expect() -> Spec {
+    spec(vec![
+        vec![
+            app("a1"),
+            widget("w1", "small"),
+            app("a2"),
+            widget("w2", "small"),
+            app("a3"),
+        ],
+        vec![app("p1"), app("x")],
+    ])
+}
+
+#[test]
+fn widgets_may_sit_elsewhere_on_their_page() {
+    let r = spec(vec![
+        vec![
+            app("a1"),
+            app("a2"),
+            app("a3"),
+            widget("w1", "small"),
+            widget("w2", "small"),
+        ],
+        vec![app("p1"), app("x")],
+    ]);
+    let v = run(&r, &reflow_expect(), &reflow_before(), &none());
+    assert_eq!(
+        v,
+        Verdict::Match {
+            tolerated: vec![Tolerance::WidgetsReflowed {
+                page: 0,
+                ids: vec![did("widget.w1"), did("widget.w2")],
+            }],
+            unverified: vec![Unverifiable::HiddenPages],
+        }
+    );
+}
+
+#[test]
+fn reflow_fails_when_a_non_widget_item_moves() {
+    let r = spec(vec![
+        vec![
+            app("a2"),
+            app("a1"),
+            app("a3"),
+            widget("w1", "small"),
+            widget("w2", "small"),
+        ],
+        vec![app("p1"), app("x")],
+    ]);
+    let v = run(&r, &reflow_expect(), &reflow_before(), &none());
+    assert_eq!(mismatches(&v).len(), 1);
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn reflow_fails_when_a_widget_is_missing() {
+    let r = spec(vec![
+        vec![app("a1"), app("a2"), app("a3"), widget("w1", "small")],
+        vec![app("p1"), app("x")],
+    ]);
+    let v = run(&r, &reflow_expect(), &reflow_before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn reflow_fails_when_a_widget_changes_size() {
+    let r = spec(vec![
+        vec![
+            app("a1"),
+            app("a2"),
+            app("a3"),
+            widget("w1", "small"),
+            widget("w2", "medium"),
+        ],
+        vec![app("p1"), app("x")],
+    ]);
+    let v = run(&r, &reflow_expect(), &reflow_before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn reflow_does_not_cross_pages() {
+    let r = spec(vec![
+        vec![app("a1"), app("a2"), app("a3"), widget("w1", "small")],
+        vec![app("p1"), app("x"), widget("w2", "small")],
+    ]);
+    let v = run(&r, &reflow_expect(), &reflow_before(), &none());
+    let at: Vec<Site> = mismatches(&v).iter().map(|m| m.at).collect();
+    assert_eq!(at, vec![Site::Page(0), Site::Page(1)]);
+}
+
+// ---- P26: single widget id ----------------------------------------------------------------
+
+fn id_before() -> Spec {
+    spec(vec![
+        vec![app("a1"), app("a2"), widget("w1", "small")],
+        vec![app("p1")],
+    ])
+}
+
+fn id_expect(unique: Option<&str>) -> Spec {
+    spec(vec![
+        vec![app("a1"), widget_with("w1", "small", unique, None)],
+        vec![app("p1"), app("a2")],
+    ])
+}
+
+fn id_read(unique: Option<&str>, selected: Option<&str>) -> Spec {
+    spec(vec![
+        vec![app("a1"), widget_with("w1", "small", unique, selected)],
+        vec![app("p1"), app("a2")],
+    ])
+}
+
+#[test]
+fn a_missing_widget_id_in_the_read_is_tolerated() {
+    let v = run(
+        &id_read(None, None),
+        &id_expect(Some("u1")),
+        &id_before(),
+        &none(),
+    );
+    assert_eq!(
+        tolerated(&v),
+        &[Tolerance::SingleWidgetIdMissing(vec![did("widget.w1")])]
+    );
+    assert!(v.holds_target());
+}
+
+#[test]
+fn a_missing_widget_id_in_the_target_is_tolerated() {
+    let v = run(
+        &id_read(Some("u1"), None),
+        &id_expect(None),
+        &id_before(),
+        &none(),
+    );
+    assert_eq!(
+        tolerated(&v),
+        &[Tolerance::SingleWidgetIdMissing(vec![did("widget.w1")])]
+    );
+}
+
+#[test]
+fn the_selection_stands_in_for_a_missing_widget_id() {
+    // RJ: the id of a single widget is `uniqueIdentifier`, else the selection. Same id: ok.
+    let v = run(
+        &id_read(None, Some("u1")),
+        &id_expect(Some("u1")),
+        &id_before(),
+        &none(),
+    );
+    assert!(matches!(v, Verdict::Match { .. }), "{v:?}");
+}
+
+#[test]
+fn two_different_widget_ids_fail() {
+    let v = run(
+        &id_read(Some("u2"), None),
+        &id_expect(Some("u1")),
+        &id_before(),
+        &none(),
+    );
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn a_selection_that_names_another_id_fails() {
+    let v = run(
+        &id_read(None, Some("u2")),
+        &id_expect(Some("u1")),
+        &id_before(),
+        &none(),
+    );
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn stacks_compare_every_element_id() {
+    let b = spec(vec![
+        vec![app("a1"), stack("s1", &["e1", "e2"], None)],
+        vec![app("a2")],
+    ]);
+    let e = spec(vec![
+        vec![stack("s1", &["e1", "e2"], None)],
+        vec![app("a2"), app("a1")],
+    ]);
+    let ok = spec(vec![
+        vec![stack("s1", &["e1", "e2"], None)],
+        vec![app("a2"), app("a1")],
+    ]);
+    assert!(run(&ok, &e, &b, &none()).holds_target());
+
+    let bad = spec(vec![
+        vec![stack("s1", &["e1", "e3"], None)],
+        vec![app("a2"), app("a1")],
+    ]);
+    assert_eq!(mismatches(&run(&bad, &e, &b, &none()))[0].at, Site::Page(0));
+
+    let fewer = spec(vec![
+        vec![stack("s1", &["e1"], None)],
+        vec![app("a2"), app("a1")],
+    ]);
+    assert_eq!(
+        mismatches(&run(&fewer, &e, &b, &none()))[0].at,
+        Site::Page(0)
+    );
+}
+
+#[test]
+fn a_stack_selection_is_not_compared_but_is_unverified() {
+    let b = spec(vec![
+        vec![app("a1"), stack("s1", &["e1", "e2"], Some("e2"))],
+        vec![app("a2")],
+    ]);
+    let e = spec(vec![
+        vec![stack("s1", &["e1", "e2"], Some("e2"))],
+        vec![app("a2"), app("a1")],
+    ]);
+    // The phone dropped the selection (P14).
+    let r = spec(vec![
+        vec![stack("s1", &["e1", "e2"], None)],
+        vec![app("a2"), app("a1")],
+    ]);
+    assert_eq!(
+        run(&r, &e, &b, &none()),
+        Verdict::Match {
+            tolerated: vec![],
+            unverified: vec![Unverifiable::HiddenPages, Unverifiable::StackSelection],
+        }
+    );
+}
+
+// ---- G8: stray web clip -------------------------------------------------------------------
+
+fn clip_before() -> Spec {
+    spec(vec![apps(&["a1", "a2", "a3", "a4"])])
+}
+
+fn clip_expect() -> Spec {
+    spec(vec![apps(&["a1", "a2", "a3"]), apps(&["a4"])])
+}
+
+fn clip_read(f: impl FnOnce(&mut Spec)) -> Spec {
+    let mut r = clip_expect();
+    f(&mut r);
+    r
+}
+
+#[test]
+fn g8_a_unique_stray_clip_on_an_existing_page_is_tolerated() {
+    let r = clip_read(|r| r.pages[0].push(clip("c9")));
+    let v = run(&r, &clip_expect(), &clip_before(), &none());
+    assert_eq!(
+        v,
+        Verdict::Match {
+            tolerated: vec![Tolerance::WebClipsAdded(vec![did("clip.c9")])],
+            unverified: vec![Unverifiable::HiddenPages],
+        }
+    );
+}
+
+#[test]
+fn g8_two_distinct_stray_clips_are_both_tolerated() {
+    let r = clip_read(|r| {
+        r.pages[0].push(clip("c8"));
+        r.pages[1].insert(0, clip("c9"));
+    });
+    let v = run(&r, &clip_expect(), &clip_before(), &none());
+    assert_eq!(
+        tolerated(&v),
+        &[Tolerance::WebClipsAdded(vec![
+            did("clip.c8"),
+            did("clip.c9")
+        ])]
+    );
+}
+
+#[test]
+fn g8_fails_when_the_clip_was_in_before() {
+    // P10: the plan dropped a clip, and it came back.
+    let mut b = clip_before();
+    b.pages[0].push(clip("c9"));
+    let r = clip_read(|r| r.pages[0].push(clip("c9")));
+    let v = run(&r, &clip_expect(), &b, &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+    assert_eq!(hints(&v), vec![PitfallHint::WebItemReturned]);
+}
+
+#[test]
+fn g8_fails_when_the_clip_is_in_the_target() {
+    // The target has the clip on page 1. The read has it on page 0: moved, not stray.
+    let mut b = clip_before();
+    b.pages[0].push(clip("c9"));
+    let mut e = clip_expect();
+    e.pages[1].push(clip("c9"));
+    let r = clip_read(|r| r.pages[0].push(clip("c9")));
+    let v = run(&r, &e, &b, &none());
+    let at: Vec<Site> = mismatches(&v).iter().map(|m| m.at).collect();
+    assert_eq!(at, vec![Site::Page(0), Site::Page(1)]);
+}
+
+#[test]
+fn g8_fails_in_the_dock() {
+    let mut r = clip_read(|_| {});
+    r.dock.push(clip("c9"));
+    let v = run(&r, &clip_expect(), &clip_before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Dock);
+}
+
+#[test]
+fn g8_fails_in_a_folder() {
+    let mut e = clip_expect();
+    e.pages[1].push(folder("F", &[&["f1", "f2"]]));
+    let mut b = clip_before();
+    b.pages[0].push(folder("F", &[&["f1", "f2"]]));
+    let mut r = e.clone();
+    r.pages[1][1] = folder("F", &[&["f1", "f2", "clip:c9"]]);
+    let v = run(&r, &e, &b, &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(1));
+}
+
+#[test]
+fn g8_fails_on_a_page_the_target_does_not_have() {
+    let r = clip_read(|r| r.pages.push(vec![clip("c9")]));
+    let v = run(&r, &clip_expect(), &clip_before(), &none());
+    let m = mismatches(&v);
+    assert_eq!(
+        m[0].at,
+        Site::PageCount {
+            expected: 2,
+            actual: 3
+        }
+    );
+}
+
+#[test]
+fn g8_fails_when_the_page_count_changes_with_the_clip() {
+    // The clip is on page 0, and a page vanished: the count differs.
+    let r = spec(vec![vec![app("a1"), app("a2"), app("a3"), clip("c9")]]);
+    let v = run(&r, &clip_expect(), &clip_before(), &none());
+    assert!(matches!(
+        mismatches(&v)[0].at,
+        Site::PageCount {
+            expected: 2,
+            actual: 1
+        }
+    ));
+}
+
+#[test]
+fn g8_fails_when_the_clip_is_not_unique() {
+    // Two clips with one display id read as anonymous items: no id to tolerate.
+    let r = clip_read(|r| {
+        r.pages[0].push(clip("c9"));
+        r.pages[1].push(clip("c9"));
+    });
+    let v = run(&r, &clip_expect(), &clip_before(), &none());
+    assert_eq!(mismatches(&v).len(), 2);
+}
+
+#[test]
+fn g8_does_not_cover_web_apps_or_other_items() {
+    let r = clip_read(|r| r.pages[0].push(web_app("w9")));
+    let v = run(&r, &clip_expect(), &clip_before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+// ---- C7: an app installed during the write ------------------------------------------------
+
+fn installed(read: &Spec, f: &WriteFacts, p: ReadbackPolicy) -> Verdict {
+    run_with(read, &clip_expect(), &clip_before(), f, p)
+}
+
+fn with_extra(it: It) -> Spec {
+    clip_read(|r| r.pages[0].push(it))
+}
+
+#[test]
+fn c7_an_app_unknown_to_the_inventory_is_tolerated() {
+    let f = facts(&["lib1"], &["a1", "a2", "a3", "a4", "lib1"]);
+    let v = installed(&with_extra(app("new1")), &f, ReadbackPolicy::default());
+    assert_eq!(
+        v,
+        Verdict::Match {
+            tolerated: vec![Tolerance::AppInstalledDuringWrite(vec![bid("new1")])],
+            unverified: vec![Unverifiable::HiddenPages],
+        }
+    );
+}
+
+#[test]
+fn c7_an_app_in_ignored_always_fails() {
+    // The P1/P2 signature: an app the write put in `ignored` is on a page.
+    let f = facts(&["new1"], &[]);
+    let v = installed(&with_extra(app("new1")), &f, ReadbackPolicy::default());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+    assert_eq!(hints(&v), vec![PitfallHint::LibraryAppsAppended]);
+}
+
+#[test]
+fn c7_an_app_in_ignored_fails_in_every_mode() {
+    let f = facts(&["new1"], &[]);
+    for added_apps in [AddedApps::Never, AddedApps::InstalledDuringWrite] {
+        let p = ReadbackPolicy { added_apps };
+        assert!(matches!(
+            installed(&with_extra(app("new1")), &f, p),
+            Verdict::Mismatch(_)
+        ));
+    }
+}
+
+#[test]
+fn c7_an_app_known_to_the_inventory_but_not_ignored_fails() {
+    // For example a hidden app the flag left out of `ignored`. It was installed before the write.
+    let f = facts(&[], &["new1"]);
+    let v = installed(&with_extra(app("new1")), &f, ReadbackPolicy::default());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn c7_strict_mode_tolerates_no_added_app() {
+    let v = installed(&with_extra(app("new1")), &none(), ReadbackPolicy::strict());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn c7_an_app_that_was_in_before_is_not_new() {
+    // `a9` was on screen before, and the target drops it. It is back, so it is not new.
+    let mut b = clip_before();
+    b.pages[0].push(app("a9"));
+    let r = with_extra(app("a9"));
+    let v = run(&r, &clip_expect(), &b, &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn c7_an_app_in_the_target_is_not_new() {
+    // `a4` is in the target on page 1. A copy on page 0 is a second copy: ids repeat, so both
+    // read as anonymous items and nothing matches.
+    let v = installed(&with_extra(app("a4")), &none(), ReadbackPolicy::default());
+    assert!(matches!(v, Verdict::Mismatch(_)));
+}
+
+#[test]
+fn c7_an_added_app_in_the_dock_fails() {
+    let mut r = clip_expect();
+    r.dock.push(app("new1"));
+    let v = installed(&r, &none(), ReadbackPolicy::default());
+    assert_eq!(mismatches(&v)[0].at, Site::Dock);
+}
+
+#[test]
+fn c7_an_added_app_in_a_folder_fails() {
+    let mut e = clip_expect();
+    e.pages[1].push(folder("F", &[&["f1", "f2"]]));
+    let mut b = clip_before();
+    b.pages[0].push(folder("F", &[&["f1", "f2"]]));
+    let mut r = e.clone();
+    r.pages[1][1] = folder("F", &[&["f1", "f2", "new1"]]);
+    let v = run(&r, &e, &b, &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(1));
+}
+
+#[test]
+fn c7_an_added_app_on_a_new_page_fails() {
+    let r = clip_read(|r| r.pages.push(vec![app("new1")]));
+    let v = installed(&r, &none(), ReadbackPolicy::default());
+    assert!(matches!(
+        mismatches(&v)[0].at,
+        Site::PageCount {
+            expected: 2,
+            actual: 3
+        }
+    ));
+}
+
+#[test]
+fn g6_an_added_offloaded_icon_is_never_tolerated() {
+    // The inventory cannot confirm an offloaded icon, so it never counts as installed during
+    // the write.
+    let v = installed(&with_extra(off("new1")), &none(), ReadbackPolicy::default());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+}
+
+#[test]
+fn g6_an_offloaded_icon_in_ignored_is_the_library_signature() {
+    let mut r = clip_expect();
+    r.pages[0].push(off("new1"));
+    r.pages[1].push(app("z"));
+    // Not trailing on the last page: the hint comes from `ignored` alone.
+    let mut e = clip_expect();
+    e.pages[1].push(app("z"));
+    let mut b = clip_before();
+    b.pages[0].push(app("z"));
+    let f = facts(&["new1"], &[]);
+    let v = run(&r, &e, &b, &f);
+    assert_eq!(hints(&v), vec![PitfallHint::LibraryAppsAppended]);
+}
+
+// ---- strict structure ---------------------------------------------------------------------
+
+#[test]
+fn the_dock_must_match_exactly() {
+    let mut r = expect();
+    r.dock.swap(0, 1);
+    let v = run(&r, &expect(), &before(), &none());
+    assert_eq!(mismatches(&v).len(), 1);
+    assert_eq!(mismatches(&v)[0].at, Site::Dock);
+}
+
+#[test]
+fn order_must_match_exactly() {
+    let mut r = expect();
+    r.pages[0].swap(0, 2);
+    let v = run(&r, &expect(), &before(), &none());
+    assert_eq!(mismatches(&v)[0].at, Site::Page(0));
+    assert_eq!(mismatches(&v)[0].hint, None);
+}
+
+#[test]
+fn a_moved_item_fails_on_both_pages() {
+    let r = before_after_wrong_move();
+    let v = run(&r, &expect(), &before(), &none());
+    let at: Vec<Site> = mismatches(&v).iter().map(|m| m.at).collect();
+    assert_eq!(at, vec![Site::Page(0), Site::Page(1)]);
+}
+
+fn before_after_wrong_move() -> Spec {
+    // `a3` moved instead of `a4`.
+    spec(vec![apps(&["a1", "a2", "a4"]), {
+        let mut p = apps(&["b1", "b2"]);
+        p.push(folder("F", &[&["f1", "f2"]]));
+        p.push(app("a3"));
+        p
+    }])
+}
+
+#[test]
+fn a_folder_with_another_name_or_members_fails() {
+    let mut r = expect();
+    r.pages[1][2] = folder("G", &[&["f1", "f2"]]);
+    assert!(matches!(
+        run(&r, &expect(), &before(), &none()),
+        Verdict::Mismatch(_)
+    ));
+    let mut r = expect();
+    r.pages[1][2] = folder("F", &[&["f1"], &["f2"]]);
+    assert!(matches!(
+        run(&r, &expect(), &before(), &none()),
+        Verdict::Mismatch(_)
+    ));
+}
+
+#[test]
+fn empty_pages_do_not_count() {
+    let mut r = expect();
+    r.pages.insert(1, vec![]);
+    r.pages.push(vec![]);
+    assert!(matches!(
+        run(&r, &expect(), &before(), &none()),
+        Verdict::Match { ref tolerated, .. } if tolerated.is_empty()
+    ));
+}
+
+#[test]
+fn the_page_count_must_match() {
+    let mut r = expect();
+    r.pages.push(apps(&["z1"]));
+    let v = run(&r, &expect(), &before(), &none());
+    let m = mismatches(&v);
+    assert_eq!(
+        m[0].at,
+        Site::PageCount {
+            expected: 2,
+            actual: 3
+        }
+    );
+    assert_eq!(m[1].at, Site::Page(2));
+    assert_eq!(m[1].expected, vec![]);
+    assert_eq!(m[1].actual.len(), 1);
+}
+
+// ---- hints --------------------------------------------------------------------------------
+
+#[test]
+fn hint_pages_truncated() {
+    let b = spec(vec![apps(&["a1", "a2"]), apps(&["b1"])]);
+    let e = spec(vec![apps(&["a1"]), apps(&["a2"]), apps(&["b1"])]);
+    let r = spec(vec![apps(&["a1"]), apps(&["a2"])]);
+    let v = run(&r, &e, &b, &none());
+    assert_eq!(hints(&v), vec![PitfallHint::PagesTruncated]);
+}
+
+#[test]
+fn no_truncation_hint_when_the_pages_differ() {
+    let b = spec(vec![apps(&["a1", "a2"]), apps(&["b1"])]);
+    let e = spec(vec![apps(&["a1"]), apps(&["a2"]), apps(&["b1"])]);
+    let r = spec(vec![apps(&["a2"]), apps(&["a1"])]);
+    let v = run(&r, &e, &b, &none());
+    assert!(!hints(&v).contains(&PitfallHint::PagesTruncated));
+}
+
+#[test]
+fn hint_folder_vanished() {
+    let b = spec(vec![apps(&["a1", "a2", "a3"])]);
+    let e = spec(vec![vec![folder("F", &[&["a1", "a2"]]), app("a3")]]);
+    let r = spec(vec![apps(&["a3"])]);
+    let v = run(&r, &e, &b, &none());
+    assert_eq!(hints(&v), vec![PitfallHint::FolderVanished]);
+}
+
+#[test]
+fn no_folder_hint_when_the_folder_is_there_but_wrong() {
+    let b = spec(vec![apps(&["a1", "a2", "a3"])]);
+    let e = spec(vec![vec![folder("F", &[&["a1", "a2"]]), app("a3")]]);
+    let r = spec(vec![vec![folder("F", &[&["a1"]]), app("a3"), app("a2")]]);
+    let v = run(&r, &e, &b, &none());
+    assert!(!hints(&v).contains(&PitfallHint::FolderVanished));
+}
+
+#[test]
+fn hint_helper_dropped() {
+    let b = spec(vec![apps(&["a1", "a2", "a3"])]);
+    let e = spec(vec![apps(&["a1", "a2", "h1"])]);
+    let r = spec(vec![apps(&["a1", "a2"])]);
+    let v = run(&r, &e, &b, &none());
+    assert_eq!(hints(&v), vec![PitfallHint::HelperDropped]);
+}
+
+#[test]
+fn no_helper_hint_for_an_app_that_is_elsewhere() {
+    let b = spec(vec![apps(&["a1", "a2", "a3"])]);
+    let e = spec(vec![apps(&["a1", "a2", "a3"]), apps(&["h1"])]);
+    let r = spec(vec![apps(&["a1", "a2"]), apps(&["h1", "a3"])]);
+    let v = run(&r, &e, &b, &none());
+    assert!(!hints(&v).contains(&PitfallHint::HelperDropped));
+}
+
+#[test]
+fn hint_library_apps_appended_by_trailing_position() {
+    // An unlisted app at the end of the last page, with no inventory facts at all.
+    let r = clip_read(|r| r.pages[1].push(app("new1")));
+    let v = installed(&r, &none(), ReadbackPolicy::strict());
+    assert_eq!(hints(&v), vec![PitfallHint::LibraryAppsAppended]);
+}
+
+#[test]
+fn hint_gaps_closed_on_a_pinned_page() {
+    use tidy_core::{Cell, ItemId};
+    let b = spec(vec![apps(&["a1", "a2", "a3", "a4"])]);
+    let e_spec = spec(vec![apps(&["a1", "a2", "a3"]), apps(&["a4"])]);
+    let a1 = ItemId::Display(did("com.example.a1"));
+    let e = e_spec.layout().pin(&a1, Cell::new(5).unwrap()).unwrap();
+
+    // Screen order on the target: a2 and a3 take cells 0 and 1, a1 sits at cell 5.
+    let right = spec(vec![apps(&["a2", "a3", "a1"]), apps(&["a4"])]);
+    let v = compare(
+        &right.layout(),
+        &e,
+        &b.layout(),
+        &none(),
+        &ReadbackPolicy::default(),
+    );
+    assert_eq!(
+        v,
+        Verdict::Match {
+            tolerated: vec![],
+            unverified: vec![Unverifiable::Pins, Unverifiable::HiddenPages],
+        }
+    );
+
+    // Gaps closed: the phone lists a1 first.
+    let closed = spec(vec![apps(&["a1", "a2", "a3"]), apps(&["a4"])]);
+    let v = compare(
+        &closed.layout(),
+        &e,
+        &b.layout(),
+        &none(),
+        &ReadbackPolicy::default(),
+    );
+    assert_eq!(hints(&v), vec![PitfallHint::GapsClosedOnPinnedPage]);
+}
+
+#[test]
+fn no_gap_hint_on_an_unpinned_page() {
+    let mut r = expect();
+    r.pages[0].swap(0, 1);
+    let v = run(&r, &expect(), &before(), &none());
+    assert_eq!(hints(&v), vec![]);
+}
+
+// ---- canon and fingerprint over decoded layouts -------------------------------------------
+
+#[test]
+fn canon_ignores_everything_a_write_changes() {
+    // Dates and extra keys differ; the canonical forms match.
+    let a = expect().layout();
+    let b = expect().layout();
+    assert_eq!(canon(&a), canon(&b));
+    assert_eq!(fingerprint(&canon(&a)), fingerprint(&canon(&b)));
+    assert_ne!(
+        fingerprint(&canon(&a)),
+        fingerprint(&canon(&before().layout()))
+    );
+}

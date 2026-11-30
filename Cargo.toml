@@ -16,6 +16,8 @@ bytes = "1"
 thiserror = "2"
 proptest = "1"
 criterion = { version = "0.8", default-features = false }
+# SHA-256 for the layout fingerprint (O§6). Pure Rust, no I/O.
+sha2 = "0.11"
 # `stream` (event reader) is gated behind the unstable feature in plist 1.10.5. tidy-core needs it to
 # cap nesting depth and node count while parsing. The exact pin keeps the unstable API from moving.
 plist = { version = "=1.10.5", default-features = false, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }

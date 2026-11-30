@@ -2,7 +2,8 @@
 //!
 //! PR 1 holds ids, the raw reply wrapper, item classification and lenient decode. PR 2 adds
 //! footprints, placement, the checked `Layout::new`, edit ops, undo and the editing
-//! `Session`, which owns the only key allocator.
+//! `Session`, which owns the only key allocator. PR 3 adds the canonical form, the fingerprint
+//! and the readback comparator.
 
 // These pedantic lints would force an attribute or a doc section on nearly every public item.
 #![allow(
@@ -12,6 +13,8 @@
     clippy::module_name_repetitions
 )]
 
+pub mod canon;
+pub mod compare;
 pub mod decode;
 pub mod edit;
 mod history;
@@ -26,6 +29,11 @@ mod session;
 #[cfg(test)]
 mod testkit;
 
+pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, canon, fingerprint};
+pub use compare::{
+    AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, Tolerance, Unverifiable, Verdict,
+    WriteFacts, compare,
+};
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope};
 pub use edit::{Container, ContainerKind, EditError, Place};
 pub use history::UNDO_DEPTH;

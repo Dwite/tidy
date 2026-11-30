@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod synth;
+pub mod xml;
 
 use std::path::PathBuf;
 use std::sync::Arc;
