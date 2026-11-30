@@ -1,0 +1,738 @@
+# tidy core and engine design (Opus)
+
+Status: design only, 2026-11-30. No code was run against a phone. Input: `icon-state.md` (cited as `spec §N`, pitfalls `P1`-`P40`, conflicts `C1`-`C9`, open questions `OQ1`-`OQ22`).
+Tags: `[inf]` = my inference, needs a check. Everything else follows from the spec or from code I read (`idevice` 0.1.68 at `c8fff6d`, Rune `c4b588c`).
+
+Goal restated: tidy rearranges a real iPhone Home Screen and must never leave the phone worse than it found it. Every write is planned, backed up, sent in the one safe wire form, read back on a fresh connection, and rolled back on mismatch. CLI, MCP, ChatGPT chat and the app share one tools layer. Only a human approves a write.
+
+---
+
+## 1. Crates
+
+Eight crates. Each one earns its place by a dependency it isolates or a check it makes possible.
+
+| Crate | Kind | Owns | Why separate |
+| --- | --- | --- | --- |
+| `tidy-core` | pure, sync, no I/O, no clock, no RNG | ids, raw plist wrapper, item taxonomy, `Layout`, edits, placement, decode/encode, validation, payload builder, canonical form, fingerprint, diff, readback comparator, apply state machine (pure `step`), annotations model, TOML spec parser, `Device` trait (a port, no impl) | Everything that decides safety is testable with no runtime, fuzzable, benchable |
+| `tidy-sim` | pure model + async adapter | Fake SpringBoard with quirk profiles and fault injection. Implements `Device`. Also the Demo device | Must NOT reuse core's codec, so it is an independent oracle (section 8). Builds on Windows CI with no `idevice` |
+| `tidy-device` | I/O | `IdeviceDevice`: USB (usbmuxd) and Wi-Fi (RemotePairing + RSD tunnel), raw framing, discovery | Isolates `idevice` (pinned `=0.1.68`, API churn) and its TLS/tunnel deps |
+| `tidy-engine` | I/O, async (tokio) | Apply runner, backup store, journal, device lock, pin book, session, icon disk cache, approval queue, the shared tools layer (`ModelTools`, `HumanTools`) | One place for side effects. Tools live here because every tool is a thin call into the session or runner |
+| `tidy-mcp` | I/O | MCP server adapter (rmcp, stdio) over `ModelTools` | `cargo check -p tidy-mcp` alone, without feature `human-gate`, proves the MCP code cannot mint an approval (section 9) |
+| `tidy-chat` | I/O | ChatGPT sign-in, Responses streaming, tool-call loop over `ModelTools` | Same isolation proof as `tidy-mcp`. Network/OAuth deps stay out of the UI crate; testable against a mock server without Rune |
+| `tidy-cli` | bin `tidy` | Subcommands `read`, `plan`, `apply`, `backups`, `restore`, `approve`, `demo`, `mcp`, `research` | Thin shell |
+| `tidy-app` | bin, Rune | Editor canvas, change list, approval sheet, chat panel, annotations | Thin shell over `HumanTools` + `tidy-chat` |
+
+Dependency direction (arrow = depends on):
+
+```
+tidy-sim, tidy-device, tidy-engine  ──► tidy-core      (tidy-sim: Device trait + raw types only)
+tidy-mcp, tidy-chat                 ──► tidy-engine
+tidy-cli                            ──► tidy-engine, tidy-mcp, tidy-device, tidy-sim
+tidy-app                            ──► tidy-engine, tidy-chat, tidy-device, tidy-sim
+```
+
+`tidy-cli` and `tidy-app` choose the device at the edge and are the only crates that enable feature `human-gate` on `tidy-engine`.
+
+Rules:
+- `tidy-core` has no `tokio`, no `std::fs`, no `SystemTime::now`. Time and page UUIDs come in as arguments.
+- `tidy-sim` imports from core only `Device`, `RawReply`, `RawInventory`, `RawMetrics`, `WireBytes`, `Udid`. It parses the payload with `plist` on its own. A shared codec bug cannot hide itself.
+- Device choice is an enum at the edge (`AnyDevice { Phone(IdeviceDevice), Sim(SimDevice) }`), no `dyn` boxing of async traits.
+- Fuzz targets live in `fuzz/` (cargo-fuzz, outside workspace members). Criterion benches live in `tidy-core/benches`.
+
+---
+
+## 2. Data shape
+
+### 2.1 Branded primitives
+
+```rust
+// tidy-core/src/id.rs  (all: Clone, Eq, Hash, Ord; constructors parse, fields private)
+pub struct Udid(Arc<str>);          // 40 hex, or 8-hex "-" 16-hex. Parsed at the lockdown/usbmuxd boundary
+pub struct BundleId(Arc<str>);      // CFBundleIdentifier
+pub struct DisplayId(Arc<str>);     // displayIdentifier, else bundleIdentifier (P7)
+pub struct FolderKey(NonZeroU32);   // session-local; device has no folder id (P35)
+pub struct PageKey(NonZeroU32);     // session-local; device has no page id in a read (spec §2.1)
+pub struct AnonId([u8; 16]);        // item with no id: hash(canonical raw dict) + occurrence
+pub enum ItemId { Display(DisplayId), Folder(FolderKey), Anon(AnonId) }
+
+pub struct PageIndex(u8);           // 0-based position, < Grid::max_pages
+pub struct DockSlot(u8);            // < Grid::dock_slots
+pub struct Cell(u8);                // < cols*rows; cols*rows <= 32, so a page fits in a u32 mask
+pub struct Fingerprint([u8; 32]);   // SHA-256 of canonical layout (section 6)
+pub struct PlanHash([u8; 32]);      // SHA-256 of (udid, source fingerprint, canonical target, pins, flags)
+pub struct BackupId(Arc<str>);      // "<utc yyyymmddThhmmssZ>-<fingerprint 8 hex>"
+pub struct ProposalId(PlanHash);    // content-addressed: same ops on same base = same id
+pub struct RequestId(Uuid);         // one approval request
+pub struct PageUuid(Uuid);          // listUniqueIdentifiers entry, uppercase on the wire
+```
+
+### 2.2 Raw layer: what the phone sent
+
+```rust
+/// The exact bytes of one reply, plus their parse. Backups store `bytes`, never a re-encode.
+pub struct RawReply { bytes: Bytes, value: plist::Value }
+impl RawReply { pub fn parse(bytes: Bytes) -> Result<Self, RawError>; }
+
+/// One item dictionary, immutable and shared. Key order is the read's order.
+pub struct RawDict(Arc<plist::Dictionary>);   // [inf] plist::Dictionary keeps insertion order (IndexMap); OQ22
+```
+
+Date truncation (P33). Decision: tidy never calls `SpringBoardServicesClient::get_icon_state`. It connects with `SpringBoardServicesClient::connect`/`connect_rsd` (handles lockdown, TLS, RSD check-in), then uses the public field `client.idevice` with `send_raw` and `read_raw` and its own framing (4-byte big-endian length + XML plist, spec §1.2). Reason: `get_icon_state` runs `truncate_dates_to_seconds` and `read_plist_value` has no size cap (spec §10.3). Own framing gives exact bytes for backups and a length cap (default 64 MiB `[inf]`, OQ21).
+
+```rust
+// tidy-device/src/frame.rs
+pub fn frame_xml(v: &plist::Value) -> Result<Vec<u8>, FrameError>;                 // len BE u32 + XML
+pub async fn read_frame(dev: &mut idevice::Idevice, cap: u32, t: Duration) -> Result<Bytes, FrameError>;
+```
+
+Writes use the same framing. The wire encoder sets every `Date` to whole seconds before XML output, on purpose and in one place (`wire::normalize_dates`). Reason: `idevice` says devices reject high-precision dates; pymobiledevice3's XML writer emits whole seconds too `[inf]`. Flag `wire.date_precision = "seconds" | "as_read"` until OQ3 is answered.
+
+### 2.3 Typed layer: what the editor edits
+
+Item typing follows the IS classification order (spec §3.1) with P37/P38 fixes. Container rules live in the types:
+
+```rust
+// Page tiles. Widgets and unknown multi-cell things only here.
+pub enum Tile { Icon(Icon), Folder(Folder), Widget(Widget), Opaque(Opaque) }
+// Dock tiles. No widgets (spec §3.9). Folders allowed [inf] (OQ10).
+pub enum DockTile { Icon(Icon), Folder(Folder) }
+// Folder children: 1x1 icons only, no folders, no widgets (spec §3.8).
+pub struct FolderPage(NonEmptyVec<Icon>);
+
+pub struct Icon { id: ItemId, kind: IconKind, raw: RawDict }
+pub enum IconKind {
+    App { bundle: BundleId },                  // displayIdentifier == bundleIdentifier, or only bundleIdentifier
+    Offloaded,                                 // displayIdentifier, no bundleIdentifier (P9, C8: key on shape)
+    WebClip,                                   // has webClipURL (P10)
+    WebApp { owner: BundleId },                // bundle != display; owner == com.apple.mobilesafari => Safari web app (P8)
+    Unknown,                                   // 1x1, unrecognised shape, movable, never edited
+}
+pub struct Widget { id: DisplayId, size: WidgetSize, body: WidgetBody, raw: RawDict }
+pub enum WidgetSize { Small, Medium, Large, ExtraLarge }          // unknown gridSize => Opaque, not Widget
+pub enum WidgetBody {
+    Single { unique: Option<Arc<str>>, selected: Option<Arc<str>> }, // P12, P26
+    Stack  { elements: Arc<[RawDict]>, selected: Option<Arc<str>> }, // P13, P14
+}
+/// elementType set (P37), unknown gridSize, or other widget-like shape we cannot size.
+pub struct Opaque { id: ItemId, footprint: Option<Shape>, raw: RawDict }
+
+pub struct Folder { key: FolderKey, name: FolderName, pages: Vec<FolderPage>, rest: RawDict }
+pub enum FolderName { Default { default_display_name: Option<Arc<str>> }, Custom(Arc<str>) }  // P36
+// `rest` = folder dict minus iconLists, listType, iconType, displayName. Encoder puts them back in the read's key order.
+
+pub struct Page { key: PageKey, tiles: Vec<Tile>, pins: Pins, lock: Option<PageLock> }
+pub enum PageLock { UnknownFootprint(ItemId), DoesNotFitModel }   // page shown, not editable
+pub struct Pins(SmallVec<[(ItemId, Cell); 4]>);                    // never from a read (P18)
+
+pub struct Layout {                   // fields private
+    grid: Arc<Grid>,
+    dock: Arc<Vec<DockTile>>,
+    pages: Vec<Arc<Page>>,            // structural sharing: an edit copies one page
+    read_only: Option<ReadOnly>,      // e.g. GridMismatch: device dock > grid.dock_slots
+}
+
+pub struct Grid {
+    pub cols: u8, pub rows: u8,              // default 4 x 6 (spec §4)
+    pub dock_slots: u8,                      // default 4
+    pub folder_page_slots: u8,               // default 9, unverified (OQ10)
+    pub max_pages: u8,                       // 15 (C9)
+    pub source: GridSource,                  // Defaults | Metrics(RawDict) | Mixed
+}
+pub enum Shape { S1x1, W2x2, W4x2, W4x4 }    // footprint in cells
+```
+
+Illegal states and where they die:
+
+| Illegal state | Killed by |
+| --- | --- |
+| Widget in dock or folder; folder in folder | Types (`DockTile`, `FolderPage`) |
+| Empty folder page | `NonEmptyVec` |
+| Empty page | `Layout::new` drops it; edit ops remove a page when its last tile leaves; a new page exists only as a drop target that receives a tile |
+| Dock over `dock_slots`, pages over `max_pages`, page that does not fit 2-D, folder page over `folder_page_slots`, duplicate `ItemId`, pin on a non-pinnable item, two pins on one cell | `Layout::new(grid, dock, pages) -> Result<Layout, LayoutError>`, the only constructor. Every edit returns a new `Layout` through it |
+| Editing a page we cannot size | `Page::lock`; edit ops on a locked page return `EditError::Locked` |
+| Writing to an unknown phone | `Snapshot::udid: Udid` is not optional; a read without a UDID cannot make a `Snapshot` (P28) |
+
+Decode is lenient: device reality never fails decode. A page that breaks our model gets a `PageLock`; a dock over the limit sets `read_only`. Validation then refuses writes that touch them. Reason: the phone's real state outranks our model of it.
+
+### 2.4 Pass-through rule (P6, P12, spec §7)
+
+Encode rebuilds an item only for the transforms in spec §7.2. All other items go out as `raw` unchanged (`Arc` clone, same `plist::Value`). Folders are rebuilt by walking the original folder dict keys in order, replacing `iconLists`/`displayName`, dropping `iconType`, adding `listType: "folder"` (P5). New keys go at the end. Byte-for-byte at plist-value level is the contract (spec §7.1). Byte-for-byte on the whole wire is not possible, because the payload is a new dictionary.
+
+### 2.5 Identity across reads
+
+- `ItemId::Display` is stable across reads by definition.
+- Duplicate display ids in one read (should not happen `[inf]`) get `Anon` ids with an occurrence index and a `DecodeNote::DuplicateId`.
+- `FolderKey` and `PageKey` are assigned at decode by matching against the previous `Layout` of the same UDID: folders by (same name, max member Jaccard), then by member Jaccard >= 0.5, else new key; pages by max member overlap. Greedy, sorted by score, deterministic. Reason: annotations and the change list must survive an apply-and-reread.
+
+```rust
+pub struct KeyAlloc { next_folder: u32, next_page: u32 }
+pub fn decode(reply: &RawReply, grid: Arc<Grid>, prev: Option<&Layout>, keys: &mut KeyAlloc)
+    -> Result<(Layout, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply
+pub struct Snapshot { pub udid: Udid, pub device: DeviceInfo, pub read_at: UnixMillis,
+                      pub reply: RawReply, pub layout: Layout, pub fingerprint: Fingerprint }
+```
+
+---
+
+## 3. Change list
+
+```rust
+pub enum Container { Dock, Page(PageKey), Folder { key: FolderKey, page: u8 } }
+pub struct Place { pub container: Container, pub index: u8 }
+
+pub enum Change {
+    Moved        { item: ItemId, from: Place, to: Place },      // container changed
+    Reordered    { item: ItemId, within: Container, from: u8, to: u8 },
+    ToLibrary    { item: ItemId, from: Place },                 // app leaves screen, enters `ignored`
+    FromLibrary  { item: ItemId, to: Place },                   // app from App Library
+    Removed      { item: ItemId, from: Place },                 // widget; web clips refused (C2)
+    FolderCreated  { key: FolderKey, name: FolderName, at: Place },
+    FolderRenamed  { key: FolderKey, from: FolderName, to: FolderName },
+    FolderDissolved{ key: FolderKey, from: Place },
+    PageCount    { from: u8, to: u8 },
+    Pinned       { item: ItemId, page: PageKey, cell: Cell },
+    Unpinned     { item: ItemId, page: PageKey, cell: Cell },
+}
+pub struct ChangeSet { changes: Vec<Change> }   // sorted: dock, pages in order, folders; stable
+pub fn diff(before: &Layout, after: &Layout) -> ChangeSet;
+pub fn replay(before: &Layout, cs: &ChangeSet, lib: &Library) -> Result<Layout, EditError>;
+impl Change { pub fn describe(&self, names: &Names) -> String }   // "Move Maps from page 2 to the dock, slot 3"
+```
+
+Algorithm, O(n log n), n = icons + tiles + folder children:
+
+1. Index both layouts: `HashMap<ItemId, Place>` (one pass each). Pages with `Arc::ptr_eq` on both sides are skipped.
+2. Ids in both, container differs: `Moved`.
+3. Ids in both, same container: take their before-indices in after-order, compute the longest increasing subsequence (patience sort). Items on the LIS stayed. The rest are `Reordered`. Reason: inserting one icon shifts every later index; LIS reports only what the user actually moved.
+4. Ids only in `before`: app or offloaded => `ToLibrary`; widget => `Removed`; web clip/web app => `Removed` (validation refuses it); folder => `FolderDissolved`.
+5. Ids only in `after`: app => `FromLibrary`; folder => `FolderCreated`.
+6. Same `FolderKey`, different name: `FolderRenamed`. Page count differs: one `PageCount`.
+
+Moves vs remove+add: identity decides. An item with the same `ItemId` on both sides is a move, always. Remove+add happens only when an id truly appears or disappears. Folders get identity from `FolderKey`, which edit ops preserve.
+
+`replay` applies removals, then inserts every moved/added item at its final index in ascending order per container. Property: `canon(replay(a, diff(a, b))) == canon(b)` (section 13).
+
+---
+
+## 4. Validation
+
+Two levels. Structural limits are already in `Layout::new` (section 2.3), so any `Layout` that exists passes them. `validate` adds the checks that need the device context.
+
+```rust
+pub struct WriteContext<'a> {
+    pub source: &'a Snapshot,          // the read the plan was made from
+    pub inventory: &'a Inventory,      // fresh, ShowPlaceholders (P3, P4)
+    pub pins: &'a PinBook,             // pins tidy wrote earlier, per UDID (spec §6)
+    pub flags: &'a WireFlags,          // C1-C9 switches (section 11)
+}
+pub fn validate(target: &Layout, cx: &WriteContext) -> Result<Validated, Rejection>;
+pub struct Validated { target: Layout, warnings: Vec<Warning>, plan_hash: PlanHash, inv_stamp: InventoryStamp }  // private ctor
+pub struct Rejection(Vec<Violation>);
+```
+
+| Violation (blocks the write) | Rule | Pitfall |
+| --- | --- | --- |
+| `ReadOnly`, `PageLocked(PageKey)` touched | Locked page/layout must equal source | P37, decode leniency |
+| `WebItemRemoved(DisplayId)` | Every web clip and web app in `source` is still on screen | P10, C2 |
+| `HelperPlaced(BundleId)` | App new to screen is hidden (`SBAppTags` has `hidden`) or on the helper list | P11 |
+| `NotInstalled(BundleId)` | `FromLibrary` app is in the fresh inventory | P4 |
+| `WidgetCreated(DisplayId)` | Widgets only move or leave; never appear | P6 |
+| `PinNotPinnable(ItemId)` | Pins only on apps, offloaded apps and web clips | spec §6, OQ15 |
+| `PinGridUnsupported` | Pins only when grid is 4 x 6 | spec §6 (RJ gate) |
+| `TooManyPages`, `DockFull`, `PageOverflow` | Rechecked against the fresh `Grid` (metrics may differ from the session's) | P15, P16 |
+
+| Warning (shown in the change list, does not block) | Pitfall |
+| --- | --- |
+| `GapsMayClose { pages }`: every page without a still-valid pin record | P18 |
+| `HiddenPagesShown`: always | P20 |
+| `StackSelectionMayReset { stacks }` | P14 |
+| `PinsUnverifiable` | spec §8.4 |
+| `GridFromDefaults` | spec §4 |
+
+`Validated` is the only input `build_payload` takes. A UI-time validation uses the session inventory. The engine validates again at write time with a fresh inventory and grid (P4). The `PlanHash` must not change between the two, or the apply aborts with `PlanChanged`.
+
+---
+
+## 5. Write payload
+
+```rust
+pub struct WirePayload {            // private fields, built only here
+    value: plist::Value,            // {buttonBar, iconLists, ignored[, listUniqueIdentifiers, listMetadata]}
+    xml: Bytes,                     // framed body, dates normalized
+    hash: [u8; 32],
+    ignored: Vec<BundleId>,         // kept for the readback classifier
+    inventory: InventoryStamp,      // which inventory read built `ignored`
+}
+pub fn build_payload(v: &Validated, inv: &Inventory, pins: &PinBook, flags: &WireFlags,
+                     next_page_id: &mut dyn FnMut() -> PageUuid) -> Result<WirePayload, PayloadError>;
+```
+
+Steps:
+
+1. Encode dock and pages. Each tile goes through `encode_tile`:
+   - unchanged raw for apps, web clips, web apps, stacks, opaque (P6, P13);
+   - folder: rebuild per section 2.4 (P5);
+   - single widget with `unique == None` and `selected == Some(s)`: add `uniqueIdentifier = s` (P12);
+   - `FromLibrary` app: `{bundleIdentifier, displayIdentifier}`; if inventory says `IsDemotedApp`: `{displayIdentifier}` only (P9). A downloading placeholder uses the two-key form (spec §3.3).
+2. A page with pins is emitted in screen order from `place_page` (P19). Other pages are already in screen order.
+3. `ignored = sorted(home_eligible(inventory) − on_screen_app_ids(target))`.
+   - `home_eligible` = `ApplicationType ∈ {User, System}`, placeholders included (P2, P3). Hidden apps in or out per C1 flag (default in).
+   - `on_screen_app_ids` = `displayIdentifier`-first ids of `App` and `Offloaded` icons in dock, pages and folder pages. Web clips, web apps and widgets add nothing (spec §5.2).
+4. Overlap check: `ignored ∩ on_screen = ∅`, else `PayloadError::Overlap` (IS refuses; never silently drop).
+5. Pins: if any page has pins, `listUniqueIdentifiers` = one fresh uppercase `PageUuid` per page; `listMetadata` only for pinned pages with `fixedLocations`, `fixedLocationsGridColumns: 4`, `fixedLocationsGridRows: 6` (spec §5.1).
+6. Serialize to XML, normalize dates, frame. Hash the bytes.
+
+Inventory read (P34). `idevice::get_apps` cannot send `ShowPlaceholders`. Decision: send a raw Installation Proxy `Lookup` through `InstallationProxyClient.idevice` with our framing and `ClientOptions {ApplicationType: "Any", ShowPlaceholders: true, ReturnAttributes: [CFBundleIdentifier, CFBundleDisplayName, CFBundleName, ApplicationType, SBAppTags, IsDemotedApp, IsPlaceholder]}` (spec §5.2). `browse(Some(options))` is the fallback if OQ8 shows it honours the options.
+
+```rust
+pub struct Inventory { apps: HashMap<BundleId, InstalledApp>, stamp: InventoryStamp }
+pub struct InstalledApp { pub bundle: BundleId, pub name: Arc<str>, pub kind: AppType,
+                          pub hidden: bool, pub offloaded: bool, pub placeholder: bool }
+pub enum AppType { User, System, Other(Arc<str>) }   // Other never enters `ignored`
+pub fn decode_inventory(r: &RawInventory, helpers: &HelperList) -> Result<Inventory, DecodeError>;
+```
+
+Restore is the same function with `target = decode(backup.reply)`, fresh inventory, backup pins. One write path, one set of checks.
+
+---
+
+## 6. Readback comparator
+
+```rust
+pub enum CanonKey {                               // spec §8.1, plus RJ widget-id rule
+    Folder { name: Arc<str> /* displayName or "" */, pages: Vec<Vec<CanonKey>> },
+    Widget { id: DisplayId, size: WidgetSize, unique: Option<Arc<str>>, kind: Option<Arc<str>>,
+             container: Option<BundleId>, elements: Vec<ElemKey> },
+    Other  { kind: KindTag, id: ItemId },
+}
+pub fn canon(l: &Layout) -> Canon;                // dock + pages; ignores dates, versions, selection (P14)
+pub fn fingerprint(c: &Canon) -> Fingerprint;     // SHA-256 over a length-prefixed binary encoding (not JSON)
+
+pub fn compare(read: &Layout, expect: &Layout, before: &Layout, used: &WirePayload, p: &ReadbackPolicy) -> Verdict;
+pub enum Verdict {
+    Match { tolerated: Vec<Tolerance>, unverified: Vec<Unverifiable> },
+    Unchanged,                                    // read == before: the write did not land
+    Mismatch(Vec<Mismatch>),
+}
+pub enum Tolerance {
+    WidgetsReflowed { page: PageIndex, ids: Vec<DisplayId> },     // P25
+    WebClipsAdded(Vec<DisplayId>),                                 // P25: not in expect, not in before
+    SingleWidgetIdMissing(Vec<DisplayId>),                         // P26: None matches; two Somes must agree
+    AppInstalledDuringWrite(Vec<BundleId>),                        // C7, narrow (below)
+}
+pub enum Unverifiable { Pins, HiddenPages, StackSelection }        // spec §8.4
+pub struct Mismatch { pub at: Container, pub expected: Vec<CanonKey>, pub actual: Vec<CanonKey>, pub hint: Option<PitfallHint> }
+pub enum PitfallHint {
+    LibraryAppsAppended,   // apps from `used.ignored` or unlisted apps at the end: P1-P4 signature
+    FolderVanished,        // P5
+    WebItemReturned,       // P10
+    HelperDropped,         // P11
+    PagesTruncated,        // P15
+    GapsClosedOnPinnedPage,// P19
+}
+```
+
+Rules:
+- Dock exact. Page count exact after empty pages are dropped (P17). Order exact except the tolerances.
+- Widget reflow: per page, the non-widget subsequence is equal and the widget multiset is equal.
+- C7 narrowed: an extra app on a page is tolerated only if it was absent from the inventory used to build `ignored` (installed during the write). An extra app that was IN `used.ignored` is the P1/P2 bug signature and always fails. Reason: UJ's broad rule would hide exactly the bug tidy exists to prevent.
+- `PitfallHint` costs nothing at runtime and turns a failed real-phone test into a named cause. `[inf]` value; cheap to keep.
+
+---
+
+## 7. Apply state machine
+
+Pure `step` in `tidy-core::apply`, async runner in `tidy-engine`. Same pattern as `rune::machine`: each state carries only what is valid in it, `step` returns effects instead of doing them.
+
+```rust
+pub enum ApplyState {
+    Approved   { req: Arc<ApplyRequest> },                       // plan + Approval (section 9)
+    Gated      { req: Arc<ApplyRequest>, udid: Udid },           // lock held, identity checked
+    BackedUp   { req: Arc<ApplyRequest>, before: Arc<Snapshot>, backup: BackupId },
+    Sending    { ctx: Arc<WriteCtx>, attempt_id: u64 },          // journaled BEFORE bytes leave
+    Written    { ctx: Arc<WriteCtx>, reply: SendResult },
+    Reconnected{ ctx: Arc<WriteCtx> },
+    ReadingBack{ ctx: Arc<WriteCtx>, attempt: u8, last: Option<Verdict> },
+    RollingBack{ ctx: Arc<WriteCtx>, cause: Vec<Mismatch>, phase: RollbackPhase },
+    // terminal
+    Verified   { tolerated: Vec<Tolerance>, unverified: Vec<Unverifiable> },
+    AlreadyApplied,                                              // fresh read == target: no write
+    NotApplied,                                                  // every readback == before
+    Restored   { verified: bool },
+    Failed     { kind: FailKind, backup: Option<BackupId> },
+    Aborted    { reason: AbortReason },                          // nothing was written
+}
+pub enum RollbackPhase { Sending, Reconnected, ReadingBack { attempt: u8 } }
+pub enum AbortReason { LockBusy, OtherDevice { expected: Udid, actual: Option<Udid> },
+                       Drift { expected: Fingerprint, actual: Fingerprint }, PlanChanged, Rejected(Rejection), Device(DeviceError) }
+pub enum FailKind { DeviceChanged, RollbackMismatch, RollbackUnreadable, Interrupted }
+
+pub enum Event { LockTaken, LockBusy, Identity(Result<Udid, DeviceError>), Read(Result<Snapshot, DeviceError>),
+                 Inventory(Result<Inventory, DeviceError>), BackupSaved(BackupId), Sent(Result<SendResult, DeviceError>),
+                 Reopened(Result<Udid, DeviceError>), ReadBack(Result<Layout, DeviceError>), Due }
+pub enum Effect { TakeLock(Udid), Identify, ReadState, ReadInventory, SaveBackup(Arc<Snapshot>),
+                  Journal(JournalEntry), Send(Arc<WirePayload>), Reopen, ReadAfter(Duration), ReleaseLock, Done(Outcome) }
+pub fn step(s: ApplyState, e: Event, cfg: &ApplyConfig) -> (ApplyState, Effects<Effect>);
+```
+
+Transitions (happy path first):
+
+| From | Event | To | Effects |
+| --- | --- | --- | --- |
+| Approved | start | Approved | `TakeLock(plan.udid)` |
+| Approved | `LockBusy` | Aborted(LockBusy) | |
+| Approved | `LockTaken` | (await) | `Identify` |
+| Approved | `Identity(Ok(u))`, `u == plan.udid` | Gated | `ReadState`, `ReadInventory` |
+| Approved | `Identity` other or Err | Aborted(OtherDevice) | `ReleaseLock` |
+| Gated | `Read(s)` + `Inventory(i)` | checked in this order: AlreadyApplied if `canon(s) == canon(target)`; Aborted(Drift) if `s.fingerprint != plan.source` and not `force`; else BackedUp | `SaveBackup(s)` (always, before any write) |
+| BackedUp | `BackupSaved` | Sending, or Aborted(Rejected / PlanChanged) | revalidate with fresh inventory and grid, build payload, `Journal(Sending{hash})`, `Send` |
+| Sending | `Sent(Ok(r))` | Written | `Reopen` |
+| Sending | `Sent(Err)` | Written (unknown) | `Reopen`. A send error does not prove the write failed |
+| Written | `Reopened(Ok(u))`, `u == udid` | ReadingBack{1} | `ReadAfter(cfg.first_delay)` |
+| Written | `Reopened(Ok(other))` | Failed(DeviceChanged) | no rollback to an unknown phone (P23, P28) |
+| ReadingBack{n} | `ReadBack(Ok(l))` Match | Verified | `Journal`, `ReleaseLock` |
+| ReadingBack{n<N} | Unchanged / Mismatch / Err | ReadingBack{n+1} | `ReadAfter(cfg.interval)` (P24, default 6 x 3 s) |
+| ReadingBack{N} | last = Unchanged | NotApplied | |
+| ReadingBack{N} | last = Mismatch or Err | RollingBack | build payload from backup with FRESH inventory, `Send` |
+| RollingBack | readback == backup canon | Restored{verified: true} | rollback never recurses |
+| RollingBack | exhausted | Failed(RollbackMismatch / RollbackUnreadable) | report the backup id |
+
+Crash and retry (idempotency):
+
+- Journal: `devices/<udid>/journal/<apply-id>.log`, one appended, fsync'd record per transition. Write-to-temp + rename for backups.
+- Lock: OS advisory lock (`fd-lock`) on `devices/<udid>/write.lock`, held for the whole run. The OS releases it when the process dies, so staleness is never a guess (P27).
+- On start, the engine scans for journals without a terminal record and reconciles by reading the phone, never by trusting the journal:
+  - last record before `Sending`: nothing left the host. Mark `Aborted(Interrupted)`.
+  - `Sending` or later: read the phone. `== target`: `Verified`. `== before`: `NotApplied`. Else: show "interrupted write; phone matches neither". Offer Restore through the normal approval path. No silent automatic write after a crash.
+- Re-running an approved plan whose target is already on the phone ends in `AlreadyApplied` with no write.
+- Each `setIconState` uses a connection that is closed after the reply wait (P21, P22). Every read opens a new connection.
+
+Identity gate (P28, P29): `ApplyRequest.plan.udid` is a `Udid`, not `Option`. `Identify` reads lockdown `UniqueDeviceID` on a fresh connection. Mismatch or unknown fails closed. `force` exists only for drift (overwrite on-phone edits since the read). It never skips identity. Backups without a UDID cannot be restored (type: `Backup.udid: Udid`).
+
+Wi-Fi reconnect (P23, P30-P32): `Reopen` on `IdeviceDevice` drops the tunnel, races a direct connect to the last address against an mDNS browse, runs pair-verify only, rebuilds the RSD adapter with the process-wide handshake UUID, and reads `UniqueDeviceID`. On USB, `Reopen` only re-identifies.
+
+---
+
+## 8. Device abstraction
+
+```rust
+// tidy-core/src/device.rs  (a port; core performs no I/O)
+pub trait Device: Send + Sync {
+    fn info(&self) -> &DeviceInfo;                                         // from discovery
+    fn identify(&self) -> impl Future<Output = Result<Udid, DeviceError>> + Send;
+    fn read_icon_state(&self) -> impl Future<Output = Result<RawReply, DeviceError>> + Send;   // new connection, formatVersion "2"
+    fn read_inventory(&self) -> impl Future<Output = Result<RawInventory, DeviceError>> + Send;
+    fn read_metrics(&self) -> impl Future<Output = Result<RawMetrics, DeviceError>> + Send;
+    fn send_icon_state(&self, p: &WireBytes, reply_wait: Duration)
+        -> impl Future<Output = Result<SendResult, DeviceError>> + Send;   // closes its connection
+    fn icon_png(&self, id: &BundleId) -> impl Future<Output = Result<Option<Bytes>, DeviceError>> + Send;
+    fn wallpaper_png(&self) -> impl Future<Output = Result<Option<Bytes>, DeviceError>> + Send;  // optional, short timeout (C6)
+    fn reopen(&self) -> impl Future<Output = Result<Udid, DeviceError>> + Send;
+}
+pub enum SendResult { NoReply, Replied(Bytes) }      // C5: bytes kept for research, never trusted
+pub enum DeviceError { Transport(..), Timeout(Op), Protocol(..), DeviceSaid(Arc<str>), TooLarge(u32), PairingLost, Gone }
+```
+
+The trait returns raw bytes. Parsing happens in core. Reason: the Fake SpringBoard then exercises our real decoder and encoder too.
+
+`IdeviceDevice` (`tidy-device`):
+
+```rust
+pub struct IdeviceDevice { info: DeviceInfo, udid: Udid, link: Link, limits: FrameLimits }
+enum Link {
+    Usb  { mux: UsbmuxdAddr },
+    Wifi { pairing: RpPairingFile /* in Keychain, owner-only */, last_addr: Mutex<Option<SocketAddr>>,
+           tunnel: tokio::sync::Mutex<Option<Tunnel>> /* one per process [inf], OQ12 */ },
+}
+static HANDSHAKE_UUID: OnceLock<Uuid>;   // set once before the first RSD handshake (P30)
+```
+
+- Cargo features (pin `idevice = "=0.1.68"`): `usbmuxd`, `springboardservices`, `installation_proxy`, `remote_pairing`, `rsd`, `tunnel_tcp_stack`, `xpc`, `tcp` (spec §10).
+- P31: the PIN callback returns an error. If `RemotePairingClient::connect` falls back to pair-setup, the callback fires, the reconnect fails with `PairingLost`, and the UI asks the human to re-pair over USB. `[inf]` that a failing callback aborts cleanly; check in the Wi-Fi PR.
+- Several phones and no `--udid`: refuse (spec §9).
+
+`SimDevice` (`tidy-sim`): a model of SpringBoard, not a stub. It keeps internal state (dock, pages with cell positions, App Library set, installed apps, pins, chosen stack element) and speaks the wire: it receives framed XML, parses it with `plist`, and replies with bytes (binary plist with fractional dates, so the no-truncation path is exercised).
+
+```rust
+pub struct SimDevice { state: Mutex<SbState>, quirks: Quirks, faults: Mutex<Faults>, clock: SimClock, log: Mutex<Vec<WireEvent>> }
+pub struct Quirks {
+    pub list_form_readds_apps: bool,         // P1 / W1
+    pub short_ignored_readds: bool,          // P2-P4 / W2-W4, W12 (placeholders only listed with ShowPlaceholders)
+    pub icontype_folder_vanishes: bool,      // P5 / W5
+    pub max_pages: Option<u8>,               // P15 / W6: drop pages past 15
+    pub overflow_spills: bool,               // W7 [fake]
+    pub web_item_returns: WebReturn,         // P10 / W8: NewLastPage (iOS 27) | FirstFreeSpot (26.6.2)
+    pub helpers_dropped: bool,               // P11 / W9
+    pub widget_without_unique_gets_new_id: bool, // P12 / W10
+    pub gaps_close_without_pins: bool,       // P18 / W11; pinned pages read back in cell order (P19)
+    pub stack_selection_dropped: bool,       // P14
+    pub reply: ReplyMode,                    // P21 / C5: None | FourBytes | Late(Duration) on the same socket
+    pub widget_reflow_when_full: bool,       // P25
+    pub stray_webclip_after_write: bool,     // P25
+    pub widgets_carry_empty_iconlists: bool, // P38
+    pub app_predictions_item: bool,          // P37
+    pub reject_fractional_dates: bool,       // OQ3 experiment
+    pub apply_delay_reads: u8,               // P24: N reads still show the old state
+}
+impl Quirks { pub fn ios26_6() -> Self; pub fn ios27_0() -> Self; pub fn ios27_2() -> Self; pub fn ideal() -> Self; }
+pub struct Faults { pub drop_tunnel_on_send: bool /* P23 */, pub swap_udid_on_reopen: bool, pub fail_reads: u8,
+                    pub install_app_during_write: Option<BundleId> /* C7 */, pub crash_after: Option<WireStep> }
+```
+
+Demo mode = `SimDevice` with `Quirks::ios27_2()`, a synthetic seed layout (`tidy_sim::fixture::demo()`), fixed fake UDID `00000000-0000000000000000`, and a latency model. Demo state persists in `demo/state.plist`. Reason: one simulator serves tests and Demo, and Demo shows real behaviour (gap warnings, stack reset) instead of a happy fake.
+
+The sim records `WireEvent`s, so tests can assert "no `setIconState` was sent" or "no command reused a connection after a send".
+
+---
+
+## 9. Tools layer (one surface for CLI, MCP, chat, app)
+
+```rust
+// tidy-engine/src/tools/
+pub struct ModelTools { session: SessionHandle, proposals: ProposalStore, queue: ApprovalQueue }
+pub struct HumanTools { model: ModelTools, runner: ApplyRunner, backups: BackupStore }
+
+pub struct ToolSpec { pub name: &'static str, pub description: &'static str,
+                      pub input_schema: serde_json::Value, pub effect: ToolEffect }
+pub enum ToolEffect { Read, Proposal, RequestsHumanApproval }
+
+impl ModelTools {
+    pub fn specs() -> &'static [ToolSpec];
+    pub async fn call(&self, name: &str, args: serde_json::Value) -> Result<serde_json::Value, ToolError>; // parses at the boundary
+    // typed forms of the same tools:
+    pub async fn read_layout(&self, a: ReadLayoutArgs) -> Result<LayoutView, ToolError>;
+    pub async fn list_library(&self, a: ListLibraryArgs) -> Result<Vec<AppView>, ToolError>;
+    pub async fn propose(&self, a: ProposeArgs) -> Result<ProposalView, ToolError>;     // ops -> target, diff, validate
+    pub async fn validate(&self, id: ProposalId) -> Result<ValidationView, ToolError>;
+    pub async fn request_apply(&self, id: ProposalId) -> Result<RequestView, ToolError>; // files a request; never writes
+    pub async fn request_status(&self, id: RequestId) -> Result<RequestView, ToolError>;
+    pub async fn list_backups(&self) -> Result<Vec<BackupView>, ToolError>;
+    pub async fn request_restore(&self, id: BackupId) -> Result<RequestView, ToolError>;
+    pub async fn annotations(&self) -> Result<AnnotationContext, ToolError>;            // section 10
+    pub async fn mark(&self, a: MarkArgs) -> Result<MarkId, ToolError>;                 // AI overlay marks
+}
+#[cfg(feature = "human-gate")]           // the whole human API is absent without the feature
+impl HumanTools {
+    pub fn model(&self) -> &ModelTools;
+    pub fn approve(&self, id: RequestId, g: HumanGesture) -> Result<Approval, ToolError>;
+    pub fn reject(&self, id: RequestId) -> Result<(), ToolError>;
+    pub async fn apply(&self, a: Approval, obs: &dyn ApplyObserver) -> Outcome;          // runs the state machine
+}
+
+#[cfg(feature = "human-gate")]
+pub struct HumanGesture { _private: (), via: ApprovalVia, at: UnixMillis }
+#[cfg(feature = "human-gate")]
+impl HumanGesture { pub fn app_click(sheet: &ApprovalSheetToken) -> Self; pub fn cli_tty(confirm: &TtyConfirmation) -> Self; }
+pub enum ApprovalVia { AppSheet, CliTty }
+/// Private ctor. Bound to one plan hash and one UDID. Expires after `approval_ttl` (default 10 min).
+/// Consumed by `apply`; a second `apply` with the same approval is refused, and a re-run plan ends in `AlreadyApplied`.
+pub struct Approval { request: RequestId, plan_hash: PlanHash, udid: Udid, via: ApprovalVia, at: UnixMillis }
+```
+
+`ProposeArgs` carries the `Fingerprint` the model last read. If the session layout changed since then, `propose` returns `StaleBase` with the new fingerprint, so the model re-reads instead of editing a layout it never saw.
+
+Model-facing edit ops (JSON, relative anchors so the model never computes indices):
+
+```rust
+pub enum EditOp {
+    Move        { item: ItemRef, to: Target },
+    ToLibrary   { item: ItemRef },
+    FromLibrary { app: BundleId, to: Target },
+    CreateFolder{ name: String, items: Vec<ItemRef>, at: Target },
+    RenameFolder{ folder: ItemRef, name: String },
+    Dissolve    { folder: ItemRef, to: Target },
+    Pin         { item: ItemRef, cell: u8 },   Unpin { item: ItemRef },
+    SetLayout   { spec: LayoutSpec },          // whole layout, same shape as the TOML file
+}
+pub enum Target { Dock { index: Option<u8> }, Page { page: u8 /* 1-based */, index: Option<u8> },
+                  NewPageAfter { page: u8 }, Folder { folder: ItemRef, index: Option<u8> },
+                  Before { item: ItemRef }, After { item: ItemRef } }
+pub struct ItemRef(String);   // the id `read_layout` printed: display id, "folder:<n>", or "anon:<hex>"
+pub fn resolve(ops: &[EditOp], base: &Layout, lib: &Library) -> Result<Layout, OpError>;  // pure, in core
+```
+
+Approval rules:
+- A model surface (MCP, chat) holds `ModelTools` only. It has no path to `ApplyRunner`. `request_apply` puts a request in the `ApprovalQueue` and returns `Pending`.
+- The queue is a directory (`requests/<id>.plist`, atomic writes) so it works across processes. The app watches it and opens a native approval sheet. `tidy approve` lists pending requests and asks on a TTY.
+- The approving process runs the apply (it takes the device lock) and writes the outcome into the request file. `request_status` reads it.
+- The sheet shows tidy's own `ChangeSet::describe` output and warnings, rendered from the plan, never model-written text. Reason: a prompt-injected model cannot spoof the approval UI.
+- CLI TTY prompt: `std::io::stdin().is_terminal()` required; the human types a short confirmation derived from the plan (for example `apply 7`). Non-TTY stdin refuses.
+- Structural proof: CI runs `cargo check -p tidy-mcp` and `cargo check -p tidy-chat` alone, where `human-gate` is off, plus a `trybuild` compile-fail test that calls `HumanTools::approve` from model code.
+- Threat-model limit, stated plainly: a local agent with unrestricted shell can run anything the user can. Out of scope.
+
+TOML layout file (CLI `tidy plan layout.toml`, also `EditOp::SetLayout`). `tidy read --format toml` exports the current layout as a starting file:
+
+```toml
+version = 1
+device = "00008110-001A2B3C4D5E6F70"   # optional; mismatch refuses (P28)
+unlisted = "error"                      # error | library | keep-end. Web clips and widgets: always error if unlisted (P10)
+
+dock = ["com.apple.mobilephone", "com.apple.mobilesafari", "com.apple.MobileSMS", "com.apple.camera"]
+
+[[page]]
+items = ["com.apple.Maps",
+         { folder = "Utilities", pages = [["com.apple.calculator", "com.apple.compass"]] },
+         { widget = "8F0C1A2E-0000-0000-0000-000000000001" }]
+pins = { "com.apple.Maps" = 5 }
+```
+
+Privacy: tool views sent to a model carry app names, bundle ids and item ids. They never carry the UDID, device name, `iconData`, or raw dictionaries.
+
+---
+
+## 10. Annotations
+
+Coordinates are grid units, not pixels: `x ∈ [0, cols]`, `y ∈ [0, rows]` on a page, `x ∈ [0, dock_slots]` on the dock. Reason: resolution-independent, compact, and readable by a model ("rows 1-2, columns 0-1").
+
+```rust
+// tidy-core/src/annot.rs
+pub struct Annotations { layers: Vec<Layer> }
+pub struct Layer { pub id: LayerId, pub author: Author, pub marks: Vec<Mark>, pub visible: bool }
+pub enum Author { User, Assistant { proposal: Option<ProposalId> } }
+pub enum Surface { Dock, Page(PageKey), Folder(FolderKey) }
+
+pub enum Mark {
+    Item   { id: MarkId, item: ItemId, note: Option<String>, tone: Tone },
+    Region { id: MarkId, on: Surface, rect: GridRect, note: Option<String>, tone: Tone },
+    Stroke { id: MarkId, on: Surface, points: Arc<[GridPt]>, width: f32, closed: bool, note: Option<String> },
+    Arrow  { id: MarkId, from: Anchor, to: Anchor, note: Option<String> },
+}
+pub enum Anchor { Item(ItemId), Cell { on: Surface, cell: Cell }, Point { on: Surface, at: GridPt } }
+pub struct GridPt { pub x: f32, pub y: f32 }
+pub enum Tone { Note, Keep, Move, Remove }
+
+pub struct ProposalOverlay { pub proposal: ProposalId, pub arrows: Vec<Mark>, pub ghosts: Vec<(ItemId, Place)>, pub badges: Vec<(ItemId, ChangeTag)> }
+pub fn overlay_for(before: &Layout, after: &Layout, cs: &ChangeSet) -> ProposalOverlay;   // pure, derived, never stored
+pub fn covered_items(m: &Mark, l: &Layout) -> Vec<ItemId>;    // closed stroke: point-in-polygon on cell centres; open: distance <= 0.5 cell
+pub fn simplify(points: &[GridPt], eps: f32) -> Vec<GridPt>; // Ramer-Douglas-Peucker at stroke end
+```
+
+- Page and folder anchors use `PageKey`/`FolderKey`, which edits and re-reads preserve (section 2.5). Marks on a page that vanished become `orphaned` and are shown in a side list.
+- Proposal overlays are computed from the `ChangeSet`, so they always match what would be written. The model can add explanatory marks with the `mark` tool into an `Assistant` layer.
+- Serialization into chat and MCP context (`AnnotationContext`, JSON):
+  - each mark with its resolved meaning: `{"mark":"m3","kind":"stroke","on":"page 2","covers":["com.apple.Maps","com.apple.weather"],"note":"group these"}`;
+  - strokes as a bounding `GridRect` + covered items, never raw points (token cost);
+  - optional PNG of the annotated page from a headless Rune render, attached only when the model accepts images and the user turned it on.
+
+---
+
+## 11. Conflicts: defaults and flags
+
+All flags live in `WireFlags` / `ReadbackPolicy`, are set in `tidy.toml` `[experimental]`, and are copied into every backup and journal record so a phone result can be traced to the flags that produced it.
+
+| # | Default | Reason | Flag until a phone settles it |
+| --- | --- | --- | --- |
+| C1 hidden apps in `ignored` | Include (IS) | The failure of a missing id is visible (P1/P2: app lands on a page). An extra id in `ignored` is at worst ignored `[inf]` | `ignored_hidden = "include" \| "exclude"` (OQ5) |
+| C2 missing web clip | Refuse the layout (IS) | Only safe choice with no 27.x evidence for the `ignored` trick | `web_item_removal = "refuse" \| "ignored_list"` (OQ7) |
+| C3 item form | Dictionaries as read (IS/RJ) | Keeps P6/P12 metadata; device-tested on 26 and 27 | `item_form = "dict" \| "string"` (OQ4) |
+| C4 widget `iconLists` | Keep (IS/RJ) | Follows the pass-through rule | `strip_widget_iconlists = false` (OQ6) |
+| C5 reply | Wait up to 3 s for any bytes, then close; never trust or reuse | Covers both IS and IDB; bytes logged for research | `reply_wait_ms = 3000` (OQ2) |
+| C6 wallpaper | Raw `getHomeScreenWallpaperPNGData` (not in `idevice`, sent via `send_raw`); never use the preview as background; skip on Wi-Fi iOS 27 | IS evidence; decoration only | `wallpaper = "auto" \| "off"` |
+| C7 added apps | Strict, plus the narrow "installed during write" tolerance (section 6) | Broad tolerance hides P1/P2 | `accept_added_apps = "never" \| "installed_during_write" \| "any"` |
+| C8 no `bundleIdentifier` | Key on shape (`IconKind::Offloaded`); label "Offloaded" when inventory has `IsDemotedApp`, else "Offloaded or App Clip" | All sources describe the same shape | none |
+| C9 page cap | 15 on every iOS version | Known cap; unknown on 17/18 is treated as the known one | `max_pages` (hidden, OQ11) |
+
+Also flagged: `date_precision` (OQ3), `folder_page_slots` (OQ10), `pins_enabled` (default on for 4 x 6, refused otherwise).
+
+---
+
+## 12. Performance
+
+Hot paths and the structure that keeps them cheap:
+
+| Path | Structure | Cost per event |
+| --- | --- | --- |
+| Drag at 120 Hz | Dragged icon position in Rune `Live` values with `tx.live_only()` (no view re-run, no layout). Pointer-to-cell is arithmetic. The preview reflow runs only when the hovered cell changes | O(1) per frame; O(24) on a cell change |
+| Placement / fit | `u32` occupancy mask per page (24 cells). Precomputed table `FOOTPRINT[shape][cell] -> Option<u32>` | O(tiles) mask ANDs per page |
+| Edit + undo | `Vec<Arc<Page>>` + `Arc::make_mut`: an edit copies one page. Undo = stack of `Layout` values | O(pages) pointer copies |
+| Live change list | `diff` skips `Arc::ptr_eq` pages; `HashMap` with `ahash` | O(changed pages · log) |
+| Validation | Per-page result cached by page pointer; inventory lookups in `HashSet` | O(changed pages) |
+| Fingerprint | Streaming SHA-256 over the canonical encoding | O(n) |
+| Decode | One pass over the parsed plist; `Arc<str>` ids interned per snapshot | O(n) |
+
+Icon pipeline:
+- Disk cache `~/Library/Caches/tidy/icons/<sha256(bundle | iconModDate | bundleVersion)>.png`. Key is device-independent, so two phones share icons.
+- Fetch: one dedicated read connection, sequential `getIconPNGData`, visible page first, then neighbours, then folders. Paused while an apply holds the device. Web clips use their own `iconData`; widgets get a drawn placeholder (spec §1.3).
+- Decode and GPU: Rune `ImageCache::load_scaled(bytes, size_pt, scale)` (worker decode, mipmaps) and Rune's own image atlas (1024² pages, LRU). tidy builds no atlas of its own. Reason: Rune already batches by atlas page; a second atlas adds code and no draw-call win `[inf]`.
+- Placeholder tile (initial + hashed colour) until the image lands.
+
+Async boundaries:
+- The engine runs on its own tokio runtime thread. The UI holds an `EngineHandle` (mpsc commands) and receives `EngineEvent`s through a channel that wakes Rune's `poll`. No device call ever runs in a Rune handler.
+- Reads in the UI use `rune::Latest` semantics (newest wins) for "refresh layout".
+- CLI and MCP run the engine on `#[tokio::main]` directly.
+
+Benchmarks to write (criterion, synthetic fixtures S/M/L from `tidy_sim::fixture::synth(seed, pages, folders, widgets)`). No targets are stated until measured:
+1. `decode` and `encode` round trip per fixture size.
+2. `build_payload` including `ignored` over inventories of 100/500/2000 apps.
+3. `canon` + `fingerprint`.
+4. `diff` for 1, 10, 100 random edits; `replay`.
+5. `place_page` worst case (pins + mixed widgets); `preview_move`.
+6. `validate` cold vs cached.
+7. `covered_items` and `simplify` on long strokes.
+8. Headless Rune: frame CPU and allocations during a scripted 120-frame drag (Rune `frame-profile` feature).
+9. Icon cache cold vs warm for a 15-page layout (sim latency model).
+10. End-to-end sim apply wall time with the virtual clock off.
+
+---
+
+## 13. Tests
+
+Property tests (`proptest`), generators in `tidy-sim::arb` so engine and core share them: `arb_raw_state(quirks)` (unknown keys, fractional dates, `Data`, int vs real, widget `iconLists`, `appPredictions`), `arb_layout`, `arb_edit_ops`, `arb_inventory`.
+
+| # | Invariant |
+| --- | --- |
+| 1 | Codec round trip: `encode(decode(r))` item values equal the read's, except the spec §7.2 transforms (P6, P12, P5) |
+| 2 | Unknown keys and value types survive any sequence of edit ops on moved items |
+| 3 | Diff-apply identity: `canon(replay(a, diff(a, b))) == canon(b)`; `diff(a, a)` is empty |
+| 4 | Every `Layout` reachable by edits satisfies `Layout::new` limits |
+| 5 | Payload partition: `ignored ∩ on_screen = ∅` and `ignored ∪ on_screen ⊇ home_eligible` (P2, P3) |
+| 6 | Pinned pages are emitted in cell order (P19) |
+| 7 | `compare(t, t, b)` is `Match{[]}`; any perturbation outside the tolerances is `Mismatch` |
+| 8 | Sim agreement: for random valid plans on each quirk profile, write then read gives `Match` |
+| 9 | Crash enumeration (exhaustive, not random): crash after each effect; recovery ends in target, before, or restored backup, or reports `Failed`. Never a silent third state |
+| 10 | Applying an approved plan twice: second run is `AlreadyApplied`, sim log shows one `setIconState` |
+
+Pitfall tests against the Fake SpringBoard, one per testable pitfall, both directions:
+- `pNN_sim_catches_*`: a deliberately wrong payload (list form, short `ignored`, `iconType` folder, missing web clip, helper on page, reused connection after send with `ReplyMode::Late`) fails readback in the sim. This proves the oracle.
+- `pNN_tidy_avoids_*`: the real builder and engine path passes on the same profile.
+
+cargo-fuzz targets: `frame_reader` (length cap), `raw_reply_decode` (bytes to `Layout`, no panic), `inventory_decode`, `toml_spec`, `tool_call_json` (`ModelTools::call` arg parsing), `edit_ops` (structured ops on a fixture; invariants 4 and 5 hold), `readback_compare`. CI runs each for a short smoke time.
+
+Golden fixtures (P40): synthetic only. Each file carries `synthetic: true`. UDIDs must match the fake pattern `0000000x-...`. A CI script refuses fixtures that break either rule. Hand-written XML fixtures cite the spec section whose shape they copy. Snapshots (`insta`): change-list text, payload XML, verdicts, tool JSON schemas.
+
+Engine tests: tokio `time::pause()` virtual clock; Wi-Fi tunnel drop and UDID swap via `Faults`.
+
+Approval tests: `trybuild` compile-fail for model-side approval; isolated `cargo check` of `tidy-mcp` and `tidy-chat`; a test that the MCP server never sends `setIconState` (sim log empty) whatever tools it calls.
+
+Headless Rune tests (`App::headless_runtime`): editor render, drag by `pointer_down/move/up` with element-tree assertions (`rt.elements()` keys and rects) as the primary check, PNG snapshots as the secondary check; change list; approval sheet; chat panel with a recorded transcript; annotation overlay. `[inf]` Windows CI needs a software wgpu adapter for PNGs. Element-tree checks run everywhere.
+
+Real phone: `tidy research <oq>` subcommands run one open question each, with a backup first, and append results to `docs/device-matrix.md`.
+
+---
+
+## 14. Implementation PRs (in order)
+
+Each PR is small and lands with its check. Core first, so the risky decisions are tested before any device or UI work.
+
+| # | PR | Check |
+| --- | --- | --- |
+| 1 | core: ids, `RawReply`/`RawDict`, item classification, `decode` (lenient, locks) | unit tests per item kind from spec §3; fuzz `raw_reply_decode` |
+| 2 | core: `Grid`, footprint tables, `place_page`, `Layout::new`, edit ops, undo | proptest invariant 4; benches compile |
+| 3 | core: `canon`, `fingerprint`, `compare` with tolerances and hints | proptest 7; golden verdicts |
+| 4 | core: `diff`, `replay`, `describe` | proptest 3; golden change lists |
+| 5 | sim: SpringBoard model, quirk profiles, faults, fixtures, `arb_*` | `pNN_sim_catches_*` tests |
+| 6 | core: inventory decode, `validate`, `build_payload`, wire encode | proptest 1, 2, 5, 6, 8; `pNN_tidy_avoids_*` |
+| 7 | core+engine: apply `step` + runner, backup store, journal, lock, pin book | proptest 9, 10; engine tests on virtual clock |
+| 8 | device: USB `IdeviceDevice`, raw framing, raw `Lookup`, metrics | framing unit tests; Mac read-only run: read + backup, bytes saved |
+| 9 | cli: `read`, `plan` (TOML), `apply` (TTY), `backups`, `restore`, `demo` | CLI e2e on Demo in CI |
+| 10 | device: first real write on a test phone, USB, `research` subcommands | manual run log; matrix rows for OQ2-OQ7 |
+| 11 | device: Wi-Fi (pair over USB, mDNS race, verify-only, reopen) | sim fault tests; manual Wi-Fi run |
+| 12 | engine: `ModelTools`/`HumanTools`, approval queue | trybuild; isolated checks |
+| 13 | mcp: `tidy mcp` (rmcp stdio), `tidy approve` | in-process MCP client test against Demo |
+| 14 | app: read-only editor render + icon cache | headless snapshot |
+| 15 | app: drag edit, change list, approval sheet, apply progress | headless drag test; Demo e2e |
+| 16 | chat: sign-in, streaming, tool loop; app chat panel | mock-server tests; headless snapshot |
+| 17 | annotations: model, canvas tools, overlays, context serialization | hit-test unit tests; snapshot |
+| 18 | perf: bench baselines recorded, frame-profile job | numbers recorded with method, not targets |
+
+PR 10 is the gate for flags: the C1-C9 defaults stay until its matrix rows exist.
