@@ -1,0 +1,23 @@
+[package]
+name = "device-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Read-only spike: talk to a real iPhone through the idevice crate (usbmuxd, lockdown, SpringBoard services, RemotePairing tunnel)."
+
+# Standalone crate: the repo workspace excludes spikes/*.
+[workspace]
+
+[[bin]]
+name = "device-probe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+clap = { version = "4.6.10", features = ["derive"] }
+idevice = { version = "=0.1.68", default-features = false, features = ["aws-lc", "usbmuxd", "springboardservices", "remote_pairing", "rsd", "tunnel_tcp_stack", "tcp"] }
+mdns-sd = "0.22.0"
+plist = "1.10.5"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time", "fs", "io-std", "io-util"] }
