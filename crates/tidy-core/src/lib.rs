@@ -25,6 +25,7 @@ pub mod layout;
 pub mod nonempty;
 pub mod payload;
 pub mod place;
+mod plistdate;
 pub mod raw;
 mod selfcheck;
 mod session;
@@ -45,7 +46,8 @@ pub use id::{
     AnonId, BundleId, Cell, DisplayId, EmptyId, FolderKey, ItemId, KeyKind, KeysExhausted, PageKey,
 };
 pub use inventory::{
-    AppType, HelperList, InstalledApp, Inventory, InventoryError, InventoryStamp, decode_inventory,
+    AppType, HelperList, InstalledApp, Inventory, InventoryError, InventoryStamp, KNOWN_APP_TYPES,
+    decode_inventory,
 };
 pub use item::{
     DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Shape, Tile, Widget,
@@ -53,8 +55,8 @@ pub use item::{
 };
 pub use layout::{Grid, GridSource, Layout, LayoutError, Page, PageLock, Pins, ReadOnly};
 pub use nonempty::NonEmptyVec;
-pub use payload::SelfCheckError;
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
+pub use payload::{KeepRule, SelfCheckError};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{DecodeLimits, RawDict, RawError, RawReply};
 pub use session::Session;

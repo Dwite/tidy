@@ -10,12 +10,9 @@
 //! key (two `LookupResult`s in one message, say) fails the core parse before this code sees the message.
 
 use plist::Value;
-use tidy_core::{BundleId, DeviceError, InventoryFault, RawInventory, RawReply};
+use tidy_core::{BundleId, DeviceError, InventoryFault, KNOWN_APP_TYPES, RawInventory, RawReply};
 
 use crate::session::Replies;
-
-/// Application types Installation Proxy reports. Anything else is not understood, so it blocks a write.
-const KNOWN_TYPES: [&str; 4] = ["User", "System", "Internal", "Hidden"];
 
 /// The most messages one `Lookup` may get: the result, progress messages and `Complete`.
 const MAX_MESSAGES: usize = 16;
@@ -86,7 +83,7 @@ fn check_apps(apps: &Value) -> Result<(), DeviceError> {
         }
         match entry.get("ApplicationType").and_then(Value::as_string) {
             Some("User" | "System") => usable += 1,
-            Some(t) if KNOWN_TYPES.contains(&t) => {}
+            Some(t) if KNOWN_APP_TYPES.contains(&t) => {}
             _ => return Err(partial("an entry has no known ApplicationType")),
         }
     }

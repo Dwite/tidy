@@ -194,25 +194,95 @@ pub enum FrameError {
     DateOutOfRange,
 }
 
+/// What one plist value adds to a request on its own, its children not included: events
+/// (the value, every dictionary key, the end of a container) and expanded bytes (string, key
+/// and data bytes, one per other event). The same counts as the parse in
+/// [`crate::RawReply::parse_with`].
+fn own_cost(v: &Value) -> (usize, usize) {
+    match v {
+        Value::String(s) => (1, s.len()),
+        Value::Data(d) => (1, d.len()),
+        Value::Array(_) => (2, 2),
+        Value::Dictionary(d) => dict_cost(d),
+        _ => (1, 1),
+    }
+}
+
+fn dict_cost(d: &Dictionary) -> (usize, usize) {
+    let keys = d.keys().fold(0usize, |n, k| n.saturating_add(k.len()));
+    (2 + d.len(), keys.saturating_add(2))
+}
+
+/// The request around the icon state: 5 events (dictionary, 2 keys, the command string, end)
+/// and its key and command bytes.
+const REQUEST_COST: (usize, usize) = (
+    5,
+    "command".len() + "setIconState".len() + "iconState".len() + 2,
+);
+
+/// Running totals of a request while it is assembled. Each item is charged before it is
+/// copied, so a request over [`WriteLimits`] stops before the copy, not after.
+pub(crate) struct Budget {
+    nodes: usize,
+    expanded: usize,
+    limits: WriteLimits,
+}
+
+impl Budget {
+    pub(crate) fn new(limits: &WriteLimits) -> Self {
+        Self {
+            nodes: REQUEST_COST.0,
+            expanded: REQUEST_COST.1,
+            limits: *limits,
+        }
+    }
+
+    fn add(&mut self, (nodes, expanded): (usize, usize)) -> Result<(), FrameError> {
+        self.nodes = self.nodes.saturating_add(nodes);
+        self.expanded = self.expanded.saturating_add(expanded);
+        if self.nodes > self.limits.max_nodes {
+            return Err(FrameError::TooManyNodes {
+                max: self.limits.max_nodes,
+            });
+        }
+        if self.expanded > self.limits.max_bytes {
+            return Err(FrameError::OverLimit {
+                max: self.limits.max_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Charge `v` and everything in it. Stops at the first limit it passes.
+    pub(crate) fn charge(&mut self, v: &Value) -> Result<(), FrameError> {
+        let mut work = vec![v];
+        while let Some(v) = work.pop() {
+            self.add(own_cost(v))?;
+            match v {
+                Value::Array(items) => work.extend(items),
+                Value::Dictionary(d) => work.extend(d.values()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Budget::charge`] for a dictionary not wrapped in a [`Value`].
+    pub(crate) fn charge_dict(&mut self, d: &Dictionary) -> Result<(), FrameError> {
+        self.add(dict_cost(d))?;
+        d.values().try_for_each(|v| self.charge(v))
+    }
+}
+
 /// Walk `state` as the icon state of a request (depth 2) and check it against `limits`, before
-/// anything copies or writes it. Counts match the parse in [`crate::RawReply::parse_with`]: the
-/// request itself adds 5 events (dictionary, 2 keys, the command string, end) and its key and
-/// command bytes.
+/// anything copies or writes it. Counts match the parse in [`crate::RawReply::parse_with`].
 fn check_request(state: &Value, limits: &WriteLimits) -> Result<(), FrameError> {
-    let mut nodes = 5usize;
-    let mut expanded = "command".len() + "setIconState".len() + "iconState".len() + 2;
+    let mut budget = Budget::new(limits);
     let mut work: Vec<(&Value, usize)> = vec![(state, 2)];
     while let Some((v, depth)) = work.pop() {
-        nodes += 1;
-        expanded = expanded.saturating_add(match v {
-            Value::String(s) => s.len(),
-            Value::Data(d) => d.len(),
-            _ => 1,
-        });
+        budget.add(own_cost(v))?;
         match v {
             Value::Array(items) => {
-                nodes += 1;
-                expanded += 1;
                 if depth > limits.max_depth {
                     return Err(FrameError::TooDeep {
                         max: limits.max_depth,
@@ -221,30 +291,15 @@ fn check_request(state: &Value, limits: &WriteLimits) -> Result<(), FrameError> 
                 work.extend(items.iter().map(|x| (x, depth + 1)));
             }
             Value::Dictionary(d) => {
-                nodes += 1 + d.len();
-                expanded += 1;
                 if depth > limits.max_depth {
                     return Err(FrameError::TooDeep {
                         max: limits.max_depth,
                     });
                 }
-                for (k, x) in d {
-                    expanded = expanded.saturating_add(k.len());
-                    work.push((x, depth + 1));
-                }
+                work.extend(d.values().map(|x| (x, depth + 1)));
             }
             Value::Date(d) if !date_in_xml_range(*d) => return Err(FrameError::DateOutOfRange),
             _ => {}
-        }
-        if nodes > limits.max_nodes {
-            return Err(FrameError::TooManyNodes {
-                max: limits.max_nodes,
-            });
-        }
-        if expanded > limits.max_bytes {
-            return Err(FrameError::OverLimit {
-                max: limits.max_bytes,
-            });
         }
     }
     Ok(())

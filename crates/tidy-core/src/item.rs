@@ -225,7 +225,8 @@ pub struct Folder {
     pub(crate) key: FolderKey,
     pub(crate) name: FolderName,
     pub(crate) pages: Vec<FolderPage>,
-    /// The folder dictionary minus `iconLists`, `listType`, `iconType` and a string `displayName`.
+    /// The folder dictionary minus `iconLists`, `listType`, an `iconType` of `"folder"` (P5) and a
+    /// string `displayName`.
     pub(crate) rest: RawDict,
     /// All keys of the folder dictionary in the read's order, so an encoder can put
     /// `iconLists`, `displayName` and `listType` back where they were.

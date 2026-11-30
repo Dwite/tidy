@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 099ff0205e90841a80107cf4f3736f87150a6c3a878721d7a871d8de1f0ca2b9 # shrinks to (p, seed, pages, folders, widgets, _s) = (0, 71952975538385608, 1, 0, 0, []), pins = [(1, 0)]
 cc 27499623099b9caaf2a86ba416e58510bbfac9c8b23d932e565f8371b75ff4ca # shrinks to (p, seed, pages, folders, widgets, _s) = (0, 0, 1, 0, 0, [])
+cc 03cf0725cea7f18390fc8ef843b7bcd41830814cbfc2a9b29bee8d4bd73d1d78 # shrinks to ((0, 8091835353289099509, 5, 3, 1, [(249, 0, 0, 0)]), Twist { bare: None, legacy: false, future: None, drop_page: Some(30297), drop_opaque: false, dup: Some((12408, 833)), no_id: None, empty_subpage: None, icon_type: None, unique: None, drift: None, app_type: None }, false)

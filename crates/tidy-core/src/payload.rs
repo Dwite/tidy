@@ -4,7 +4,8 @@
 //!
 //! 1. Encode the dock and the pages. An item goes out as the phone sent it (P6, P13), except for
 //!    the changes of spec §7.2: folders are rebuilt (P5), a configured single widget gets its
-//!    `uniqueIdentifier` (P12), and an app from the App Library is made fresh (P9).
+//!    `uniqueIdentifier` (P12), and an app from the App Library is made fresh (P9). Each item is
+//!    charged against the write limits before it is copied.
 //! 2. A page with pins goes out in screen order (P19).
 //! 3. `ignored` is every eligible app that is not on the screen (P2, P3).
 //! 4. Check that `ignored` and the apps on the screen do not overlap.
@@ -30,10 +31,9 @@ use crate::id::{DisplayId, ItemId, PageKey};
 use crate::inventory::{Inventory, InventoryStamp};
 use crate::item::{DockTile, Folder, FolderName, Icon, IconKind, Tile, Widget, WidgetBody};
 use crate::layout::Page;
-use crate::raw::RawDict;
 use crate::validate::{Validated, page_order};
 use crate::wire::{
-    DatePrecision, FrameError, IgnoredHidden, StateForm, WriteLimits, frame_within,
+    Budget, DatePrecision, FrameError, IgnoredHidden, StateForm, WriteLimits, frame_within,
     whole_second_date,
 };
 
@@ -138,15 +138,58 @@ pub enum SelfCheckError {
     /// The ids on the wire are not the ids the target implies.
     #[error("the ids on the wire differ from the target")]
     WireIds,
-    /// An id is an item more often than the source read had it.
-    #[error("an id is on the screen more often than read")]
-    Duplicate,
+    /// The icon state is not in the form SpringBoard keeps unchanged (see [`KeepRule`]).
+    #[error("SpringBoard would change or drop part of the payload: {0}")]
+    NotKept(KeepRule),
     /// An installed app is neither on the screen nor in `ignored`.
     #[error("an installed app is neither on the screen nor in `ignored`")]
     Uncovered,
     /// `ignored` names an app on the screen, a duplicate, or an id it should not.
     #[error("`ignored` is wrong")]
     Ignored,
+}
+
+/// A rule of the form SpringBoard keeps unchanged: an icon state that breaks one is changed by
+/// the phone (an item, a page or a key dropped, an id reassigned), so tidy never sends it. The
+/// rules and the pitfalls they guard are documented on `selfcheck::Keep`. Fixed text, no ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum KeepRule {
+    /// K1: an item is neither a dictionary nor a non-empty string.
+    #[error("an item is neither a dictionary nor a non-empty string")]
+    ItemShape,
+    /// K2: an item has no usable id, or an id key that is not a non-empty string (P7).
+    #[error("an item has no usable id")]
+    ItemId,
+    /// K3: an id is an item more than once, anywhere in the state.
+    #[error("an id is an item more than once")]
+    DuplicateId,
+    /// K4: an app is not an installed User or System app (P4).
+    #[error("an app is not an installed User or System app")]
+    NotInstalled,
+    /// K4: a hidden or helper app is on the screen (P11).
+    #[error("a hidden or helper app is on the screen")]
+    Helper,
+    /// K4: a web clip or web app the source read did not have (P10).
+    #[error("a web item the source read did not have")]
+    UnknownWebItem,
+    /// K5: a folder carries `iconType` (P5).
+    #[error("a folder carries `iconType`")]
+    FolderIconType,
+    /// K5: a folder is nested, has no pages, an empty or over-full page, or a page that is not a
+    /// list (P16, P17).
+    #[error("a folder is nested, or has a missing, empty or over-full page")]
+    FolderShape,
+    /// K6: a widget-like item is in a folder or in the dock.
+    #[error("a widget is in a folder or in the dock")]
+    WidgetPlace,
+    /// K6: a single widget has a `uniqueIdentifier` that is not a non-empty string, or a
+    /// `userSelectedElementIdentifier` without one (P12).
+    #[error("a single widget has a malformed or missing `uniqueIdentifier`")]
+    WidgetId,
+    /// K7: a page is empty, or the dock or the page count is over the grid (P15 to P17).
+    #[error("a page is empty, or the dock or the page count is over the grid")]
+    PageShape,
 }
 
 /// The bytes of one `setIconState`, and what the readback needs to know about them.
@@ -195,21 +238,15 @@ impl WirePayload {
     }
 }
 
-/// Sizes and a hash prefix only: the state holds app names and ids (G17).
+/// Counts and sizes only: the state holds app names and ids (G17).
 impl fmt::Debug for WirePayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "WirePayload {{ bytes: {}, hash: {:02x}{:02x}{:02x}{:02x}…, ignored: {}, \
-             pages with ids: {}, inventory: {:?} }}",
+            "WirePayload {{ bytes: {}, ignored: {}, pages with ids: {} }}",
             self.framed.len(),
-            self.hash[0],
-            self.hash[1],
-            self.hash[2],
-            self.hash[3],
             self.ignored.len(),
             self.page_uuids.len(),
-            self.inventory
         )
     }
 }
@@ -230,7 +267,12 @@ pub fn build_payload(
     if inv.stamp() != v.inventory_stamp() {
         return Err(PayloadError::InventoryChanged);
     }
-    let enc = Encoder { v, inv };
+    let limits = WriteLimits::default();
+    let mut enc = Encoder {
+        v,
+        inv,
+        budget: Budget::new(&limits),
+    };
     let dock: Vec<Value> = v
         .target()
         .dock()
@@ -272,7 +314,6 @@ pub fn build_payload(
         }
     };
 
-    let limits = WriteLimits::default();
     let framed = frame_within(&state, v.flags().plist_format, &limits)?;
     crate::selfcheck::check(&framed, &limits, v, inv, &page_uuids)?;
     let hash = Sha256::digest(&framed).into();
@@ -369,13 +410,12 @@ fn pin_metadata(
     Ok(uuids)
 }
 
+/// Step 1 encodes each item into the payload. `budget` is charged with every item before it is
+/// copied, so the write limits hold while the state is assembled, not only after.
 struct Encoder<'a> {
     v: &'a Validated,
     inv: &'a Inventory,
-}
-
-fn dict_value(raw: &RawDict) -> Value {
-    Value::Dictionary(raw.as_dictionary().clone())
+    budget: Budget,
 }
 
 /// The dictionary an icon goes out as: its raw dictionary, with `iconModDate` cut to a whole
@@ -397,33 +437,42 @@ pub(crate) fn wire_icon(i: &Icon, precision: DatePrecision) -> Dictionary {
 }
 
 impl Encoder<'_> {
-    fn dock_tile(&self, t: &DockTile) -> Result<Value, PayloadError> {
+    fn dock_tile(&mut self, t: &DockTile) -> Result<Value, PayloadError> {
         match t {
             DockTile::Icon(i) => self.icon(i),
             DockTile::Folder(f) => self.folder(f),
         }
     }
 
-    fn tile(&self, t: &Tile) -> Result<Value, PayloadError> {
+    fn tile(&mut self, t: &Tile) -> Result<Value, PayloadError> {
         match t {
             Tile::Icon(i) => self.icon(i),
             Tile::Folder(f) => self.folder(f),
-            Tile::Widget(w) => Ok(Value::Dictionary(wire_widget(w))),
-            Tile::Opaque(o) => Ok(dict_value(o.raw())),
+            Tile::Widget(w) => {
+                self.budget.charge_dict(w.raw().as_dictionary())?;
+                Ok(Value::Dictionary(wire_widget(w)))
+            }
+            Tile::Opaque(o) => {
+                self.budget.charge_dict(o.raw().as_dictionary())?;
+                Ok(Value::Dictionary(o.raw().as_dictionary().clone()))
+            }
         }
     }
 
     /// The items of one page, in the order they go out. A locked page is the source's items. A
     /// page with pins is sorted by cell (P19). Any other page keeps its order.
-    fn page(&self, p: &Page) -> Result<Vec<Value>, PayloadError> {
+    fn page(&mut self, p: &Page) -> Result<Vec<Value>, PayloadError> {
         if p.lock().is_some() {
-            return self
+            let items = self
                 .v
                 .fixed
                 .locked
                 .get(&p.key())
-                .cloned()
-                .ok_or(PayloadError::LockedPageMissing);
+                .ok_or(PayloadError::LockedPageMissing)?;
+            for item in items {
+                self.budget.charge(item)?;
+            }
+            return Ok(items.clone());
         }
         let order = page_order(self.v.grid(), p.tiles(), p.pins())
             .map_err(|_| PayloadError::Placement(p.key()))?;
@@ -435,7 +484,7 @@ impl Encoder<'_> {
 
     /// An icon as the phone sent it (see [`wire_icon`]). An app from the App Library is already
     /// in the form the inventory gives (P9): validation checks that.
-    fn icon(&self, i: &Icon) -> Result<Value, PayloadError> {
+    fn icon(&mut self, i: &Icon) -> Result<Value, PayloadError> {
         if self.v.new_apps.contains(&i.id)
             && matches!(i.kind, IconKind::App { .. } | IconKind::Offloaded)
         {
@@ -447,76 +496,72 @@ impl Encoder<'_> {
                 return Err(PayloadError::NotInstalled);
             }
         }
+        self.budget.charge_dict(i.raw.as_dictionary())?;
         Ok(Value::Dictionary(wire_icon(
             i,
             self.v.flags().date_precision,
         )))
     }
 
-    /// Rebuild a folder dictionary in the order of the read (P5). `iconType` goes, `listType` is
-    /// `folder`, `iconLists` and a custom `displayName` come from the model. Keys the read did not
-    /// have go at the end. Every other key is the phone's own.
-    fn folder(&self, f: &Folder) -> Result<Value, PayloadError> {
-        let lists = Value::Array(
-            f.pages()
-                .iter()
-                .map(|p| {
-                    p.icons()
-                        .map(|i| self.icon(i))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map(Value::Array)
-                })
-                .collect::<Result<_, _>>()?,
-        );
-        let custom = match f.name() {
-            FolderName::Custom(s) => Some(Value::String(s.to_string())),
-            FolderName::Default { .. } => None,
-        };
-        let mut out = Dictionary::new();
-        for key in f.key_order() {
-            match key.as_str() {
-                "iconType" => {}
-                "iconLists" => {
-                    out.insert(key.clone(), lists.clone());
-                }
-                "listType" => {
-                    out.insert(key.clone(), Value::String("folder".to_owned()));
-                }
-                "displayName" => match &custom {
-                    Some(name) => {
-                        out.insert(key.clone(), name.clone());
-                    }
-                    None => {
-                        if let Some(v) = f.rest().get(key) {
-                            out.insert(key.clone(), v.clone());
-                        }
-                    }
-                },
-                other => {
-                    if let Some(v) = f.rest().get(other) {
-                        out.insert(key.clone(), v.clone());
-                    }
-                }
-            }
+    /// A folder as [`wire_folder`] rebuilds it, its icons through [`Encoder::icon`].
+    fn folder(&mut self, f: &Folder) -> Result<Value, PayloadError> {
+        self.budget.charge_dict(f.rest().as_dictionary())?;
+        let mut lists = Vec::with_capacity(f.pages().len());
+        for p in f.pages() {
+            let icons = p.icons().map(|i| self.icon(i)).collect::<Result<_, _>>()?;
+            lists.push(Value::Array(icons));
         }
-        if !out.contains_key("iconLists") {
-            out.insert("iconLists".to_owned(), lists);
-        }
-        if !out.contains_key("listType") {
-            out.insert("listType".to_owned(), Value::String("folder".to_owned()));
-        }
-        if let Some(name) = custom
-            && !out.contains_key("displayName")
-        {
-            out.insert("displayName".to_owned(), name);
-        }
-        for (k, v) in f.rest().as_dictionary() {
-            if !out.contains_key(k) {
-                out.insert(k.clone(), v.clone());
-            }
-        }
-        Ok(Value::Dictionary(out))
+        Ok(Value::Dictionary(wire_folder(f, Value::Array(lists))))
     }
+}
+
+/// Rebuild a folder dictionary in the order of the read (P5). `listType` is `folder`,
+/// `iconLists` is `lists` and a custom `displayName` comes from the model. Keys the read did not
+/// have go at the end. Every other key is the phone's own. Decode cuts only an `iconType` of
+/// `"folder"` from `rest`, so that one goes; any other value goes out as read, and the
+/// self-check refuses it (K5).
+pub(crate) fn wire_folder(f: &Folder, lists: Value) -> Dictionary {
+    let custom = match f.name() {
+        FolderName::Custom(s) => Some(Value::String(s.to_string())),
+        FolderName::Default { .. } => None,
+    };
+    let mut out = Dictionary::new();
+    for key in f.key_order() {
+        match key.as_str() {
+            "iconLists" => {
+                out.insert(key.clone(), lists.clone());
+            }
+            "listType" => {
+                out.insert(key.clone(), Value::String("folder".to_owned()));
+            }
+            other => {
+                let v = match (other, &custom) {
+                    ("displayName", Some(name)) => Some(name.clone()),
+                    _ => f.rest().get(other).cloned(),
+                };
+                if let Some(v) = v {
+                    out.insert(key.clone(), v);
+                }
+            }
+        }
+    }
+    if !out.contains_key("iconLists") {
+        out.insert("iconLists".to_owned(), lists);
+    }
+    if !out.contains_key("listType") {
+        out.insert("listType".to_owned(), Value::String("folder".to_owned()));
+    }
+    if let Some(name) = custom
+        && !out.contains_key("displayName")
+    {
+        out.insert("displayName".to_owned(), name);
+    }
+    for (k, v) in f.rest().as_dictionary() {
+        if !out.contains_key(k) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
 }
 
 /// A widget as read. A configured single widget with no `uniqueIdentifier` gets one equal to its
@@ -769,7 +814,52 @@ mod tests {
             );
             assert_eq!(
                 r.unwrap_err(),
-                PayloadError::SelfCheck(SelfCheckError::Duplicate)
+                PayloadError::SelfCheck(SelfCheckError::NotKept(KeepRule::DuplicateId))
+            );
+        }
+
+        /// Finding 7 of round 2: the write budget is charged per item while the state is
+        /// assembled, before the item is copied. A 17 MiB dock app stops the assembly at the
+        /// dock; the page after it, which would fail on its own (a locked page with no source
+        /// items), is never reached. Before the fix the dock was copied whole and the page
+        /// error came first.
+        #[test]
+        fn the_write_budget_stops_assembly_at_the_item() {
+            // 17 MiB + 1 byte of zeros, as base64.
+            let blob = "A".repeat(23_767_724);
+            let big = format!(
+                "<dict><key>bundleIdentifier</key><string>x.big</string>\
+                 <key>displayIdentifier</key><string>x.big</string>\
+                 <key>x-blob</key><data>{blob}</data></dict>"
+            );
+            let r = swapped(
+                &format!(
+                    "<array><array>{big}</array><array>{}</array></array>",
+                    app("x.a")
+                ),
+                &["x.big", "x.a"],
+                |base, _| {
+                    let other = doc("<array><array/><array><string>x.a</string></array></array>");
+                    let locked = Session::read(&other, Arc::new(Grid::default()))
+                        .unwrap()
+                        .0
+                        .base()
+                        .pages()[0]
+                        .clone();
+                    assert!(locked.lock().is_some());
+                    Layout::new(
+                        base.grid().clone(),
+                        Arc::new(base.dock().to_vec()),
+                        vec![locked],
+                    )
+                    .unwrap()
+                },
+            );
+            assert_eq!(
+                r.unwrap_err(),
+                PayloadError::Frame(FrameError::OverLimit {
+                    max: 16 * 1024 * 1024
+                })
             );
         }
 

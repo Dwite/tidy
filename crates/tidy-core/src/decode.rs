@@ -288,7 +288,12 @@ impl Cx<'_> {
                 default_display_name: raw.get_str("defaultDisplayName").map(Arc::from),
             },
         };
-        let mut drop = vec!["iconLists", "listType", "iconType"];
+        // Only the legacy marker goes: the encoder writes `listType` in its place (P5). Any other
+        // `iconType` stays in `rest`, so it is never lost in silence; the write refuses it.
+        let mut drop = vec!["iconLists", "listType"];
+        if raw.get_str("iconType") == Some("folder") {
+            drop.push("iconType");
+        }
         if custom.is_some() {
             drop.push("displayName");
         }

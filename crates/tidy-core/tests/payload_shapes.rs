@@ -21,7 +21,7 @@ use bytes::Bytes;
 use plist::{Date, Dictionary, Value};
 use sim_kit::{inventory, is_failure, payload, read, send};
 use tidy_core::{
-    DatePrecision, Grid, HelperList, RawInventory, RawReply, Session, Warning, WireFlags,
+    DatePrecision, Grid, HelperList, RawInventory, RawReply, Session, Violation, WireFlags,
     decode_inventory, normalize_dates,
 };
 use tidy_sim::fixture::folder;
@@ -203,8 +203,9 @@ fn as_read_dates_go_out_byte_for_byte() {
 }
 
 #[test]
-fn an_offloaded_icon_missing_from_the_inventory_is_a_warning_not_an_error() {
-    // G6: the icon counts toward the screen only when the inventory confirms it.
+fn an_offloaded_icon_missing_from_the_inventory_is_refused() {
+    // P4, K4: SpringBoard drops an icon whose app the inventory does not list, so the write is
+    // refused instead of sent with a warning.
     let reply = RawReply::parse(binary(&read_value())).unwrap();
     let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
     let full = lookup(&[]);
@@ -222,8 +223,11 @@ fn an_offloaded_icon_missing_from_the_inventory_is_a_warning_not_an_error() {
     )
     .unwrap();
     let src = sim_kit::Read { reply, session };
-    let v = sim_kit::plan(&src, &inv, src.layout(), WireFlags::default()).unwrap();
-    assert!(v.warnings().contains(&Warning::UnconfirmedOnScreen(1)));
+    let r = sim_kit::plan(&src, &inv, src.layout(), WireFlags::default()).unwrap_err();
+    assert!(
+        matches!(r.violations(), [Violation::NotInstalled(id)] if id.as_str() == "x.off"),
+        "{r}"
+    );
 }
 
 /// The same four shapes on a sim phone: the write is accepted and reads back unchanged.

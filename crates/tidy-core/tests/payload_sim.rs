@@ -49,15 +49,26 @@ fn normalized(d: &Dictionary, strip: &[&str]) -> Dictionary {
     d
 }
 
+/// The id an item has on the wire: its display or bundle id. Decode gives a repeated id an
+/// `Anon` id (core §2.5), and the read after a write that kept one copy gives it back its
+/// display id, so the model id is compared only for an item with no id on the wire.
+fn wire_id(id: &ItemId, raw: &Dictionary) -> String {
+    raw.get("displayIdentifier")
+        .or_else(|| raw.get("bundleIdentifier"))
+        .and_then(Value::as_string)
+        .map_or_else(|| format!("{id:?}"), str::to_owned)
+}
+
 fn leaf(i: &Icon) -> P {
     let mut raw = Value::Dictionary(normalized(i.raw().as_dictionary(), &[]));
     if !matches!(i.kind(), IconKind::Unknown) {
         cut_icon_dates(&mut raw);
     }
+    let raw = raw.into_dictionary().expect("a dictionary");
     P::Leaf {
-        id: format!("{:?}", i.id()),
+        id: wire_id(i.id(), &raw),
         widget: false,
-        raw: raw.into_dictionary().expect("a dictionary"),
+        raw,
     }
 }
 
@@ -86,13 +97,13 @@ fn tile(t: &Tile) -> P {
                 strip.push("userSelectedElementIdentifier");
             }
             P::Leaf {
-                id: format!("{:?}", w.id()),
+                id: wire_id(w.id(), w.raw().as_dictionary()),
                 widget: true,
                 raw: normalized(w.raw().as_dictionary(), &strip),
             }
         }
         Tile::Opaque(o) => P::Leaf {
-            id: format!("{:?}", o.id()),
+            id: wire_id(o.id(), o.raw().as_dictionary()),
             widget: true,
             raw: normalized(o.raw().as_dictionary(), &[]),
         },
@@ -334,10 +345,13 @@ fn edit(
                 }
             }
             2 => {
+                // Any app off the screen, hidden and helper apps included: SpringBoard drops
+                // those from a page (P11), so tidy must refuse them, and the generator offers
+                // them.
                 let on = on_screen_apps(&l);
                 let lib: Vec<String> = inv
-                    .home_eligible(false)
-                    .filter(|x| !x.is_helper_like() && !on.contains(x.bundle.as_str()))
+                    .home_eligible(true)
+                    .filter(|x| !on.contains(x.bundle.as_str()))
                     .map(|x| x.bundle.as_str().to_owned())
                     .collect();
                 if let (Some(id), Some(to)) = (pick(&lib, a), place(b, c))
@@ -794,7 +808,10 @@ fn app_ids(v: &Value, out: &mut BTreeSet<String>) {
 
 // ---- the self-check property -----------------------------------------------------------------
 
-/// What a real read can carry that the synthetic phone does not make itself.
+/// What a real read, or the phone between the read and the write, can carry that the synthetic
+/// phone does not make itself. Every twist is something SpringBoard (the sim) would normalize:
+/// drop an item, a page or a key, or reassign an id. None is filtered out: a case either ends in
+/// a refusal or lands byte-exact.
 #[derive(Clone, Copy, Debug)]
 struct Twist {
     /// Write one app of a page as a bare string: the page is locked.
@@ -807,23 +824,66 @@ struct Twist {
     drop_page: Option<u16>,
     /// After the edits, drop the first opaque item through `Layout::new`.
     drop_opaque: bool,
+    /// Copy an app to the end of another page (or its own): the source repeats an id.
+    dup: Option<(u16, u16)>,
+    /// Break the id of an app: 0 remove both ids, 1 an integer item, 2 an empty bare string,
+    /// 3 an integer `displayIdentifier`.
+    no_id: Option<(u16, u8)>,
+    /// Put an empty page first in a folder (on the locked page when there is one).
+    empty_subpage: Option<u16>,
+    /// An unknown `iconType`: 0 on a folder, 1 on an app.
+    icon_type: Option<(u16, u8)>,
+    /// A single widget's `uniqueIdentifier`: 0 `false`, 1 empty, 2 an integer.
+    unique: Option<u8>,
+    /// The inventory moves on after the read: 0 an app on the screen is removed, 1 a new app is
+    /// installed.
+    drift: Option<(u16, u8)>,
+    /// An app gets an `ApplicationType` the allowlist does not know.
+    app_type: Option<u16>,
+}
+
+fn rare<T: std::fmt::Debug>(s: impl Strategy<Value = T>) -> impl Strategy<Value = Option<T>> {
+    prop::option::weighted(0.12, s)
 }
 
 fn arb_twist() -> impl Strategy<Value = Twist> {
     (
-        prop::option::of(any::<u16>()),
-        any::<bool>(),
-        prop::option::of(0..40u8),
-        prop::option::weighted(0.2, any::<u16>()),
-        prop::bool::weighted(0.2),
+        (
+            prop::option::of(any::<u16>()),
+            any::<bool>(),
+            prop::option::of(0..40u8),
+            prop::option::weighted(0.2, any::<u16>()),
+            prop::bool::weighted(0.2),
+        ),
+        (
+            rare((any::<u16>(), any::<u16>())),
+            rare((any::<u16>(), 0..4u8)),
+            rare(any::<u16>()),
+            rare((any::<u16>(), 0..2u8)),
+            rare(0..3u8),
+            rare((any::<u16>(), 0..2u8)),
+            rare(any::<u16>()),
+        ),
     )
-        .prop_map(|(bare, legacy, future, drop_page, drop_opaque)| Twist {
-            bare,
-            legacy,
-            future,
-            drop_page,
-            drop_opaque,
-        })
+        .prop_map(
+            |(
+                (bare, legacy, future, drop_page, drop_opaque),
+                (dup, no_id, empty_subpage, icon_type, unique, drift, app_type),
+            )| Twist {
+                bare,
+                legacy,
+                future,
+                drop_page,
+                drop_opaque,
+                dup,
+                no_id,
+                empty_subpage,
+                icon_type,
+                unique,
+                drift,
+                app_type,
+            },
+        )
 }
 
 fn str_of<'a>(d: &'a Dictionary, k: &str) -> Option<&'a str> {
@@ -845,10 +905,59 @@ fn is_plain_app(v: &Value) -> bool {
         && !d.contains_key("webClipURL")
 }
 
-/// The sim's read with `t` applied, as a fresh read.
+fn is_raw_folder(v: &Value) -> bool {
+    v.as_dictionary()
+        .is_some_and(|d| str_of(d, "listType") == Some("folder"))
+}
+
+/// `(page, index)` of every item on a page (`lists[1..]`) that `pred` holds for.
+fn spots(lists: &[Value], pred: impl Fn(&Value) -> bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (p, list) in lists.iter().enumerate().skip(1) {
+        for (i, v) in list.as_array().into_iter().flatten().enumerate() {
+            if pred(v) {
+                out.push((p, i));
+            }
+        }
+    }
+    out
+}
+
+fn item_mut(lists: &mut [Value], (p, i): (usize, usize)) -> &mut Value {
+    &mut lists[p].as_array_mut().expect("a page")[i]
+}
+
+/// The bundle ids of the plain apps on the pages.
+fn plain_app_ids(lists: &[Value]) -> Vec<String> {
+    spots(lists, is_plain_app)
+        .into_iter()
+        .filter_map(|(p, i)| {
+            let d = lists[p].as_array()?[i].as_dictionary()?;
+            str_of(d, "bundleIdentifier").map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The sim's read with `t` applied, as a fresh read. The phone changes of `t` (`drift`,
+/// `app_type`) are made on `dev` after the read, before the inventory lookup.
 fn twisted(dev: &mut SimDevice, t: Twist) -> sim_kit::Read {
     let mut value = sim_kit::read(dev).reply.value().clone();
     let lists = value.as_array_mut().expect("the sim reads the list form");
+    let locked_page = twist_bare(lists, t);
+    twist_items(lists, t, locked_page);
+    twist_phone(dev, lists, t);
+    let mut bytes = Vec::new();
+    value.to_writer_binary(&mut bytes).unwrap();
+    let reply = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).unwrap();
+    let session = Session::read(&reply, std::sync::Arc::new(tidy_core::Grid::default()))
+        .unwrap()
+        .0;
+    sim_kit::Read { reply, session }
+}
+
+/// `bare`, `legacy` and `future`. Returns the page the bare string locked.
+fn twist_bare(lists: &mut [Value], t: Twist) -> Option<usize> {
+    let mut locked_page = None;
     if let Some(k) = t.bare {
         let page = 1 + usize::from(k) % (lists.len() - 1).max(1);
         if let Some(items) = lists.get_mut(page).and_then(Value::as_array_mut) {
@@ -860,6 +969,7 @@ fn twisted(dev: &mut SimDevice, t: Twist) -> sim_kit::Read {
                     .unwrap()
                     .to_owned();
                 items[i] = Value::String(id);
+                locked_page = Some(page);
                 if t.legacy
                     && let Some(f) = items
                         .iter_mut()
@@ -892,13 +1002,103 @@ fn twisted(dev: &mut SimDevice, t: Twist) -> sim_kit::Read {
             }
         }
     }
-    let mut bytes = Vec::new();
-    value.to_writer_binary(&mut bytes).unwrap();
-    let reply = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).unwrap();
-    let session = Session::read(&reply, std::sync::Arc::new(tidy_core::Grid::default()))
-        .unwrap()
-        .0;
-    sim_kit::Read { reply, session }
+    locked_page
+}
+
+/// `dup`, `no_id`, `empty_subpage`, `icon_type` and `unique`.
+fn twist_items(lists: &mut [Value], t: Twist, locked_page: Option<usize>) {
+    if let Some((k, to)) = t.dup {
+        let apps = spots(lists, is_plain_app);
+        if let Some(at) = pick(&apps, k) {
+            let copy = item_mut(lists, at).clone();
+            let page = 1 + usize::from(to) % (lists.len() - 1).max(1);
+            lists[page].as_array_mut().unwrap().push(copy);
+        }
+    }
+    if let Some((k, how)) = t.no_id {
+        let apps = spots(lists, is_plain_app);
+        if let Some(at) = pick(&apps, k) {
+            let item = item_mut(lists, at);
+            match how {
+                0 => {
+                    let d = item.as_dictionary_mut().unwrap();
+                    d.remove("bundleIdentifier");
+                    d.remove("displayIdentifier");
+                }
+                1 => *item = Value::Integer(7.into()),
+                2 => *item = Value::String(String::new()),
+                _ => {
+                    let d = item.as_dictionary_mut().unwrap();
+                    d.insert("displayIdentifier".into(), Value::Integer(7.into()));
+                }
+            }
+        }
+    }
+    if let Some(k) = t.empty_subpage {
+        let mut folders = spots(lists, is_raw_folder);
+        if let Some(p) = locked_page {
+            folders.retain(|at| at.0 == p);
+        }
+        if let Some(at) = pick(&folders, k)
+            && let Some(Value::Array(pages)) = item_mut(lists, at)
+                .as_dictionary_mut()
+                .unwrap()
+                .get_mut("iconLists")
+        {
+            pages.insert(0, Value::Array(Vec::new()));
+        }
+    }
+    if let Some((k, on)) = t.icon_type {
+        let targets = if on == 0 {
+            spots(lists, is_raw_folder)
+        } else {
+            spots(lists, is_plain_app)
+        };
+        if let Some(at) = pick(&targets, k) {
+            item_mut(lists, at)
+                .as_dictionary_mut()
+                .unwrap()
+                .insert("iconType".into(), "future".into());
+        }
+    }
+    if let Some(how) = t.unique {
+        let single = |v: &Value| {
+            v.as_dictionary().is_some_and(|d| {
+                str_of(d, "elementType") == Some("widget") && !d.contains_key("elements")
+            })
+        };
+        if let Some(&at) = spots(lists, single).first() {
+            let d = item_mut(lists, at).as_dictionary_mut().unwrap();
+            let bad = match how {
+                0 => Value::Boolean(false),
+                1 => Value::String(String::new()),
+                _ => Value::Integer(5.into()),
+            };
+            d.insert("uniqueIdentifier".into(), bad);
+            d.insert("userSelectedElementIdentifier".into(), "old-config".into());
+        }
+    }
+}
+
+/// `drift` and `app_type`: the phone changes after the read.
+fn twist_phone(dev: &mut SimDevice, lists: &[Value], t: Twist) {
+    if let Some((k, how)) = t.drift {
+        if how == 0 {
+            if let Some(id) = pick(&plain_app_ids(lists), k) {
+                dev.state_mut().uninstall(&id);
+            }
+        } else {
+            dev.state_mut()
+                .install(tidy_sim::App::user("app.tidy.drift.new", "Drift New"));
+        }
+    }
+    if let Some(k) = t.app_type {
+        let ids: Vec<String> = dev.state().apps.keys().cloned().collect();
+        if let Some(id) = pick(&ids, k) {
+            dev.state_mut().apps.get_mut(&id).unwrap().kind =
+                tidy_sim::AppKind::Other("Usr".to_owned());
+        }
+    }
 }
 
 /// `layout` with page `k` or the first opaque item left out, through the checked constructor.
@@ -967,8 +1167,16 @@ fn raw_pages(r: &tidy_core::RawReply) -> Vec<Vec<Value>> {
         .collect()
 }
 
-/// One case on one profile: either tidy refuses, or the self-check passed and the sim's next
-/// read is the target.
+/// The inventory of the sim, or `None` when core refuses it (an unknown `ApplicationType`).
+fn try_inventory(dev: &SimDevice) -> Option<tidy_core::Inventory> {
+    let bytes = dev.lookup(&tidy_sim::LookupOptions::for_write());
+    let raw = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).ok()?;
+    let raw = tidy_core::RawInventory::new(raw.clone(), &raw).ok()?;
+    tidy_core::decode_inventory(&raw, &tidy_core::HelperList::default()).ok()
+}
+
+/// One case on one profile: either tidy refuses (`false`), or the self-check passed and the
+/// sim's next read is the target (`true`).
 fn refuse_or_land(
     quirks: &Quirks,
     case: &Case,
@@ -978,7 +1186,9 @@ fn refuse_or_land(
     let (_, seed, pages, folders, widgets, steps) = case;
     let mut dev = phone(quirks, *seed, *pages, *folders, *widgets);
     let src = twisted(&mut dev, t);
-    let inv = inventory(&dev);
+    let Some(inv) = try_inventory(&dev) else {
+        return Ok(false);
+    };
     let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()))
         .unwrap()
         .0;
@@ -994,7 +1204,12 @@ fn refuse_or_land(
     };
     let notes = send(&mut dev, &built);
     let bad: Vec<_> = notes.iter().filter(|n| is_failure(n)).collect();
-    prop_assert!(bad.is_empty(), "the sim punished the payload: {:?}", bad);
+    prop_assert!(
+        bad.is_empty(),
+        "the sim punished the payload: {:?}\n{:?}",
+        bad,
+        t
+    );
     let back = read(&mut dev);
     let src_pages = raw_pages(&src.reply);
     let back_pages = raw_pages(&back.reply);
@@ -1010,22 +1225,57 @@ fn refuse_or_land(
         }
     };
     let same = same_layout_with(&target, back.layout(), &dev, &notes, &locked);
-    prop_assert!(same.is_ok(), "{}", same.unwrap_err());
+    prop_assert!(same.is_ok(), "{}\n{:?}", same.unwrap_err(), t);
     Ok(true)
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+/// The governing property: for any source read, any change of the phone between the read and
+/// the lookup, and any edits, `validate` and `build_payload` either refuse, or the self-check
+/// passed and the sim, on every profile, ends in the target. Sources carry locked pages, legacy
+/// folders, dated and deep opaque items, repeated ids, items without an id, folders with an
+/// empty page, unknown `iconType` values, malformed `uniqueIdentifier` values; the phone drops
+/// or adds an app or reports an unknown `ApplicationType`; targets include layouts `validate`
+/// refuses.
+///
+/// Runs `PROPTEST_CASES` cases (64 by default) from `PROPTEST_RNG_SEED` when set. Prints how
+/// many profile runs landed a write, and fails if none did: a property that only refuses
+/// proves nothing.
+#[test]
+fn refuse_or_land_on_every_profile() {
+    use proptest::test_runner::{TestRunner, contextualize_config};
+    use std::cell::Cell;
 
-    /// The governing property: for any source read and any edits, `validate` and
-    /// `build_payload` either refuse, or the self-check passed and the sim, on every profile,
-    /// ends in the target. Sources carry locked pages, legacy folders, dated and deep opaque
-    /// items; targets include layouts `validate` refuses.
-    #[test]
-    fn refuse_or_land_on_every_profile(case in arb_case(), t in arb_twist(), binary in any::<bool>()) {
-        let format = if binary { PlistFormat::Binary } else { PlistFormat::Xml };
-        for (_, quirks) in Quirks::profiles() {
-            refuse_or_land(&quirks, &case, t, format)?;
-        }
+    let config = contextualize_config(ProptestConfig {
+        source_file: Some(file!()),
+        ..ProptestConfig::with_cases(64)
+    });
+    let (runs, landed) = (Cell::new(0u32), Cell::new(0u32));
+    let mut runner = TestRunner::new(config.clone());
+    let result = runner.run(
+        &(arb_case(), arb_twist(), any::<bool>()),
+        |(case, t, binary)| {
+            let format = if binary {
+                PlistFormat::Binary
+            } else {
+                PlistFormat::Xml
+            };
+            for (_, quirks) in Quirks::profiles() {
+                runs.set(runs.get() + 1);
+                if refuse_or_land(&quirks, &case, t, format)? {
+                    landed.set(landed.get() + 1);
+                }
+            }
+            Ok(())
+        },
+    );
+    if let Err(e) = result {
+        panic!("{e}");
     }
+    eprintln!(
+        "refuse_or_land_on_every_profile: {} cases, {} profile runs, {} landed a write",
+        config.cases,
+        runs.get(),
+        landed.get()
+    );
+    assert!(landed.get() > 0, "no case landed a write");
 }

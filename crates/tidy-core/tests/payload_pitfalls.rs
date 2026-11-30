@@ -174,9 +174,10 @@ fn p02_p04_tidy_avoids_a_short_ignored_list() {
 }
 
 #[test]
-fn p03_sim_catches_an_inventory_without_placeholders() {
+fn p03_an_inventory_without_placeholders_is_refused() {
     // `idevice::get_apps` cannot ask for placeholders (P34). Such an inventory misses them, so
-    // `ignored` is short and SpringBoard puts them on a page.
+    // `ignored` would be short and SpringBoard would put them on a page. The demo phone has a
+    // placeholder on its screen, which that inventory does not list: K4 refuses the write.
     let mut d = dev(&Quirks::ios26_6());
     let src = read(&mut d);
     let raw = RawReply::parse(Bytes::from(
@@ -190,15 +191,9 @@ fn p03_sim_catches_an_inventory_without_placeholders() {
     .unwrap();
     let full = inventory(&d);
     assert!(short.len() < full.len());
-    let built = payload(&src, &short, src.layout(), flags()).unwrap();
-    let notes = send(&mut d, &built);
-    assert!(
-        notes
-            .iter()
-            .any(|n| matches!(n, SetNote::UnaccountedReadded(_))),
-        "{}",
-        names(&notes)
-    );
+    let refused = payload(&src, &short, src.layout(), flags()).unwrap_err();
+    assert!(refused.contains("is not installed (P4)"), "{refused}");
+    assert!(payload(&src, &full, src.layout(), flags()).is_ok());
 }
 
 // ---- P5: a folder with iconType folder vanishes ------------------------------------------------

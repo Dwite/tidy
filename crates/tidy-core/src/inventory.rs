@@ -16,21 +16,28 @@ use crate::id::{BundleId, DisplayId, ItemId};
 use crate::item::{Icon, IconKind};
 use crate::raw::RawDict;
 
+/// The `ApplicationType` values Installation Proxy reports. Any other value is not understood:
+/// it might be an app SpringBoard puts on a page, so an inventory with one blocks a write (G7).
+/// The device crate checks a `Lookup` reply against the same list.
+pub const KNOWN_APP_TYPES: [&str; 4] = ["User", "System", "Internal", "Hidden"];
+
 /// `ApplicationType`. Only User and System apps can be on the Home Screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppType {
     User,
     System,
-    /// Internal, Hidden or any other type string. It never enters `ignored`.
+    /// Internal or Hidden (see [`KNOWN_APP_TYPES`]). It never enters `ignored`.
     Other(Arc<str>),
 }
 
 impl AppType {
-    fn parse(s: &str) -> Self {
+    /// `None` for a type not in [`KNOWN_APP_TYPES`].
+    fn parse(s: &str) -> Option<Self> {
         match s {
-            "User" => Self::User,
-            "System" => Self::System,
-            other => Self::Other(Arc::from(other)),
+            "User" => Some(Self::User),
+            "System" => Some(Self::System),
+            other if KNOWN_APP_TYPES.contains(&other) => Some(Self::Other(Arc::from(other))),
+            _ => None,
         }
     }
 
@@ -102,13 +109,10 @@ impl InventoryStamp {
     }
 }
 
+/// No bytes: a stamp is a hash of app ids (G17).
 impl std::fmt::Debug for InventoryStamp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "InventoryStamp({:02x}{:02x}{:02x}{:02x}…)",
-            self.0[0], self.0[1], self.0[2], self.0[3]
-        )
+        f.write_str("InventoryStamp(…)")
     }
 }
 
@@ -130,10 +134,22 @@ pub enum InventoryError {
 }
 
 /// Installed apps by bundle id, in bundle id order.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Inventory {
     apps: BTreeMap<Box<str>, InstalledApp>,
     stamp: InventoryStamp,
+}
+
+/// Counts only: the apps carry names and ids (G17).
+impl std::fmt::Debug for Inventory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Inventory {{ apps: {}, home eligible: {} }}",
+            self.apps.len(),
+            self.home_eligible(true).count()
+        )
+    }
 }
 
 fn flag(entry: &Dictionary, key: &str) -> Result<bool, InventoryError> {
@@ -173,6 +189,9 @@ fn entry(key: &str, value: &Value, helpers: &HelperList) -> Result<InstalledApp,
     let Some(Value::String(kind)) = e.get("ApplicationType") else {
         return Err(InventoryError::Malformed("an entry has no ApplicationType"));
     };
+    let kind = AppType::parse(kind).ok_or(InventoryError::Malformed(
+        "an entry has an unknown ApplicationType",
+    ))?;
     let name = text(e, "CFBundleDisplayName")
         .or_else(|| text(e, "CFBundleName"))
         .unwrap_or_else(|| Arc::from(key));
@@ -180,7 +199,7 @@ fn entry(key: &str, value: &Value, helpers: &HelperList) -> Result<InstalledApp,
         helper: helpers.contains(&bundle),
         bundle,
         name,
-        kind: AppType::parse(kind),
+        kind,
         hidden: hidden_tag(e)?,
         offloaded: flag(e, "IsDemotedApp")?,
         placeholder: flag(e, "IsPlaceholder")?,
@@ -209,8 +228,8 @@ fn stamp_of(apps: &BTreeMap<Box<str>, InstalledApp>) -> InventoryStamp {
 /// Decode the `Lookup` reply (G7).
 ///
 /// `helpers` marks apps that SpringBoard drops from a page. An empty reply, a reply with no User
-/// or System app, and any entry that does not parse is an error: a missing app lands on a page
-/// (P1 to P3).
+/// or System app, and any entry that does not parse or has a type outside [`KNOWN_APP_TYPES`]
+/// is an error: a missing app lands on a page (P1 to P3).
 pub fn decode_inventory(
     raw: &RawInventory,
     helpers: &HelperList,

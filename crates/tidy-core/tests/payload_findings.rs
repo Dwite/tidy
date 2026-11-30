@@ -1,6 +1,6 @@
-//! Regression tests for the review of the write path (PR 11). Each fails on the reviewed head:
-//! a write that moves, duplicates, drops or alters data the user did not change is refused.
-//! All ids are fake.
+//! Regression tests for the reviews of the write path (PR 11). Each fails on the reviewed head
+//! (`f*` round 1, `r2_*` round 2): a write that moves, duplicates, drops or alters data the user
+//! did not change is refused. All ids are fake.
 
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
@@ -14,9 +14,9 @@ use plist::{Date, Dictionary, Value};
 use proptest::prelude::*;
 use sim_kit::{Read, plan, udid, uuids};
 use tidy_core::{
-    Container, FrameError, Grid, HelperList, Inventory, Layout, PayloadError, Place, PlistFormat,
-    RawError, RawInventory, RawReply, Session, Source, Tile, Violation, WireFlags, build_payload,
-    decode_inventory, frame_set_icon_state, validate,
+    Container, FrameError, Grid, HelperList, Inventory, InventoryError, KeepRule, Layout,
+    PayloadError, Place, PlistFormat, RawError, RawInventory, RawReply, Session, Source, Tile,
+    Violation, WireFlags, build_payload, decode_inventory, frame_set_icon_state, validate,
 };
 
 // ---- fixtures ---------------------------------------------------------------------------------
@@ -51,11 +51,17 @@ fn state(dock: &[String], pages: &[Vec<String>]) -> RawReply {
 }
 
 fn inventory(ids: &[&str]) -> Inventory {
-    let entries = ids.iter().fold(String::new(), |mut out, id| {
+    typed_inventory(&ids.iter().map(|id| (*id, "User")).collect::<Vec<_>>()).unwrap()
+}
+
+/// An inventory of `(id, ApplicationType)` entries, as `decode_inventory` takes it.
+fn typed_inventory(apps: &[(&str, &str)]) -> Result<Inventory, InventoryError> {
+    let entries = apps.iter().fold(String::new(), |mut out, (id, kind)| {
         let _ = write!(
             out,
             "<key>{id}</key><dict><key>CFBundleIdentifier</key><string>{id}</string>\
-             <key>ApplicationType</key><string>User</string></dict>"
+             <key>CFBundleDisplayName</key><string>Fake</string>\
+             <key>ApplicationType</key><string>{kind}</string></dict>"
         );
         out
     });
@@ -67,7 +73,6 @@ fn inventory(ids: &[&str]) -> Inventory {
         &RawInventory::new(raw.clone(), &raw).unwrap(),
         &HelperList::default(),
     )
-    .unwrap()
 }
 
 fn read_of(reply: RawReply) -> Read {
@@ -321,6 +326,8 @@ fn dated_state(d: Date) -> Value {
 
 /// 0000-01-01T00:00:00Z, in seconds before the Unix epoch.
 const YEAR_ZERO: u64 = 62_167_219_200;
+/// 9999-12-31T23:59:59Z, in seconds after the Unix epoch.
+const LAST_SECOND: u64 = 253_402_300_799;
 
 /// `secs` seconds before the Unix epoch, or `None` where `SystemTime` cannot hold it (Windows
 /// starts at 1601, so neither tidy nor the plist crate can meet such a date there).
@@ -353,7 +360,25 @@ proptest! {
         let magnitude = Duration::new(secs.unsigned_abs(), nanos);
         let t = if secs < 0 { UNIX_EPOCH.checked_sub(magnitude) } else { UNIX_EPOCH.checked_add(magnitude) };
         let Some(t) = t else { return Ok(()) };
-        let Ok(reply) = RawReply::parse(binary(&dated_state(Date::from(t)))) else { return Ok(()) };
+        // Round 2: a date the parse refuses is refused as out of range, never as a plist error.
+        let in_range = match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d < Duration::from_secs(LAST_SECOND + 1),
+            Err(e) => e.duration() <= Duration::from_secs(YEAR_ZERO),
+        };
+        let parsed = RawReply::parse(binary(&dated_state(Date::from(t))));
+        let reply = match parsed {
+            Ok(reply) => {
+                prop_assert!(in_range, "{secs}");
+                reply
+            }
+            Err(e) => {
+                prop_assert_eq!(e, RawError::DateOutOfRange);
+                // In range and still refused only within a second of where `SystemTime` ends.
+                let floor = magnitude.checked_add(Duration::from_secs(1)).and_then(|m| UNIX_EPOCH.checked_sub(m));
+                prop_assert!(!in_range || (secs < 0 && floor.is_none()), "{secs}");
+                return Ok(());
+            }
+        };
         let src = read_of(reply);
         let inv = inventory(&["x.one"]);
         for format in [PlistFormat::Xml, PlistFormat::Binary] {
@@ -364,6 +389,60 @@ proptest! {
         }
         let _ = frame_set_icon_state(&Value::Date(Date::from(t)), PlistFormat::Xml);
         let _ = SystemTime::from(Date::from(t));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Round 2: XML dates near both ends of the range, with any offset. The parse never panics;
+    /// a date it takes is in range, a date it refuses for its range is `DateOutOfRange`.
+    #[test]
+    fn r2_f5_no_xml_date_panics(
+        year in prop::sample::select(vec![0u16, 1, 1600, 1601, 9998, 9999]),
+        month in prop::sample::select(vec![1u8, 2, 12]),
+        day in prop::sample::select(vec![1u8, 28, 31]),
+        (hour, minute, second) in (0u8..24, 0u8..60, 0u8..61),
+        fraction in prop::option::of(0u32..1000),
+        offset in prop::option::of((any::<bool>(), 0u8..24, 0u8..60)),
+    ) {
+        let mut text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+        if let Some(f) = fraction {
+            let _ = write!(text, ".{f:03}");
+        }
+        match offset {
+            None => text.push('Z'),
+            Some((minus, h, m)) => {
+                let _ = write!(text, "{}{h:02}:{m:02}", if minus { '-' } else { '+' });
+            }
+        }
+        match RawReply::parse(xml_dated(&text)) {
+            Ok(reply) => {
+                let mut dates = Vec::new();
+                collect_dates(reply.value(), &mut dates);
+                for d in dates {
+                    let ok = match SystemTime::from(d).duration_since(UNIX_EPOCH) {
+                        Ok(after) => after < Duration::from_secs(LAST_SECOND + 1),
+                        Err(e) => e.duration() <= Duration::from_secs(YEAR_ZERO),
+                    };
+                    prop_assert!(ok, "{text}");
+                }
+            }
+            // Out of range, or a day the month does not have.
+            Err(e) => prop_assert!(
+                e == RawError::DateOutOfRange || matches!(e, RawError::Plist(_)),
+                "{text}: {e:?}"
+            ),
+        }
+    }
+}
+
+fn collect_dates(v: &Value, out: &mut Vec<Date>) {
+    match v {
+        Value::Date(d) => out.push(*d),
+        Value::Array(a) => a.iter().for_each(|x| collect_dates(x, out)),
+        Value::Dictionary(d) => d.values().for_each(|x| collect_dates(x, out)),
+        _ => {}
     }
 }
 
@@ -457,14 +536,250 @@ fn f8_debug_never_prints_names_or_ids() {
     let built = build_payload(&v, &inv, &mut uuids()).unwrap();
     let u = udid();
     let source = Source::of(&u, &src.session);
+    // Round 2: no hash prefix either, and the inventory prints counts only.
+    let hex = |b: &[u8]| format!("{:02x}{:02x}", b[0], b[1]);
+    let (hash, stamp) = (hex(built.hash()), hex(inv.stamp().as_bytes()));
     for text in [
         format!("{v:?}"),
         format!("{built:?}"),
         format!("{source:?}"),
+        format!("{inv:?}"),
     ] {
         assert!(!text.contains(secret), "{text}");
         assert!(!text.contains("Fake"), "{text}");
+        assert!(!text.contains(&hash) && !text.contains(&stamp), "{text}");
         assert!(text.len() < 400, "{text}");
     }
     let _ = validate;
+}
+
+// ---- round 2 ----------------------------------------------------------------------------------
+
+/// The violations of the unchanged source, which must refuse.
+fn refused(src: &Read, inv: &Inventory) -> Vec<Violation> {
+    let v = violations(src, inv, src.layout());
+    assert!(!v.is_empty(), "the unchanged source validated");
+    v
+}
+
+fn not_kept(v: &[Violation], rule: KeepRule) -> bool {
+    v.iter()
+        .any(|x| matches!(x, Violation::NotKept { rule: r, .. } if *r == rule))
+}
+
+/// 1: a source that already repeats an id cannot repeat it in the write. SpringBoard keeps one
+/// copy (the sim: `DuplicateDropped`).
+#[test]
+fn r2_f1_a_repeated_id_is_refused_whatever_the_source_had() {
+    let src = read_of(state(
+        &[],
+        &[vec![app("x.one"), app("x.two")], vec![app("x.one")]],
+    ));
+    let inv = inventory(&["x.one", "x.two"]);
+    let v = refused(&src, &inv);
+    assert!(
+        v.iter()
+            .any(|x| matches!(x, Violation::DuplicateId(d) if d.as_str() == "x.one")),
+        "{v:?}"
+    );
+    // A bare string on a locked page and a dictionary on a page are the same id.
+    let src = read_of(state(
+        &[],
+        &[
+            vec![app("x.one")],
+            vec![app("x.two"), "<string>x.one</string>".to_owned()],
+        ],
+    ));
+    let v = refused(&src, &inv);
+    assert!(
+        v.iter().any(|x| matches!(x, Violation::DuplicateId(_))),
+        "{v:?}"
+    );
+}
+
+/// 2: an app of the source that the inventory lookup no longer lists, and an item with no id,
+/// are refused. SpringBoard drops both (`UnknownAppDropped`, `MalformedItemDropped`).
+#[test]
+fn r2_f2_an_item_of_the_source_that_would_vanish_is_refused() {
+    let src = read_of(state(&[app("x.dock")], &[vec![app("x.one"), app("x.two")]]));
+    // Removed between the layout read and the lookup.
+    let inv = inventory(&["x.dock", "x.one"]);
+    assert_eq!(
+        refused(&src, &inv),
+        [Violation::NotInstalled(
+            tidy_core::DisplayId::parse("x.two").unwrap()
+        )]
+    );
+
+    let no_id = "<dict><key>displayName</key><string>Fake</string>\
+                 <key>x-tidy</key><integer>1</integer></dict>"
+        .to_owned();
+    let src = read_of(state(&[], &[vec![app("x.one"), no_id]]));
+    let inv = inventory(&["x.one"]);
+    let v = refused(&src, &inv);
+    assert!(not_kept(&v, KeepRule::ItemId), "{v:?}");
+
+    // An id key of the wrong type is no usable id either.
+    let bad_key = "<dict><key>bundleIdentifier</key><string>x.two</string>\
+                   <key>displayIdentifier</key><integer>2</integer></dict>"
+        .to_owned();
+    let src = read_of(state(&[], &[vec![app("x.one"), bad_key]]));
+    let inv = inventory(&["x.one", "x.two"]);
+    let v = refused(&src, &inv);
+    assert!(not_kept(&v, KeepRule::ItemId), "{v:?}");
+}
+
+fn folder(extra: &str, pages: &str) -> String {
+    format!(
+        "<dict><key>displayName</key><string>Fake</string>{extra}\
+         <key>iconLists</key><array>{pages}</array>\
+         <key>listType</key><string>folder</string></dict>"
+    )
+}
+
+/// 3a: a folder with an empty page goes out as read on a locked page, and SpringBoard drops the
+/// empty page (`EmptyFolderDropped` for the page). Refused.
+#[test]
+fn r2_f3_a_locked_folder_with_an_empty_page_is_refused() {
+    let f = folder("", &format!("<array/><array>{}</array>", app("x.child")));
+    let src = read_of(state(&[], &[vec![app("x.one")], vec![app("x.two"), f]]));
+    let base = src.layout();
+    assert!(base.pages()[1].lock().is_some());
+    let inv = inventory(&["x.one", "x.two", "x.child"]);
+    assert_eq!(
+        refused(&src, &inv),
+        [Violation::LockedPageUnsendable(base.pages()[1].key())]
+    );
+}
+
+/// 3b: a modeled folder keeps an `iconType` that is not `folder` in its model, and the write
+/// refuses it: the phone's handling of an unknown value is not known, and dropping the key is
+/// data loss. Only `iconType: folder` is cut (P5).
+#[test]
+fn r2_f3_a_folder_with_an_unknown_icon_type_keeps_it_and_is_refused() {
+    let f = folder(
+        "<key>iconType</key><string>future</string>",
+        &format!("<array>{}{}</array>", app("x.child"), app("x.child2")),
+    );
+    let src = read_of(state(&[], &[vec![app("x.one"), f]]));
+    let base = src.layout();
+    assert!(base.pages()[0].lock().is_none());
+    let Tile::Folder(fo) = &base.pages()[0].tiles()[1] else {
+        panic!("a folder")
+    };
+    assert_eq!(fo.rest().get_str("iconType"), Some("future"));
+    let inv = inventory(&["x.one", "x.child", "x.child2"]);
+    let v = refused(&src, &inv);
+    assert!(not_kept(&v, KeepRule::FolderIconType), "{v:?}");
+
+    // The legacy marker is still cut and the folder goes out with `listType` (P5).
+    let f = folder(
+        "<key>iconType</key><string>folder</string>",
+        &format!("<array>{}{}</array>", app("x.child"), app("x.child2")),
+    );
+    let src = read_of(state(&[], &[vec![app("x.one"), f]]));
+    let v = plan(&src, &inv, src.layout(), WireFlags::default()).unwrap();
+    let built = build_payload(&v, &inv, &mut uuids()).unwrap();
+    let out = iconlists(&built)[0].as_array().unwrap()[1]
+        .as_dictionary()
+        .unwrap();
+    assert!(!out.contains_key("iconType"));
+}
+
+fn widget(unique: &str) -> String {
+    format!(
+        "<dict><key>displayIdentifier</key><string>x.widget.one</string>\
+         <key>elementType</key><string>widget</string>\
+         <key>gridSize</key><string>small</string>{unique}\
+         <key>userSelectedElementIdentifier</key><string>old-config</string></dict>"
+    )
+}
+
+/// 4: a configured single widget whose `uniqueIdentifier` is not a non-empty string would go
+/// out without a usable one, and SpringBoard gives it a new id: its settings are lost (P12).
+#[test]
+fn r2_f4_a_malformed_unique_identifier_is_refused() {
+    let inv = inventory(&["x.one"]);
+    for unique in [
+        "<key>uniqueIdentifier</key><false/>",
+        "<key>uniqueIdentifier</key><string></string>",
+        "<key>uniqueIdentifier</key><integer>3</integer>",
+    ] {
+        let src = read_of(state(&[], &[vec![widget(unique), app("x.one")]]));
+        let v = refused(&src, &inv);
+        assert!(not_kept(&v, KeepRule::WidgetId), "{unique}: {v:?}");
+    }
+    // No `uniqueIdentifier` at all: the P12 repair adds one, and the write goes.
+    let src = read_of(state(&[], &[vec![widget(""), app("x.one")]]));
+    let v = plan(&src, &inv, src.layout(), WireFlags::default()).unwrap();
+    let built = build_payload(&v, &inv, &mut uuids()).unwrap();
+    let w = iconlists(&built)[0].as_array().unwrap()[0]
+        .as_dictionary()
+        .unwrap();
+    assert_eq!(
+        w.get("uniqueIdentifier").and_then(Value::as_string),
+        Some("old-config")
+    );
+}
+
+fn xml_dated(date: &str) -> Bytes {
+    Bytes::from(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array><array/>\
+         <array><dict><key>bundleIdentifier</key><string>x.one</string>\
+         <key>displayIdentifier</key><string>x.one</string>\
+         <key>iconModDate</key><date>{date}</date></dict></array></array></plist>"
+    ))
+}
+
+/// 5: an XML date whose offset moves it past year 9999 in UTC panicked inside `plist`. Now a
+/// typed error, as is a binary date at year 10000.
+#[test]
+fn r2_f5_dates_past_the_range_are_typed_errors() {
+    assert_eq!(
+        RawReply::parse(xml_dated("9999-12-31T23:30:00-01:00")),
+        Err(RawError::DateOutOfRange)
+    );
+    assert!(RawReply::parse(xml_dated("9999-12-31T22:30:00-01:00")).is_ok());
+    let year_10000 = UNIX_EPOCH + Duration::from_secs(LAST_SECOND + 1);
+    assert_eq!(
+        RawReply::parse(binary(&dated_state(Date::from(year_10000)))),
+        Err(RawError::DateOutOfRange)
+    );
+}
+
+/// 6: core applies the device crate's `ApplicationType` allowlist: one `Usr` entry next to a
+/// `User` one fails the whole inventory instead of leaving that app out of `ignored`.
+#[test]
+fn r2_f6_an_unknown_application_type_fails_the_inventory() {
+    assert_eq!(
+        typed_inventory(&[("x.one", "User"), ("x.two", "Usr")]).unwrap_err(),
+        InventoryError::Malformed("an entry has an unknown ApplicationType")
+    );
+    for known in tidy_core::KNOWN_APP_TYPES {
+        assert!(typed_inventory(&[("x.one", "User"), ("x.two", known)]).is_ok());
+    }
+}
+
+/// 7: an item over the write limit is refused while the state is assembled. The end-to-end
+/// result; the order (before the copy) is the unit test
+/// `payload::tests::self_check::the_write_budget_stops_assembly_at_the_item`.
+#[test]
+fn r2_f7_a_modeled_app_over_the_write_limit_is_refused() {
+    let mut icon = Dictionary::new();
+    icon.insert("bundleIdentifier".into(), "x.one".into());
+    icon.insert("displayIdentifier".into(), "x.one".into());
+    icon.insert("x-blob".into(), Value::Data(vec![0x5A; 17 * 1024 * 1024]));
+    let state = Value::Array(vec![
+        Value::Array(vec![]),
+        Value::Array(vec![Value::Dictionary(icon)]),
+    ]);
+    let src = read_of(RawReply::parse(binary(&state)).unwrap());
+    let inv = inventory(&["x.one"]);
+    let v = plan(&src, &inv, src.layout(), WireFlags::default()).unwrap();
+    assert_eq!(
+        build_payload(&v, &inv, &mut uuids()).unwrap_err(),
+        PayloadError::Frame(FrameError::OverLimit {
+            max: 16 * 1024 * 1024
+        })
+    );
 }

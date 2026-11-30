@@ -71,9 +71,9 @@ pub enum RawError {
 }
 
 /// 0000-01-01T00:00:00Z, in seconds before the Unix epoch.
-const FIRST_XML_SECOND: u64 = 62_167_219_200;
+pub(crate) const FIRST_XML_SECOND: u64 = 62_167_219_200;
 /// 9999-12-31T23:59:59Z, in seconds after the Unix epoch.
-const LAST_XML_SECOND: u64 = 253_402_300_799;
+pub(crate) const LAST_XML_SECOND: u64 = 253_402_300_799;
 
 /// Whether an XML plist can hold `d`: years 0000 to 9999, as RFC 3339 writes them. `plist`
 /// panics when it formats a date outside that range, so every date is checked before it is
@@ -152,6 +152,8 @@ fn build_value(bytes: &[u8], limits: &DecodeLimits) -> Result<Value, RawError> {
     let mut nodes = 0usize;
     let mut expanded = 0usize;
 
+    // Before `plist` reads a date: it panics on some (see `plistdate`).
+    crate::plistdate::check(bytes)?;
     for event in Reader::new(Cursor::new(bytes)) {
         let event = event.map_err(|e| plist_err(&e))?;
         nodes += 1;
