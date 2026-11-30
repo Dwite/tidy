@@ -55,7 +55,7 @@ fn p01_sim_catches_list_form_write() {
 
         // The list form `[dock, page, ...]`, exactly as read. No `ignored` exists in it.
         let list = Value::Array(before.iter().map(|l| values(l)).collect());
-        let r = d.set_icon_state(&xml(&list));
+        let r = d.set_icon_state(&xml(&common::request(list)));
 
         assert!(
             has_note(&r, |n| matches!(n, SetNote::ListFormReadded(_))),
@@ -79,7 +79,7 @@ fn p01_ideal_phone_leaves_a_list_form_write_alone() {
     let mut d = dev(Quirks::ideal());
     let before = read(&mut d);
     let list = Value::Array(before.iter().map(|l| values(l)).collect());
-    d.set_icon_state(&xml(&list));
+    d.set_icon_state(&xml(&common::request(list)));
     assert_eq!(all_ids(&read(&mut d)), all_ids(&before));
 }
 

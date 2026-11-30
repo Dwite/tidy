@@ -106,8 +106,8 @@ impl SimDevice {
         self.render_icon_state()
     }
 
-    /// `setIconState`. `xml_or_binary` is a plist: the bare icon state, or the whole request
-    /// `{command, iconState}`, with or without the 4-byte length frame.
+    /// `setIconState`. `xml_or_binary` is the plist request `{command: "setIconState", iconState}`, XML or
+    /// binary, with or without the 4-byte length frame. A bare state has no command and is not a write.
     pub fn set_icon_state(&mut self, xml_or_binary: &[u8]) -> SetResult {
         let before = self.render_icon_state();
         let result = apply::apply(&mut self.state, &self.quirks, xml_or_binary);

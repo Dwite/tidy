@@ -5,11 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plist::stream::{Event, Reader};
-use plist::{Date, Dictionary, Value};
+use plist::{Dictionary, Value};
 
+use crate::dates;
 use crate::model::{App, Footprint, Grid, Icon, IconKind, Page, SbState, Slot, Widget};
 use crate::place::place;
 use crate::quirks::{Quirks, ReplyMode, WebReturn};
@@ -37,11 +37,13 @@ pub enum Reject {
     TooDeep,
     /// More than `MAX_NODES` plist values. Found on the event stream, before a tree exists.
     TooLarge,
-    /// A request `{command, iconState}` whose command is not `setIconState` (`None`: no string command).
+    /// Not a request `{command: "setIconState", iconState}`: another command, or none (`None`), a bare
+    /// state included.
     NotSetIconState(Option<String>),
     UnknownShape,
+    /// `reject_fractional_dates`: a date on the wire is not a whole second.
     FractionalDate,
-    /// No page can hold this icon, not even an empty one, so a spill would never end.
+    /// The icon is larger than the grid: no page can hold it, not even an empty one.
     Unplaceable(String),
 }
 
@@ -80,7 +82,7 @@ pub enum SetNote {
         id: String,
         how: WebReturn,
     },
-    /// A web item in `ignored` left the screen (OQ7, a guess).
+    /// A web item in `ignored` left the screen (OQ7, `[sim]`: HM claims it, no phone test shows it).
     WebItemLeftScreen(String),
     /// P12 / W10.
     WidgetIdReassigned {
@@ -138,11 +140,15 @@ pub(crate) fn apply(state: &mut SbState, q: &Quirks, payload: &[u8]) -> SetResul
 
 /// The state after the write, worked out on a copy. An error leaves the phone as it was.
 fn plan(state: &SbState, q: &Quirks, payload: &[u8]) -> Result<(SbState, Vec<SetNote>), Reject> {
-    let mut value = parse(payload)?;
-    dates_on_tick_grid(&mut value);
-    if q.reject_fractional_dates && has_fractional_date(&value) {
+    let bytes = strip_frame(payload);
+    check_limits(bytes)?;
+    // On the bytes, before `plist` makes a `SystemTime` that could drop the fraction.
+    if q.reject_fractional_dates && !dates::all_whole_seconds(bytes) {
         return Err(Reject::FractionalDate);
     }
+    let mut value =
+        Value::from_reader(Cursor::new(bytes)).map_err(|e| Reject::Unparseable(e.to_string()))?;
+    dates::on_tick_grid(&mut value);
     let incoming = incoming(unwrap_request(value)?).ok_or(Reject::UnknownShape)?;
     let mut a = Applier {
         old: state,
@@ -155,12 +161,6 @@ fn plan(state: &SbState, q: &Quirks, payload: &[u8]) -> Result<(SbState, Vec<Set
     };
     a.run(&incoming)?;
     Ok((a.new, a.notes))
-}
-
-fn parse(bytes: &[u8]) -> Result<Value, Reject> {
-    let bytes = strip_frame(bytes);
-    check_limits(bytes)?;
-    Value::from_reader(Cursor::new(bytes)).map_err(|e| Reject::Unparseable(e.to_string()))
 }
 
 /// One pass over the event stream that builds nothing, so hostile nesting or size is refused before
@@ -185,23 +185,6 @@ fn check_limits(bytes: &[u8]) -> Result<(), Reject> {
     Ok(())
 }
 
-/// Move every date down to a whole 100 ns tick. Windows `SystemTime` holds 100 ns ticks and macOS holds
-/// nanoseconds, so without this the same payload would store a different date on each platform and the
-/// next read would differ. Dates before 1970 stay as they are; icon dates are later.
-fn dates_on_tick_grid(v: &mut Value) {
-    match v {
-        Value::Date(d) => {
-            if let Ok(since) = SystemTime::from(*d).duration_since(UNIX_EPOCH) {
-                let nanos = since.subsec_nanos();
-                *d = Date::from(UNIX_EPOCH + Duration::new(since.as_secs(), nanos - nanos % 100));
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(dates_on_tick_grid),
-        Value::Dictionary(d) => d.values_mut().for_each(dates_on_tick_grid),
-        _ => {}
-    }
-}
-
 /// A payload may carry the 4-byte big-endian length prefix of the wire frame.
 fn strip_frame(b: &[u8]) -> &[u8] {
     match b.split_first_chunk::<4>() {
@@ -210,24 +193,12 @@ fn strip_frame(b: &[u8]) -> &[u8] {
     }
 }
 
-fn has_fractional_date(v: &Value) -> bool {
-    match v {
-        Value::Date(d) => d.to_xml_format().contains('.'),
-        Value::Array(a) => a.iter().any(has_fractional_date),
-        Value::Dictionary(d) => d.values().any(has_fractional_date),
-        _ => false,
-    }
-}
-
-/// The bare icon state, or the state inside a request `{command: "setIconState", iconState}`. A request
-/// with any other command is not a write.
+/// The state inside the request `{command: "setIconState", iconState}`. Anything else is not a write: a
+/// request with another command, and a bare state, which carries no command.
 fn unwrap_request(v: Value) -> Result<Value, Reject> {
     let Value::Dictionary(mut d) = v else {
-        return Ok(v);
+        return Err(Reject::NotSetIconState(None));
     };
-    if !d.contains_key("command") && !d.contains_key("iconState") {
-        return Ok(Value::Dictionary(d));
-    }
     let command = d
         .get("command")
         .and_then(Value::as_string)
@@ -656,6 +627,12 @@ impl Applier<'_> {
             return Ok(());
         }
         let grid = self.old.grid;
+        // Checked before placement and whatever `overflow_spills` says: an icon that no page can hold is
+        // never dropped in silence. It also means every page placed below takes at least one icon, so a
+        // spill ends.
+        if let Some(big) = icons.iter().find(|i| !grid.holds(i.footprint())) {
+            return Err(Reject::Unplaceable(big.id.clone()));
+        }
         let ids: Vec<&str> = icons.iter().map(|i| i.id.as_str()).collect();
         let same_old = self.old.pages.iter().find(|p| p.ids() == ids);
         let explicit = !pins.is_empty();
@@ -688,9 +665,6 @@ impl Applier<'_> {
             .map(|i| (i.footprint(), cells.get(&i.id).copied()))
             .collect();
         let fit = place(grid, &items);
-        if fit.placed.is_empty() {
-            return Err(Reject::Unplaceable(icons[fit.overflow[0]].id.clone()));
-        }
         for &i in &fit.bad_pins {
             self.notes.push(SetNote::BadPinIgnored(icons[i].id.clone()));
             kept_pins.remove(&icons[i].id);

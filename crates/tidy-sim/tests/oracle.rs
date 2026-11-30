@@ -176,6 +176,37 @@ fn a_framed_request_with_another_command_does_not_write() {
     assert_ne!(d.state(), &before);
 }
 
+/// The wire carries `{command: "setIconState", iconState}`. A framed bare layout, in either plist format
+/// and either form, has no command and is not a write.
+#[test]
+fn a_framed_bare_layout_without_a_command_does_not_write() {
+    let mut d = SimDevice::new(demo(), Quirks::ios27_2());
+    let before = d.state().clone();
+    let mut p = correct_payload(&mut d);
+    common::page_mut(&mut p, 2).swap(0, 1);
+    let list = Value::Array(
+        read(&mut d)
+            .into_iter()
+            .map(|l| Value::Array(l.into_iter().map(Value::Dictionary).collect()))
+            .collect(),
+    );
+    for (case, body) in [
+        ("xml dictionary", xml(&Value::Dictionary(p.clone()))),
+        ("binary dictionary", common::binary(&Value::Dictionary(p))),
+        ("xml list form", xml(&list)),
+    ] {
+        for bytes in [body.clone(), framed(&body)] {
+            let r = d.set_icon_state(&bytes);
+            assert!(
+                matches!(rejected(&r.outcome), Some(Reject::NotSetIconState(None))),
+                "{case}: {:?}",
+                r.outcome
+            );
+            assert_eq!(d.state(), &before, "{case}");
+        }
+    }
+}
+
 // ---- C4: widget `iconLists` passes through ---------------------------------------------------
 
 #[test]
@@ -233,6 +264,41 @@ fn a_widget_wider_than_the_grid_is_an_error_not_a_hang() {
         Some(Reject::Unplaceable(id)) if id == "5E7C0000-0000-4000-8000-000000000001"
     ));
     assert_eq!(d.state(), &before);
+}
+
+/// An app, then a medium widget, on a 3-column page. The widget can never fit, so the write is refused
+/// whether or not overflow spills: never applied with the widget silently gone.
+#[test]
+fn a_widget_wider_than_the_grid_after_an_app_is_an_error_with_or_without_spills() {
+    const APP: &str = "app.tidy.t";
+    const WIDGET: &str = "5E7C0000-0000-4000-8000-000000000002";
+    for spills in [true, false] {
+        let mut s = SbState::empty();
+        s.grid = tidy_sim::Grid::new(3, 6, 4, 3, 3).unwrap();
+        s.install(App::user(APP, "T"));
+        let mut q = Quirks::ios27_2();
+        q.overflow_spills = spills;
+        let mut d = SimDevice::new(s, q);
+        let before = d.state().clone();
+        let w =
+            tidy_sim::fixture::widget_single(WIDGET, "app.tidy.t.ext", APP, "medium", "SIM-W-2");
+        let mut p = Dictionary::new();
+        p.insert("buttonBar".into(), Value::Array(Vec::new()));
+        p.insert(
+            "iconLists".into(),
+            Value::Array(vec![Value::Array(vec![
+                Value::Dictionary(app_item(APP)),
+                Value::Dictionary(w.raw),
+            ])]),
+        );
+        let r = send(&mut d, &p);
+        assert!(
+            matches!(rejected(&r.outcome), Some(Reject::Unplaceable(id)) if id == WIDGET),
+            "spills {spills}: {:?}",
+            r.outcome
+        );
+        assert_eq!(d.state(), &before, "spills {spills}");
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Lists, correct_payload, lists_of, page_mut, xml};
+use common::{Lists, correct_payload, lists_of, page_mut, request, xml};
 use plist::{Dictionary, Value};
 use tidy_sim::fixture::demo;
 use tidy_sim::{
@@ -24,7 +24,7 @@ fn swapped(s: &mut SimSession<Faults>) -> Dictionary {
 }
 
 fn bytes_of(p: &Dictionary) -> Vec<u8> {
-    xml(&Value::Dictionary(p.clone()))
+    xml(&request(Value::Dictionary(p.clone())))
 }
 
 fn fresh_read(s: &mut SimSession<Faults>) -> Lists {
@@ -304,6 +304,35 @@ fn p22_a_second_send_on_the_same_connection_is_logged() {
             .count(),
         1
     );
+}
+
+/// Two sends on one connection leave two replies in the socket. Each is read at its own due step; the
+/// second does not replace the first.
+#[test]
+fn p22_two_sends_on_one_connection_queue_two_replies() {
+    let mut q = Quirks::ios27_2();
+    q.reply = ReplyMode::Late(3);
+    let mut s = session(q, Faults::none());
+    let p = swapped(&mut s);
+    let c = s.connect().unwrap();
+    let first = s.step();
+    s.set_icon_state(c, &bytes_of(&p)).unwrap();
+    s.set_icon_state(c, &bytes_of(&p)).unwrap();
+    assert_eq!(s.step(), first + 2);
+
+    assert_eq!(
+        s.wait_reply(c, 1),
+        Ok(Some(vec![0; 4])),
+        "first reply, due at +3"
+    );
+    assert_eq!(s.step(), first + 3);
+    assert_eq!(s.wait_reply(c, 0), Ok(None), "second reply not due yet");
+    assert_eq!(
+        s.wait_reply(c, 1),
+        Ok(Some(vec![0; 4])),
+        "second reply, due at +4"
+    );
+    assert_eq!(s.wait_reply(c, 10), Ok(None), "no third reply");
 }
 
 #[test]

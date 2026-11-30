@@ -52,7 +52,8 @@ pub struct Quirks {
     /// P15 / W6: pages past this count are dropped.
     pub max_pages: Option<u8>,
     /// W7 `[fake]`: icons that do not fit a page spill to a new next page. When off they go to the
-    /// App Library (a guess; the spec states no real behaviour).
+    /// App Library: `[sim]`, the spec states no real behaviour. An icon larger than the grid is refused
+    /// either way (`Reject::Unplaceable`).
     pub overflow_spills: bool,
     /// P10 / W8: where a web clip left out of a write comes back.
     pub web_item_returns: WebReturn,

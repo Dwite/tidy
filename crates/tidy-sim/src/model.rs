@@ -90,6 +90,11 @@ impl Grid {
         usize::from(self.cols) * usize::from(self.rows)
     }
 
+    /// True if an empty page has room for `f`.
+    pub fn holds(&self, f: Footprint) -> bool {
+        f.w <= self.cols && f.h <= self.rows
+    }
+
     pub fn folder_cells(&self) -> usize {
         usize::from(self.folder_cols) * usize::from(self.folder_rows)
     }

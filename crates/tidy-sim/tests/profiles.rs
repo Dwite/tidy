@@ -6,7 +6,7 @@ mod common;
 
 use common::{
     Lists, all_ids, binary, correct_payload, find, is_stack, is_widget, lists_of, parse, read,
-    send, whole_seconds, windows_ticks, without_stack_selection, xml,
+    request, send, whole_seconds, windows_ticks, without_stack_selection, xml,
 };
 use plist::{Date, Value};
 use proptest::prelude::*;
@@ -24,14 +24,14 @@ fn same_read(quirks: &Quirks, a: &Lists, b: &Lists) -> bool {
 }
 
 fn round_trips(name: &str, quirks: &Quirks) {
-    // Cover both framings of the same payload: XML request and bare binary state.
+    // Cover both plist formats of the same request: XML and binary.
     for as_binary in [false, true] {
         let mut d = SimDevice::new(demo(), quirks.clone());
         fixture::add_app_predictions_if(d.state_mut(), quirks);
         let before = read(&mut d);
         let payload = correct_payload(&mut d);
         let r = if as_binary {
-            d.set_icon_state(&binary(&Value::Dictionary(payload)))
+            d.set_icon_state(&binary(&request(Value::Dictionary(payload))))
         } else {
             send(&mut d, &payload)
         };
@@ -72,10 +72,10 @@ fn ideal_round_trips_a_correct_dict_payload() {
 }
 
 #[test]
-fn a_framed_payload_is_accepted() {
+fn a_framed_request_is_accepted() {
     let mut d = SimDevice::new(demo(), Quirks::ios27_2());
     let p = correct_payload(&mut d);
-    let body = xml(&Value::Dictionary(p));
+    let body = xml(&request(Value::Dictionary(p)));
     let mut framed = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
     framed.extend(body);
     assert!(matches!(
@@ -149,6 +149,98 @@ fn the_strict_oracle_takes_whole_second_dates_and_refuses_fractions() {
             matches!(send(&mut lenient, &p).outcome, SetOutcome::Applied(_)),
             "{name}: the profile itself accepts fractions"
         );
+    }
+}
+
+/// The strict oracle reads the date the wire carries, before any `SystemTime` (100 ns ticks on Windows)
+/// could drop a fraction. One date in a whole-second payload is set to whole, +50 ns and +1 ns: as the
+/// XML lexeme, and as the binary f64. The binary date sits near the plist epoch (2001-01-01), where an f64
+/// holds 1 ns; a 2026 date has f64 steps of about 119 ns.
+#[test]
+fn the_strict_oracle_checks_the_wire_date_not_the_stored_one() {
+    const XML_MARK: &str = "2026-09-02T12:34:56Z";
+    const BIN_MARK: &str = "2001-01-01T00:00:01Z";
+    const BIN_MARK_SECS: f64 = 1.0;
+
+    /// The marked date as sent: an XML fraction suffix, or the binary f64.
+    enum Wire {
+        Xml(&'static str),
+        Binary(f64),
+    }
+
+    fn marked(d: &mut SimDevice, mark: &str) -> Value {
+        let mut p = correct_payload(d);
+        common::map_items(&mut p, |i| {
+            if common::item_id(i) == "app.tidy.demo.maps" {
+                i.insert(
+                    "iconModDate".into(),
+                    Value::Date(Date::from_xml_format(mark).unwrap()),
+                );
+            }
+        });
+        let mut p = Value::Dictionary(p);
+        whole_seconds(&mut p);
+        request(p)
+    }
+
+    fn xml_with(d: &mut SimDevice, fraction: &str) -> Vec<u8> {
+        let text = String::from_utf8(xml(&marked(d, XML_MARK))).unwrap();
+        let whole = format!("<date>{XML_MARK}</date>");
+        assert_eq!(text.matches(&whole).count(), 1);
+        let lexeme = XML_MARK.replace('Z', &format!("{fraction}Z"));
+        text.replace(&whole, &format!("<date>{lexeme}</date>"))
+            .into_bytes()
+    }
+
+    fn binary_with(d: &mut SimDevice, secs: f64) -> Vec<u8> {
+        let bytes = binary(&marked(d, BIN_MARK));
+        let mut whole = vec![0x33];
+        whole.extend(BIN_MARK_SECS.to_be_bytes());
+        let at: Vec<usize> = bytes
+            .windows(whole.len())
+            .enumerate()
+            .filter(|(_, w)| *w == whole.as_slice())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "one binary date object holds the marker");
+        let mut out = bytes;
+        out[at[0] + 1..at[0] + 9].copy_from_slice(&secs.to_be_bytes());
+        out
+    }
+
+    for (name, q) in Quirks::profiles() {
+        let mut strict = q;
+        strict.reject_fractional_dates = true;
+        let cases = [
+            ("xml whole", Wire::Xml(""), true),
+            ("xml +50 ns", Wire::Xml(".00000005"), false),
+            ("xml +1 ns", Wire::Xml(".000000001"), false),
+            ("binary whole", Wire::Binary(BIN_MARK_SECS), true),
+            ("binary +50 ns", Wire::Binary(BIN_MARK_SECS + 50e-9), false),
+            ("binary +1 ns", Wire::Binary(BIN_MARK_SECS + 1e-9), false),
+        ];
+        for (case, wire, applies) in cases {
+            let mut d = SimDevice::new(demo(), strict.clone());
+            let before = d.state().clone();
+            let bytes = match wire {
+                Wire::Xml(fraction) => xml_with(&mut d, fraction),
+                Wire::Binary(secs) => binary_with(&mut d, secs),
+            };
+            let outcome = d.set_icon_state(&bytes).outcome;
+            if applies {
+                assert!(
+                    matches!(outcome, SetOutcome::Applied(_)),
+                    "{name} {case}: {outcome:?}"
+                );
+            } else {
+                assert_eq!(
+                    outcome,
+                    SetOutcome::Rejected(Reject::FractionalDate),
+                    "{name} {case}"
+                );
+                assert_eq!(d.state(), &before, "{name} {case}");
+            }
+        }
     }
 }
 

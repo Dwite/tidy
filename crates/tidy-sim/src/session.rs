@@ -7,7 +7,7 @@
 //! `SimSession<Faults>` runs a test's fault script; `Faults` exists only with the `faults` cargo feature,
 //! which only dev-dependencies turn on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::apply::SetResult;
 use crate::device::{LookupOptions, SimDevice};
@@ -207,8 +207,9 @@ impl std::error::Error for SessionError {}
 struct Conn {
     /// A `setIconState` went out on this connection.
     sent: bool,
-    /// A reply to that send is still in the socket. It is due at this step.
-    pending_reply: Option<u64>,
+    /// Replies to sends on this connection still in the socket, oldest first, each with the step it is
+    /// due at. The client reads them in that order.
+    replies: VecDeque<u64>,
 }
 
 /// The fake phone as a client sees it.
@@ -388,11 +389,11 @@ impl<F: FaultScript> SimSession<F> {
         let applied = matches!(result.outcome, crate::apply::SetOutcome::Applied(_));
         if let Some(c) = self.conns.get_mut(&conn) {
             c.sent = true;
-            c.pending_reply = match result.reply {
-                ReplyMode::None => None,
-                ReplyMode::FourBytes => Some(self.step),
-                ReplyMode::Late(n) => Some(self.step + u64::from(n)),
-            };
+            match result.reply {
+                ReplyMode::None => {}
+                ReplyMode::FourBytes => c.replies.push_back(self.step),
+                ReplyMode::Late(n) => c.replies.push_back(self.step + u64::from(n)),
+            }
         }
         let drop = self.faults.take_tunnel_drop();
         if drop {
@@ -420,14 +421,7 @@ impl<F: FaultScript> SimSession<F> {
     ) -> Result<Option<Vec<u8>>, SessionError> {
         self.alive()?;
         let c = self.conns.get_mut(&conn).ok_or(SessionError::ConnClosed)?;
-        let until = self.step + u64::from(steps);
-        let got = match c.pending_reply {
-            Some(due) if due <= until => {
-                c.pending_reply = None;
-                Some(vec![0; 4])
-            }
-            _ => None,
-        };
+        let got = take_due(&mut c.replies, self.step + u64::from(steps));
         let event = WireEvent::WaitReply {
             conn,
             steps,
@@ -496,14 +490,7 @@ impl<F: FaultScript> SimSession<F> {
     /// reply that is not due yet stays in the socket.
     fn stale_reply(&mut self, conn: ConnId) -> Option<Vec<u8>> {
         let done = self.step + 1;
-        let c = self.conns.get_mut(&conn)?;
-        match c.pending_reply {
-            Some(due) if due <= done => {
-                c.pending_reply = None;
-                Some(vec![0; 4])
-            }
-            _ => None,
-        }
+        take_due(&mut self.conns.get_mut(&conn)?.replies, done)
     }
 
     /// A finished command: one step.
@@ -524,4 +511,12 @@ impl<F: FaultScript> SimSession<F> {
         }
         Ok(())
     }
+}
+
+/// The oldest reply in the socket, if it is due by step `by`. A later reply waits behind it.
+fn take_due(replies: &mut VecDeque<u64>, by: u64) -> Option<Vec<u8>> {
+    replies.front().is_some_and(|&due| due <= by).then(|| {
+        replies.pop_front();
+        vec![0; 4]
+    })
 }

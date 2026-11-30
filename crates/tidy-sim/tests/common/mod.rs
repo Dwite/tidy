@@ -226,12 +226,18 @@ pub fn binary(v: &Value) -> Vec<u8> {
     out
 }
 
-/// Send as the whole request `{command, iconState}` in XML, the way the wire carries it.
-pub fn send(dev: &mut SimDevice, payload: &Dictionary) -> SetResult {
+/// The wire request `{command: "setIconState", iconState}` around a bare state (dictionary or list form).
+/// The sim takes only the request; this is the one place a test turns a bare state into one.
+pub fn request(state: Value) -> Value {
     let mut req = Dictionary::new();
     req.insert("command".into(), "setIconState".into());
-    req.insert("iconState".into(), Value::Dictionary(payload.clone()));
-    dev.set_icon_state(&xml(&Value::Dictionary(req)))
+    req.insert("iconState".into(), state);
+    Value::Dictionary(req)
+}
+
+/// Send as the whole request `{command, iconState}` in XML, the way the wire carries it.
+pub fn send(dev: &mut SimDevice, payload: &Dictionary) -> SetResult {
+    dev.set_icon_state(&xml(&request(Value::Dictionary(payload.clone()))))
 }
 
 pub fn notes(r: &SetResult) -> &[SetNote] {
