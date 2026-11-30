@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/tidy-app"]
-exclude = ["spikes/*"]
+members = ["crates/tidy-app", "crates/tidy-core"]
+exclude = ["spikes/*", "fuzz"]
 
 [workspace.package]
 edition = "2024"
@@ -12,6 +12,12 @@ publish = false
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
 serde_json = "1"
+bytes = "1"
+thiserror = "2"
+proptest = "1"
+# `stream` (event reader) is gated behind the unstable feature in plist 1.10.5. tidy-core needs it to
+# cap nesting depth and node count while parsing. The exact pin keeps the unstable API from moving.
+plist = { version = "=1.10.5", default-features = false, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 
 # Rune's own `[patch.crates-io]` table at the same rev. Cargo does not inherit patches from a
 # dependency, and every line must name the same URL and rev as the `rune` dependency above.
