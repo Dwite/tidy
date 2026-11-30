@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/tidy-app", "crates/tidy-core"]
-exclude = ["spikes/*", "fuzz"]
+exclude = ["spikes", "fuzz"]
 
 [workspace.package]
 edition = "2024"
