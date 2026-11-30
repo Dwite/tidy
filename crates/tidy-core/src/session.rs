@@ -101,7 +101,7 @@ impl Session {
         let (layout, notes) = self
             .keys
             .attempt(|keys| decode(reply, grid.clone(), Prev::Matched(base), keys))?;
-        self.set_base(layout, Source::new(reply, grid, &notes));
+        self.land_read(Some((layout, Source::new(reply, grid, &notes))));
         Ok(notes)
     }
 
@@ -122,9 +122,10 @@ impl Session {
     /// keep the keys the draft gave them. Pages and folders of the new base match the old base
     /// as in [`Session::reread`].
     ///
-    /// A reply with the same bytes as the base's, read with the same grid, is the base: nothing
-    /// changes, and the notes are the base's. A decode of it could give two pages with the same
-    /// raw items new keys, and that would look like a phone change.
+    /// A reply with the same bytes as the base's, read with the same grid, is the base: the base,
+    /// the draft and the history stay, and the notes are the base's. A decode of it could give
+    /// two pages with the same raw items new keys, and that would look like a phone change. It
+    /// is still a read, so a proof made before it no longer fits.
     ///
     /// On `Err` (the reply does not decode) nothing changes, and the draft is kept.
     pub fn reread_keeping_edits(
@@ -133,6 +134,7 @@ impl Session {
         grid: Arc<Grid>,
     ) -> Result<(Vec<DecodeNote>, Vec<Conflict>), DecodeError> {
         if *reply.bytes() == self.source.bytes && *grid == *self.source.grid {
+            self.land_read(None);
             return Ok((self.source.notes.clone(), Vec::new()));
         }
         let old = self.base.clone();
@@ -218,14 +220,20 @@ impl Session {
         let (layout, notes) = self
             .keys
             .attempt(|keys| decode(reply, grid.clone(), Prev::Held(draft), keys))?;
-        self.set_base(layout, Source::new(reply, grid, &notes));
+        self.land_read(Some((layout, Source::new(reply, grid, &notes))));
         Ok(notes)
     }
 
-    fn set_base(&mut self, layout: Layout, source: Source) {
-        self.base = layout.clone();
-        self.source = source;
-        self.history = History::new(layout);
+    /// Every successful read ends here, and only here does a read count: the revision goes up
+    /// even when the read changes nothing, so a proof made before a read never fits after it.
+    /// `Some` is the new base, and the new draft with no undo or redo. `None` keeps the base,
+    /// the draft and the history.
+    fn land_read(&mut self, base: Option<(Layout, Source)>) {
+        if let Some((layout, source)) = base {
+            self.base = layout.clone();
+            self.source = source;
+            self.history = History::new(layout);
+        }
         self.revision += 1;
     }
 
@@ -444,6 +452,36 @@ mod tests {
         assert_eq!(read, draft);
         assert_eq!(s.base(), s.layout());
         assert!(!s.can_undo());
+    }
+
+    #[test]
+    fn a_reread_with_the_base_bytes_voids_an_older_proof() {
+        let mut s = read(&[&[1, 2, 3]]);
+        s.move_to_new_page(&id(3), 1).unwrap();
+        let two = reply(&[&[1, 2], &[3]]);
+        let v = s
+            .compare_readback(
+                &two,
+                Arc::new(Grid::default()),
+                &reply(&[&[1, 2, 3]]),
+                &WriteFacts::default(),
+                &ReadbackPolicy::default(),
+            )
+            .unwrap();
+        let held = v.held().unwrap().clone();
+        // The phone still has one page: the write did not land. Same bytes as the base.
+        let (_, conflicts) = s
+            .reread_keeping_edits(&reply(&[&[1, 2, 3]]), Arc::new(Grid::default()))
+            .unwrap();
+        assert_eq!(conflicts, vec![]);
+        assert_eq!(s.layout().pages().len(), 2, "the draft is kept");
+        assert!(s.can_undo(), "the history is kept");
+        // The proof is older than that read.
+        assert_eq!(
+            s.readback_after_apply(&two, Arc::new(Grid::default()), &held),
+            Err(DecodeError::NotVerified)
+        );
+        assert_eq!(s.base().pages().len(), 1);
     }
 
     // ---- reread_keeping_edits ------------------------------------------------------------
