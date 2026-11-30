@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::small;
+use super::{Identity, ItemKind, small};
 use crate::edit::{Container, Place};
-use crate::id::{FolderKey, ItemId, PageKey};
+use crate::id::{AnonId, FolderKey, ItemId, PageKey};
 use crate::item::{Folder, FolderName, FolderPage, Icon, Shape, Tile};
 use crate::layout::{Grid, Layout, Page, Pins};
 use crate::nonempty::NonEmptyVec;
@@ -198,6 +198,43 @@ fn shown_icon_id(i: &Icon) -> Option<&str> {
         .or_else(|| i.raw().get_str("bundleIdentifier"))
 }
 
+/// What the phone shows the item as. `None` for a folder: its key is its identity.
+pub(super) fn identity(t: &Tile) -> Option<Identity> {
+    let raw = match t {
+        Tile::Folder(_) => return None,
+        Tile::Icon(i) => i.raw(),
+        Tile::Widget(w) => w.raw(),
+        Tile::Opaque(o) => o.raw(),
+    };
+    Some(match shown_id(t) {
+        Some(s) => Identity::Shown(Arc::from(s)),
+        None => Identity::Content(AnonId::from_hash(raw.content_hash(), 0).base()),
+    })
+}
+
+fn icon_identity(i: &Icon) -> Identity {
+    match shown_icon_id(i) {
+        Some(s) => Identity::Shown(Arc::from(s)),
+        None => Identity::Content(AnonId::from_hash(i.raw().content_hash(), 0).base()),
+    }
+}
+
+impl Slot {
+    fn identity(&self) -> Option<Identity> {
+        match self {
+            Slot::Tile(t) => identity(t),
+            Slot::Folder(_) => None,
+        }
+    }
+
+    fn kind(&self) -> ItemKind {
+        match self {
+            Slot::Tile(t) => ItemKind::of(t),
+            Slot::Folder(_) => ItemKind::Folder,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Top {
     Dock,
@@ -217,6 +254,15 @@ pub(super) enum Loc {
         page: usize,
         idx: usize,
     },
+}
+
+impl Loc {
+    /// The index in the container: the dock, the page, or the page of the folder.
+    pub(super) fn index(self) -> usize {
+        match self {
+            Loc::Dock(i) | Loc::Tile { idx: i, .. } | Loc::InFolder { idx: i, .. } => i,
+        }
+    }
 }
 
 pub(super) struct Scratch {
@@ -297,20 +343,16 @@ impl Scratch {
         None
     }
 
-    /// The items on screen under another id that were read with the display id of `item`: the
-    /// copies of an app that a read shows more than once, each with an anonymous id. Empty for
-    /// an id that is not a display id.
-    pub(super) fn copies(&self, item: &ItemId) -> Vec<Loc> {
-        let ItemId::Display(d) = item else {
-            return Vec::new();
-        };
-        let d = d.as_str();
+    /// The items on screen with identity `of`, except the item `except`. A change that names an
+    /// item applies only when this is empty: with a copy on screen, an anonymous id may name
+    /// another copy than the one the change meant.
+    pub(super) fn others(&self, of: &Identity, except: &ItemId) -> Vec<Loc> {
         let mut out = Vec::new();
         let tops = std::iter::once(Top::Dock).chain((0..self.pages.len()).map(Top::Page));
         for top in tops {
             for (i, s) in self.slots(top).iter().enumerate() {
                 match s {
-                    Slot::Tile(t) if t.id() != *item && shown_id(t) == Some(d) => {
+                    Slot::Tile(t) if t.id() != *except && identity(t).as_ref() == Some(of) => {
                         out.push(match top {
                             Top::Dock => Loc::Dock(i),
                             Top::Page(page) => Loc::Tile { page, idx: i },
@@ -319,7 +361,7 @@ impl Scratch {
                     Slot::Folder(f) => {
                         for (page, icons) in f.pages.iter().enumerate() {
                             for (idx, icon) in icons.iter().enumerate() {
-                                if icon.id != *item && shown_icon_id(icon) == Some(d) {
+                                if icon.id != *except && icon_identity(icon) == *of {
                                     out.push(Loc::InFolder {
                                         top,
                                         folder: i,
@@ -335,6 +377,56 @@ impl Scratch {
             }
         }
         out
+    }
+
+    /// The icon at `loc` in a folder.
+    fn icon_at(&self, loc: Loc) -> Option<&Icon> {
+        let Loc::InFolder {
+            top,
+            folder,
+            page,
+            idx,
+        } = loc
+        else {
+            return None;
+        };
+        self.folder(top, folder)?.pages.get(page)?.get(idx)
+    }
+
+    fn slot_at(&self, loc: Loc) -> Option<&Slot> {
+        match loc {
+            Loc::Dock(i) => self.dock.get(i),
+            Loc::Tile { page, idx } => self.pages.get(page)?.slots.get(idx),
+            Loc::InFolder { .. } => None,
+        }
+    }
+
+    pub(super) fn kind_at(&self, loc: Loc) -> ItemKind {
+        match self.slot_at(loc) {
+            Some(s) => s.kind(),
+            None => self
+                .icon_at(loc)
+                .map_or(ItemKind::OtherIcon, ItemKind::of_icon),
+        }
+    }
+
+    pub(super) fn identity_at(&self, loc: Loc) -> Option<Identity> {
+        match self.slot_at(loc) {
+            Some(s) => s.identity(),
+            None => self.icon_at(loc).map(icon_identity),
+        }
+    }
+
+    /// The ids of the icons of folder `key`, per page.
+    pub(super) fn folder_pages(&self, key: FolderKey) -> Option<Vec<Vec<ItemId>>> {
+        let (top, i) = self.find_folder(key)?;
+        let f = self.folder(top, i)?;
+        Some(
+            f.pages
+                .iter()
+                .map(|p| p.iter().map(|icon| icon.id.clone()).collect())
+                .collect(),
+        )
     }
 
     pub(super) fn find_folder(&self, key: FolderKey) -> Option<(Top, usize)> {
@@ -398,23 +490,6 @@ impl Scratch {
             Loc::Dock(i) => self.dock[i].held(),
             Loc::Tile { page, idx } => self.pages[page].slots[idx].held(),
             Loc::InFolder { .. } => Held::Icon,
-        }
-    }
-
-    pub(super) fn library_app_at(&self, loc: Loc) -> bool {
-        let slot_is_app = |s: &Slot| matches!(s, Slot::Tile(Tile::Icon(i)) if i.is_library_app());
-        match loc {
-            Loc::Dock(i) => slot_is_app(&self.dock[i]),
-            Loc::Tile { page, idx } => slot_is_app(&self.pages[page].slots[idx]),
-            Loc::InFolder {
-                top,
-                folder,
-                page,
-                idx,
-            } => self
-                .folder(top, folder)
-                .and_then(|f| f.pages.get(page)?.get(idx))
-                .is_some_and(Icon::is_library_app),
         }
     }
 

@@ -11,6 +11,7 @@ description = "tidy core: pure Home Screen model and lenient SpringBoard icon-st
 bytes.workspace = true
 plist.workspace = true
 thiserror.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

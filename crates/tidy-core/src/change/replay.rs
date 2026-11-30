@@ -1,30 +1,55 @@
 //! `replay`: apply a change list to a base (O§3).
 //!
-//! The base may differ from the layout the list was computed against. Each change then checks
-//! what it needs of the base:
+//! The base may differ from the layout the list was computed against. Replay then holds to one
+//! rule: it never puts an item somewhere other than the change meant, takes another item than
+//! the change took, shows an item twice, or drops the effect of a change it reports as applied.
+//! A change it cannot apply under that rule is a [`Conflict`]. It does so with two checks per
+//! change, not with a rule per case.
 //!
-//! - A change whose result is already there (the app is already off screen, the folder already
-//!   has the new name) is skipped, and is not a conflict. An app to bring in that is already in
-//!   the target container is moved to the target slot, as a move would be.
-//! - A change whose item is not where the change says (`from`, `within`), or is not on screen,
-//!   or whose target page, folder or folder page is gone or locked, does not apply. It comes back
-//!   as a [`Conflict`] and the layout is not touched for it.
-//! - The phone may show one app twice. Decode then gives each copy an anonymous id, and a change
-//!   that names the app by its display id cannot tell which copy it means: it is a conflict.
-//!   Replay never brings in an app that is on screen under another id.
-//! - A change that applies puts its item at `to`. If the container is shorter than the index
-//!   (the phone holds fewer icons now), the item goes to the end. This is the only adjustment
-//!   replay makes. A folder page is not a container of its own: an icon goes to the folder page
-//!   the change names or, if that page is not there, does not apply.
-//! - If the result would break a layout limit (a full page, a fifth dock icon, a full folder
-//!   page), the changes that put the items there that do not fit are dropped as conflicts: per
-//!   page, dock or folder page, the items in slot order are kept while they fit. Then replay
-//!   tries again until the layout fits. A pin that does not fit is dropped by itself.
-//! - A folder that a change moves or renames, and that holds no icon after the other changes,
-//!   is gone, as after an edit: the move or rename is a conflict.
+//! Preconditions, on the base, before anything moves:
 //!
-//! Every conflict names its change. Nothing is applied half way: a change either applies in
-//! full or is not applied.
+//! - The item is the one the change names: its id is on screen (or, for an item to bring in, in
+//!   the [`Library`]) and has the [`ItemKind`](super::ItemKind) the change names. A widget and
+//!   an app may share a display id; a change of one never applies to the other.
+//! - The item is the only one on screen with its identity (its display id, or the content of an
+//!   item without one). Decode gives every copy of an item it reads twice an anonymous id, and
+//!   such an id counts copies in reading order, so after a re-read it may name another copy.
+//!   Any copy on screen, under any id, is a conflict. An item to bring in that is on screen
+//!   under any id is one too.
+//! - The source and the target exist, are not locked, and can hold the item.
+//!
+//! A change whose result is already there (the app is already off screen, the folder already has
+//! the new name) needs no act. The postconditions still check it.
+//!
+//! Then replay plans the acts, runs them on a scratch copy (see below), and checks the
+//! postconditions on the result. For every change it applied:
+//!
+//! - An item it moves or brings in is in the container it names, at a slot no later than the one
+//!   it names, has the kind it names, and is the only item with its identity. In a folder, the
+//!   page is the page the change names, and the icons that share the page in the target (from
+//!   [`diff`](super::diff)) and in the result are the same ones, as far as both have them.
+//! - An item it removes is gone, and no item of its identity is on screen.
+//! - A folder it makes or moves is where it names; a folder it renames exists with the new name;
+//!   a folder it dissolves is gone. A pin it sets holds; a pin it removes is gone. A page it adds
+//!   sits between the pages that the target has around it.
+//!
+//! A change whose postcondition does not hold becomes a conflict, and replay plans again without
+//! it, until every postcondition holds. Each round drops at least one change, so it ends. A
+//! change that depends on a dropped one (an icon bound for a folder page that a dropped move
+//! would have emptied) fails its own postcondition in the next round and is dropped too.
+//!
+//! Limits are greedy. If the result would break a layout limit (a full page, a fifth dock icon,
+//! a full folder page), the changes that put the items there that do not fit are dropped as
+//! conflicts: per page, dock or folder page, the items in slot order are kept while they fit.
+//! An item bound for a slot behind an arrival that was dropped takes the slot one earlier, so
+//! that the next round places what the trim kept. Each change dropped for a limit gets one more
+//! try once the rest is settled, and stays if everything else still applies. New pins are set
+//! after the limits are checked, so a pin that would make room does not save an arrival; a new
+//! pin that does not fit is dropped by itself.
+//!
+//! An index past the end of its container goes to the end. A folder page is never made up: an
+//! icon goes to the folder page the change names or, if that page is not there, does not apply.
+//! Every conflict names its change. Nothing is applied half way.
 //!
 //! Replay runs in phases, so the order of the list does not matter. It makes the new pages and
 //! folders, takes every moved item out, then puts items in, in ascending index per container, so
@@ -33,11 +58,12 @@
 //! Pages and folders are made only through [`Layout::new`] at the end. Locked pages (O§2.3) are
 //! never edited: a change that reads from one or writes to one is a conflict, as in the edit ops.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::scratch::{Held, Loc, SFolder, SPage, Scratch, Slot};
-use super::{Change, ChangeSet};
+use super::post;
+use super::scratch::{Held, Loc, SFolder, SPage, Scratch, Slot, identity};
+use super::{Change, ChangeSet, Identity, Intent, ItemKind};
 use crate::edit::{Container, ContainerKind, EditError, Place};
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, FolderName, Icon, Tile};
@@ -109,6 +135,15 @@ pub struct Conflict {
 pub enum ConflictReason {
     /// The item is not on screen in the base.
     ItemMissing,
+    /// The item with this id is another kind of item now: an app where a widget was.
+    KindChanged {
+        now: ItemKind,
+    },
+    /// On this base the change would not put the item where the target has it: the item would
+    /// land at `at`, at a later slot or beside other icons than in the target.
+    Misplaced {
+        at: Place,
+    },
     /// The item is on screen, but not in the container the change expects.
     ItemElsewhere {
         now: Container,
@@ -117,8 +152,8 @@ pub enum ConflictReason {
     AlreadyOnScreen {
         at: Container,
     },
-    /// The phone shows the item more than once, so each copy has an anonymous id, and the
-    /// change cannot tell which copy it means.
+    /// The phone shows the item more than once (under any id), and the change cannot tell which
+    /// copy it means.
     Duplicated {
         copies: usize,
     },
@@ -178,31 +213,83 @@ pub fn replay(before: &Layout, cs: &ChangeSet, lib: &Library) -> Result<Replayed
     if let Some(r) = before.read_only() {
         return Err(EditError::ReadOnly(r.clone()));
     }
-    let changes = cs.changes();
-    let mut dropped: HashMap<usize, ConflictReason> = HashMap::new();
+    let mut best = settle(before, cs, lib, HashMap::new())?;
+    // One more try for each change dropped for a limit: what made it not fit may be gone. The
+    // try is kept if it applies the change and every change that applied before.
+    let mut limited: Vec<usize> = best
+        .dropped
+        .iter()
+        .filter(|(_, r)| matches!(r, ConflictReason::BreaksLimit(_)))
+        .map(|(i, _)| *i)
+        .collect();
+    limited.sort_unstable();
+    for i in limited {
+        let mut dropped = best.dropped.clone();
+        if dropped.remove(&i).is_none() {
+            continue;
+        }
+        if let Ok(t) = settle(before, cs, lib, dropped)
+            && !t.off.contains_key(&i)
+            && t.off.keys().all(|k| best.off.contains_key(k))
+        {
+            best = t;
+        }
+    }
+    let conflicts = best
+        .off
+        .into_iter()
+        .map(|(i, reason)| Conflict {
+            change: cs.changes()[i].clone(),
+            reason,
+        })
+        .collect();
+    Ok(Replayed {
+        layout: best.layout,
+        conflicts,
+    })
+}
+
+/// A replay whose every applied change holds its postcondition.
+struct Settled {
+    layout: Layout,
+    /// Every change not applied, with its reason.
+    off: BTreeMap<usize, ConflictReason>,
+    /// The changes that a try or a postcondition dropped. The rest of `off` follows from these.
+    dropped: HashMap<usize, ConflictReason>,
+}
+
+/// Plan, run and check until every applied change holds its postcondition.
+fn settle(
+    before: &Layout,
+    cs: &ChangeSet,
+    lib: &Library,
+    mut dropped: HashMap<usize, ConflictReason>,
+) -> Result<Settled, EditError> {
     loop {
         let mut scratch = Scratch::open(before);
-        let plan = Plan::build(&scratch, changes, lib, &dropped);
-        match plan.run(&mut scratch, before) {
-            Ok((layout, mut found)) => {
-                found.extend(plan.conflicts);
-                found.extend(dropped);
-                found.sort_by_key(|(i, _)| *i);
-                let conflicts = found
-                    .into_iter()
-                    .map(|(i, reason)| Conflict {
-                        change: changes[i].clone(),
-                        reason,
-                    })
-                    .collect();
-                return Ok(Replayed { layout, conflicts });
-            }
-            Err(Retry::Drop(drops)) => {
-                for (i, reason) in drops {
-                    dropped.entry(i).or_insert(reason);
+        let plan = Plan::build(&scratch, cs, lib, &dropped);
+        let drops = match plan.run(&mut scratch, before) {
+            Ok((layout, found)) => {
+                let mut off: BTreeMap<usize, ConflictReason> =
+                    dropped.iter().map(|(i, r)| (*i, r.clone())).collect();
+                for (i, r) in plan.conflicts.into_iter().chain(found) {
+                    off.entry(i).or_insert(r);
                 }
+                let broken = post::broken(before, &layout, cs, |i| off.contains_key(&i));
+                if broken.is_empty() {
+                    return Ok(Settled {
+                        layout,
+                        off,
+                        dropped,
+                    });
+                }
+                broken
             }
+            Err(Retry::Drop(drops)) => drops,
             Err(Retry::Refuse(e)) => return Err(e),
+        };
+        for (i, r) in drops {
+            dropped.entry(i).or_insert(r);
         }
     }
 }
@@ -292,6 +379,7 @@ type Found = Vec<(usize, ConflictReason)>;
 /// What the plan knows exists before the acts run.
 struct Known<'a> {
     scratch: &'a Scratch,
+    intent: &'a Intent,
     new_pages: HashSet<PageKey>,
     new_folders: HashSet<FolderKey>,
 }
@@ -330,13 +418,15 @@ impl Known<'_> {
 impl Plan {
     fn build(
         s: &Scratch,
-        changes: &[Change],
+        cs: &ChangeSet,
         lib: &Library,
         dropped: &HashMap<usize, ConflictReason>,
     ) -> Self {
+        let changes = cs.changes();
         let mut plan = Plan::default();
         let mut known = Known {
             scratch: s,
+            intent: cs.intent(),
             new_pages: HashSet::new(),
             new_folders: HashSet::new(),
         };
@@ -387,7 +477,55 @@ impl Plan {
                 plan.conflicts.push((i, r));
             }
         }
+        plan.close_gaps(s, changes, dropped);
         plan
+    }
+
+    /// An arrival that does not apply leaves its slot empty: the items bound for later slots of
+    /// its container move one slot up, as they would in the target without it. Then the next
+    /// round places the items as [`Plan::trim_page`] kept them.
+    fn close_gaps(
+        &mut self,
+        s: &Scratch,
+        changes: &[Change],
+        dropped: &HashMap<usize, ConflictReason>,
+    ) {
+        let off: HashSet<usize> = dropped
+            .keys()
+            .copied()
+            .chain(self.conflicts.iter().map(|(i, _)| *i))
+            .collect();
+        let mut gaps: HashMap<Container, Vec<u8>> = HashMap::new();
+        for &i in &off {
+            let (to, item) = match &changes[i] {
+                Change::FolderCreated { at, .. } => (*at, None),
+                Change::Moved { item, to, .. }
+                | Change::FromLibrary { item, to }
+                | Change::Added { item, to, .. } => (*to, Some(item)),
+                _ => continue,
+            };
+            // An item that stays in the container holds a slot there anyway.
+            let stays = item
+                .and_then(|item| s.locate(item))
+                .is_some_and(|loc| same_container(s.container_of(loc), to.container));
+            if !stays {
+                gaps.entry(to.container).or_default().push(to.index);
+            }
+        }
+        if gaps.is_empty() {
+            return;
+        }
+        for act in &mut self.acts {
+            let to = match &mut act.kind {
+                ActKind::Move { to, .. } | ActKind::Put { to, .. } => to,
+                ActKind::NewFolder { at, .. } => at,
+                _ => continue,
+            };
+            if let Some(g) = gaps.get(&to.container) {
+                let before = g.iter().filter(|&&j| j < to.index).count();
+                to.index -= super::small(before);
+            }
+        }
     }
 
     fn act(&mut self, change: usize, kind: ActKind) {
@@ -407,7 +545,8 @@ impl Plan {
         });
     }
 
-    /// Plan one change that is not a new page or folder.
+    /// Plan one change that is not a new page or folder. Checks the preconditions (see the
+    /// module docs).
     #[allow(clippy::too_many_lines)] // one arm per change
     fn change(
         &mut self,
@@ -418,8 +557,13 @@ impl Plan {
     ) -> Result<(), ConflictReason> {
         let s = known.scratch;
         match c {
-            Change::Moved { item, from, to } => {
-                let loc = present(s, item)?;
+            Change::Moved {
+                item,
+                kind,
+                from,
+                to,
+            } => {
+                let loc = present(known, item, *kind)?;
                 let now = s.container_of(loc);
                 if !same_container(now, from.container) && !same_container(now, to.container) {
                     return Err(ConflictReason::ItemElsewhere { now });
@@ -435,9 +579,13 @@ impl Plan {
                 );
             }
             Change::Reordered {
-                item, within, to, ..
+                item,
+                kind,
+                within,
+                to,
+                ..
             } => {
-                let loc = present(s, item)?;
+                let loc = present(known, item, *kind)?;
                 let now = s.container_of(loc);
                 if !same_container(now, *within) {
                     return Err(ConflictReason::ItemElsewhere { now });
@@ -454,38 +602,44 @@ impl Plan {
                     now,
                 );
             }
-            Change::ToLibrary { item, from } | Change::Removed { item, from } => {
-                let Some(loc) = s.locate(item) else {
-                    // Already off screen, unless the phone shows it under another id.
-                    return if s.copies(item).is_empty() {
-                        Ok(())
-                    } else {
-                        Err(missing(s, item))
-                    };
+            Change::ToLibrary { item, from } | Change::Removed { item, from, .. } => {
+                let kind = match c {
+                    Change::Removed { kind, .. } => *kind,
+                    _ => ItemKind::App,
                 };
-                if let Some(k) = s.lock_of(loc) {
-                    return Err(ConflictReason::Locked(k));
+                if s.locate(item).is_none() {
+                    // Already off screen, unless the phone shows it under another id.
+                    let Some(id) = known_identity(known.intent, item) else {
+                        return Err(ConflictReason::ItemMissing);
+                    };
+                    return match s.others(&id, item).as_slice() {
+                        [] => Ok(()),
+                        [one] => Err(ConflictReason::ItemElsewhere {
+                            now: s.container_of(*one),
+                        }),
+                        many => Err(ConflictReason::Duplicated { copies: many.len() }),
+                    };
                 }
+                let loc = present(known, item, kind)?;
                 let now = s.container_of(loc);
                 if !same_container(now, from.container) {
                     return Err(ConflictReason::ItemElsewhere { now });
                 }
-                if matches!(c, Change::ToLibrary { .. }) && !s.library_app_at(loc) {
-                    return Err(ConflictReason::NotAnApp);
-                }
-                if matches!(c, Change::Removed { .. }) && s.held_at(loc) == Held::Folder {
+                if s.held_at(loc) == Held::Folder {
                     return Err(ConflictReason::NotRemovable);
                 }
                 self.act_from(i, ActKind::Take { item: item.clone() }, now);
             }
-            Change::FromLibrary { item, to } | Change::Added { item, to } => {
-                if let Some(loc) = s.locate(item) {
+            Change::FromLibrary { item, to } | Change::Added { item, to, .. } => {
+                let kind = match c {
+                    Change::Added { kind, .. } => *kind,
+                    _ => ItemKind::App,
+                };
+                if s.locate(item).is_some() {
+                    let loc = present(known, item, kind)?;
                     let now = s.container_of(loc);
                     if !same_container(now, to.container) {
                         return Err(ConflictReason::AlreadyOnScreen { at: now });
-                    }
-                    if let Some(k) = s.lock_of(loc) {
-                        return Err(ConflictReason::Locked(k));
                     }
                     // In the container already: it goes to the slot the change names, as in a
                     // move. Only then is the change in effect.
@@ -499,24 +653,34 @@ impl Plan {
                     );
                     return Ok(());
                 }
-                match s.copies(item).as_slice() {
-                    [] => {}
-                    [one] => {
-                        return Err(ConflictReason::AlreadyOnScreen {
-                            at: s.container_of(*one),
-                        });
+                let tile = lib.get(item);
+                let id = tile
+                    .and_then(identity)
+                    .or_else(|| known_identity(known.intent, item));
+                if let Some(id) = id {
+                    match s.others(&id, item).as_slice() {
+                        [] => {}
+                        [one] => {
+                            return Err(ConflictReason::AlreadyOnScreen {
+                                at: s.container_of(*one),
+                            });
+                        }
+                        many => return Err(ConflictReason::Duplicated { copies: many.len() }),
                     }
-                    many => return Err(ConflictReason::Duplicated { copies: many.len() }),
                 }
-                let tile = lib.get(item).ok_or(ConflictReason::NotInLibrary)?;
-                let from_library = matches!(c, Change::FromLibrary { .. });
+                let tile = tile.ok_or(ConflictReason::NotInLibrary)?;
                 let ok = match tile {
                     Tile::Folder(_) => false,
-                    Tile::Icon(icon) => !from_library || icon.is_library_app(),
-                    _ => !from_library,
+                    Tile::Icon(icon) => kind != ItemKind::App || icon.is_library_app(),
+                    _ => kind != ItemKind::App,
                 };
                 if !ok {
                     return Err(ConflictReason::NotAnApp);
+                }
+                if ItemKind::of(tile) != kind {
+                    return Err(ConflictReason::KindChanged {
+                        now: ItemKind::of(tile),
+                    });
                 }
                 known.check_target(to.container, Held::of(tile))?;
                 self.act(
@@ -591,26 +755,42 @@ fn same_container(a: Container, b: Container) -> bool {
     }
 }
 
-/// The item's place in the base, if it is on screen and its page is not locked.
-fn present(s: &Scratch, item: &ItemId) -> Result<Loc, ConflictReason> {
-    let loc = s.locate(item).ok_or_else(|| missing(s, item))?;
-    match s.lock_of(loc) {
-        Some(k) => Err(ConflictReason::Locked(k)),
-        None => Ok(loc),
+/// The item's place in the base, if it is the item the change means: on screen, not on a locked
+/// page, the only item with its identity, and of the kind the change names.
+fn present(known: &Known<'_>, item: &ItemId, kind: ItemKind) -> Result<Loc, ConflictReason> {
+    let s = known.scratch;
+    let Some(loc) = s.locate(item) else {
+        let Some(id) = known_identity(known.intent, item) else {
+            return Err(ConflictReason::ItemMissing);
+        };
+        return Err(match s.others(&id, item).as_slice() {
+            [] => ConflictReason::ItemMissing,
+            [one] => ConflictReason::ItemElsewhere {
+                now: s.container_of(*one),
+            },
+            many => ConflictReason::Duplicated { copies: many.len() },
+        });
+    };
+    if let Some(k) = s.lock_of(loc) {
+        return Err(ConflictReason::Locked(k));
     }
+    if let Some(id) = s.identity_at(loc) {
+        let copies = s.others(&id, item).len();
+        if copies > 0 {
+            return Err(ConflictReason::Duplicated { copies: copies + 1 });
+        }
+    }
+    let now = s.kind_at(loc);
+    if now != kind {
+        return Err(ConflictReason::KindChanged { now });
+    }
+    Ok(loc)
 }
 
-/// Why an item is not found by its id: it is gone, or the phone shows it under another id. A
-/// read gives every copy of an app it sees twice an anonymous id, so then no copy is the one
-/// the change means.
-fn missing(s: &Scratch, item: &ItemId) -> ConflictReason {
-    match s.copies(item).as_slice() {
-        [] => ConflictReason::ItemMissing,
-        [one] => ConflictReason::ItemElsewhere {
-            now: s.container_of(*one),
-        },
-        many => ConflictReason::Duplicated { copies: many.len() },
-    }
+/// The identity of an item that may be off screen: a display id is one, and the list knows the
+/// identity of the anonymous items it names.
+pub(super) fn known_identity(intent: &Intent, item: &ItemId) -> Option<Identity> {
+    Identity::of_id(item).or_else(|| intent.identity.get(item).cloned())
 }
 
 // ---- running the plan -------------------------------------------------------------------

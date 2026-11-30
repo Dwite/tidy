@@ -331,7 +331,8 @@ fn a_hostile_id_is_quoted_when_there_is_no_label() {
     let cs = ChangeSet::from_changes(vec![Change::ToLibrary {
         item: evil,
         from: at(Container::Page(page_key(&a, 0)), 0),
-    }]);
+    }])
+    .unwrap();
     let out = cs.describe(&Names::for_layouts(&a, &a));
     assert_one_line_per_change(&cs, &out);
     assert_eq!(
@@ -347,7 +348,8 @@ fn a_very_long_label_is_cut() {
     let cs = ChangeSet::from_changes(vec![Change::ToLibrary {
         item: id(10),
         from: at(Container::Dock, 0),
-    }]);
+    }])
+    .unwrap();
     let names = Names::for_layouts(&a, &a).with_label(id(10), "w".repeat(5000));
     let out = cs.describe(&names);
     assert!(out.len() < 200, "{}", out.len());
@@ -784,4 +786,69 @@ fn diff_of_a_folder_with_the_most_pages_a_place_names_is_empty() {
     assert_eq!(cs.len(), 1, "{cs:?}");
     assert_exact(&a, &b, &Library::new());
     assert_eq!(folder_pages(&b, key).len(), crate::MAX_PLACES);
+}
+
+/// Review finding 6: two changes that put items in one slot compete. The list is refused, so
+/// replay never has to pick one.
+#[test]
+fn a_list_with_competing_changes_is_refused() {
+    let mut k = KeyAlloc::new();
+    let a = base(&mut k);
+    let p1 = Container::Page(page_key(&a, 0));
+    let reorder = |n: u32, from: u8| Change::Reordered {
+        item: id(n),
+        kind: ItemKind::App,
+        within: p1,
+        from,
+        to: 0,
+    };
+    assert_eq!(
+        ChangeSet::from_changes(vec![reorder(12, 2), reorder(13, 3)]),
+        Err(ChangeSetError::SamePlace(at(p1, 0)))
+    );
+    let moved = Change::Moved {
+        item: id(12),
+        kind: ItemKind::App,
+        from: at(p1, 2),
+        to: at(Container::Dock, 0),
+    };
+    assert_eq!(
+        ChangeSet::from_changes(vec![reorder(12, 2), moved]),
+        Err(ChangeSetError::SameItem(id(12)))
+    );
+    // One of them alone is fine, and so is the list `diff` makes.
+    assert!(ChangeSet::from_changes(vec![reorder(13, 3)]).is_ok());
+    let b = mv(&a, 13, at(p1, 0));
+    assert!(ChangeSet::from_changes(diff(&a, &b).changes().to_vec()).is_ok());
+}
+
+#[test]
+fn a_conflict_names_the_kind_and_the_place() {
+    let mut k = KeyAlloc::new();
+    let a = base(&mut k);
+    let names = Names::for_layouts(&a, &a);
+    let removed = Change::Removed {
+        item: id(10),
+        kind: ItemKind::Widget,
+        from: at(Container::Page(page_key(&a, 0)), 0),
+    };
+    let kind = Conflict {
+        change: removed.clone(),
+        reason: ConflictReason::KindChanged { now: ItemKind::App },
+    };
+    assert_eq!(
+        kind.describe(&names),
+        "Not applied: Remove \"com.example.app10\" from page 1, slot 1: the item is an app now"
+    );
+    let misplaced = Conflict {
+        change: removed,
+        reason: ConflictReason::Misplaced {
+            at: at(Container::Dock, 2),
+        },
+    };
+    assert_eq!(
+        misplaced.describe(&names),
+        "Not applied: Remove \"com.example.app10\" from page 1, slot 1: on this layout the item \
+         would end at the dock, slot 3, not where the change puts it"
+    );
 }

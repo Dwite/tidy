@@ -27,6 +27,9 @@ pub enum Shape {
     Folder(Vec<usize>),
     /// A bare string, not a dictionary: decode keeps no tile for it, and the page locks.
     Bare,
+    /// The app of the item before it once more: when that item is an app, decode gives both
+    /// copies an anonymous id.
+    Twin,
 }
 
 fn dict(pairs: Vec<(&str, Value)>) -> Value {
@@ -106,6 +109,13 @@ fn item(shape: &Shape, n: &mut u32) -> Value {
             dict(pairs)
         }
         Shape::Bare => s("bare"),
+        Shape::Twin => {
+            let id = format!("com.example.app{n}");
+            dict(vec![
+                ("bundleIdentifier", s(&id)),
+                ("displayIdentifier", s(&id)),
+            ])
+        }
         Shape::Folder(pages) => {
             *n += 1;
             let lists: Vec<Value> = pages

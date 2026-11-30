@@ -6,28 +6,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Change, ChangeSet, small};
+use super::scratch::identity;
+use super::{Change, ChangeSet, Identity, Intent, ItemKind, small, subject};
 use crate::edit::{Container, Place};
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, FolderName, Icon, Tile};
 use crate::layout::Layout;
 
-/// What an item is, as far as a change list cares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// An app or offloaded app: it can go to the App Library and come back.
-    LibraryApp,
-    /// Any other icon: web clip, web app, unknown.
-    OtherIcon,
-    Widget,
-    Opaque,
-    Folder(FolderKey),
-}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Entry {
     place: Place,
-    kind: Kind,
+    kind: ItemKind,
+    /// `None` for a folder.
+    identity: Option<Identity>,
 }
 
 #[derive(Debug)]
@@ -78,8 +69,7 @@ impl Index {
                 match t {
                     Tile::Icon(x) => ix.add_icon(x, place),
                     Tile::Folder(f) => ix.add_folder(f, place),
-                    Tile::Widget(w) => ix.add(w.id().clone(), place, Kind::Widget),
-                    Tile::Opaque(o) => ix.add(o.id().clone(), place, Kind::Opaque),
+                    other => ix.add(other.id(), place, ItemKind::of(other), identity(other)),
                 }
             }
             if p.lock().is_none() {
@@ -92,27 +82,35 @@ impl Index {
         ix
     }
 
-    fn add(&mut self, id: ItemId, place: Place, kind: Kind) {
+    fn add(&mut self, id: ItemId, place: Place, kind: ItemKind, identity: Option<Identity>) {
         let list = self.lists.entry(place.container).or_insert_with(|| {
             self.list_order.push(place.container);
             Vec::new()
         });
         list.push(id.clone());
         self.order.push(id.clone());
-        self.items.insert(id, Entry { place, kind });
+        self.items.insert(
+            id,
+            Entry {
+                place,
+                kind,
+                identity,
+            },
+        );
     }
 
     fn add_icon(&mut self, icon: &Icon, place: Place) {
-        let kind = if icon.is_library_app() {
-            Kind::LibraryApp
-        } else {
-            Kind::OtherIcon
-        };
-        self.add(icon.id().clone(), place, kind);
+        let tile = Tile::Icon(icon.clone());
+        self.add(
+            icon.id().clone(),
+            place,
+            ItemKind::of_icon(icon),
+            identity(&tile),
+        );
     }
 
     fn add_folder(&mut self, f: &Folder, place: Place) {
-        self.add(f.id(), place, Kind::Folder(f.key()));
+        self.add(f.id(), place, ItemKind::Folder, None);
         let mut pages = Vec::with_capacity(f.pages().len());
         for (pi, page) in f.pages().iter().enumerate() {
             let mut ids = Vec::with_capacity(page.len());
@@ -288,7 +286,39 @@ pub fn diff(before: &Layout, after: &Layout) -> ChangeSet {
     let pos_before = page_positions(before);
     let pos_after = page_positions(after);
     out.sort_by_key(|c| sort_key(c, &pos_before, &pos_after));
-    ChangeSet { changes: out }
+    debug_assert_eq!(super::check(&out), Ok(()));
+    let intent = intent(&out, &a, &b, after);
+    ChangeSet {
+        changes: out,
+        intent,
+    }
+}
+
+/// What replay needs of `after` to check its result: see [`Intent`].
+fn intent(out: &[Change], a: &Index, b: &Index, after: &Layout) -> Intent {
+    let mut intent = Intent::default();
+    for c in out {
+        if let Some((item, to)) = subject(c) {
+            if matches!(item, ItemId::Anon(_))
+                && let Some(i) = a.items.get(item).or_else(|| b.items.get(item))
+                && let Some(id) = &i.identity
+            {
+                intent.identity.insert(item.clone(), id.clone());
+            }
+            if let Some(Place {
+                container: Container::Folder { key, .. },
+                ..
+            }) = to
+                && let Some(f) = a.folders.get(&key)
+            {
+                intent.folders.insert(key, f.pages.clone());
+            }
+        }
+        if matches!(c, Change::PageAdded { .. }) && intent.pages.is_empty() {
+            intent.pages = after.pages().iter().map(|p| p.key()).collect();
+        }
+    }
+    intent
 }
 
 /// Items of `after`: new ones, moved ones, and the ones reordered inside their container.
@@ -304,20 +334,21 @@ fn item_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
     // Items in both: moved, or a candidate to stay in place.
     let mut stays: HashSet<&ItemId> = HashSet::new();
     for id in &a.order {
-        let ae = a.items[id];
+        let ae = &a.items[id];
         let Some(be) = b.items.get(id) else {
-            out.push(match ae.kind {
-                Kind::Folder(key) => Change::FolderCreated {
-                    key,
-                    name: a.folders[&key].name.clone(),
+            out.push(match (id, ae.kind) {
+                (ItemId::Folder(key), _) => Change::FolderCreated {
+                    key: *key,
+                    name: a.folders[key].name.clone(),
                     at: ae.place,
                 },
-                Kind::LibraryApp => Change::FromLibrary {
+                (_, ItemKind::App) => Change::FromLibrary {
                     item: id.clone(),
                     to: ae.place,
                 },
-                _ => Change::Added {
+                (_, kind) => Change::Added {
                     item: id.clone(),
+                    kind,
                     to: ae.place,
                 },
             });
@@ -337,6 +368,7 @@ fn item_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
         } else if be.place.container == ae.place.container {
             out.push(Change::Reordered {
                 item: id.clone(),
+                kind: ae.kind,
                 within: be.place.container,
                 from: be.place.index,
                 to: ae.place.index,
@@ -344,6 +376,7 @@ fn item_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
         } else {
             out.push(Change::Moved {
                 item: id.clone(),
+                kind: ae.kind,
                 from: be.place,
                 to: ae.place,
             });
@@ -358,6 +391,7 @@ fn item_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
             if !keep {
                 out.push(Change::Reordered {
                     item: (*id).clone(),
+                    kind: a.items[*id].kind,
                     within: *c,
                     from: b.items[*id].place.index,
                     to: a.items[*id].place.index,
@@ -373,18 +407,19 @@ fn leaving(a: &Index, b: &Index, out: &mut Vec<Change>) {
         if a.items.contains_key(id) {
             continue;
         }
-        let be = b.items[id];
-        out.push(match be.kind {
-            Kind::Folder(key) => Change::FolderDissolved {
-                key,
+        let be = &b.items[id];
+        out.push(match (id, be.kind) {
+            (ItemId::Folder(key), _) => Change::FolderDissolved {
+                key: *key,
                 from: be.place,
             },
-            Kind::LibraryApp => Change::ToLibrary {
+            (_, ItemKind::App) => Change::ToLibrary {
                 item: id.clone(),
                 from: be.place,
             },
-            _ => Change::Removed {
+            (_, kind) => Change::Removed {
                 item: id.clone(),
+                kind,
                 from: be.place,
             },
         });

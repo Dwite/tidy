@@ -12,8 +12,10 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use unicode_segmentation::UnicodeSegmentation as _;
+
 use super::replay::{Conflict, ConflictReason};
-use super::{Change, ChangeSet};
+use super::{Change, ChangeSet, ItemKind};
 use crate::edit::{Container, Place};
 use crate::id::{FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, FolderName, Tile};
@@ -146,6 +148,19 @@ impl Names {
     }
 }
 
+fn kind_text(k: ItemKind) -> &'static str {
+    match k {
+        ItemKind::App => "an app",
+        ItemKind::WebClip => "a web clip",
+        ItemKind::WebApp => "a web app",
+        ItemKind::OtherIcon => "an unknown icon",
+        ItemKind::Widget => "a widget",
+        ItemKind::Stack => "a widget stack",
+        ItemKind::Opaque => "an unknown item",
+        ItemKind::Folder => "a folder",
+    }
+}
+
 fn folder_text(n: &FolderName) -> String {
     match n {
         FolderName::Custom(s) => s.to_string(),
@@ -209,81 +224,20 @@ fn is_hidden(c: char) -> bool {
         )
 }
 
-/// A character that belongs to the character before it: a combining mark, a joiner, a
-/// variation selector, an emoji modifier, a tag, a Hangul vowel or final consonant.
-fn extends(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x0300..=0x036F
-            | 0x0483..=0x0489
-            | 0x0591..=0x05BD
-            | 0x05BF
-            | 0x05C1..=0x05C2
-            | 0x05C4..=0x05C5
-            | 0x05C7
-            | 0x0610..=0x061A
-            | 0x064B..=0x065F
-            | 0x0670
-            | 0x06D6..=0x06DC
-            | 0x06DF..=0x06E4
-            | 0x06E7..=0x06E8
-            | 0x06EA..=0x06ED
-            | 0x0900..=0x0903
-            | 0x093A..=0x094F
-            | 0x0951..=0x0957
-            | 0x0962..=0x0963
-            | 0x0981..=0x0983
-            | 0x09BC..=0x09D7
-            | 0x0E31
-            | 0x0E34..=0x0E3A
-            | 0x0E47..=0x0E4E
-            | 0x1160..=0x11FF
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x200C..=0x200D
-            | 0x20D0..=0x20FF
-            | 0x302A..=0x302F
-            | 0x3099..=0x309A
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x1F3FB..=0x1F3FF
-            | 0xE0020..=0xE007F
-            | 0xE0100..=0xE01EF
-    )
-}
-
-fn is_regional_indicator(c: char) -> bool {
-    matches!(u32::from(c), 0x1F1E6..=0x1F1FF)
-}
-
 /// The start of `s` to keep when it has more than [`MAX_LABEL_CHARS`] characters, or `None`
-/// when it fits. The cut falls where a character as a reader sees it ends: a mark, a joiner and
-/// what it joins, a modifier or the second half of a flag stays with the character before it.
-/// Only one such character that is longer than the limit by itself is cut inside, and then
-/// between two code points.
+/// when it fits. The cut falls between two grapheme clusters (UAX #29), where a character as a
+/// reader sees it ends: a mark, a joiner and what it joins, a modifier, an Indic conjunct or the
+/// second half of a flag stays with the character before it. Only one cluster that is longer
+/// than the limit by itself is cut inside, and then between two code points.
 fn cut(s: &str) -> Option<&str> {
-    let mut boundary = 0;
-    let mut prev = None;
-    let mut flags = 0usize;
-    for (n, (i, c)) in s.char_indices().enumerate() {
-        let joins = i > 0
-            && (extends(c)
-                || prev == Some('\u{200D}')
-                || (is_regional_indicator(c) && flags % 2 == 1));
-        if !joins {
-            boundary = i;
-        }
-        if n == MAX_LABEL_CHARS {
-            return Some(&s[..if boundary > 0 { boundary } else { i }]);
-        }
-        flags = if is_regional_indicator(c) {
-            flags + 1
-        } else {
-            0
-        };
-        prev = Some(c);
-    }
-    None
+    let (limit, _) = s.char_indices().nth(MAX_LABEL_CHARS)?;
+    let boundary = s
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .take_while(|&i| i <= limit)
+        .last()
+        .unwrap_or(0);
+    Some(&s[..if boundary > 0 { boundary } else { limit }])
 }
 
 /// `s` in double quotes, cut to [`MAX_LABEL_CHARS`], with `\`, `"`, line breaks, tabs and hidden
@@ -316,7 +270,7 @@ impl Change {
     /// One line of text. Names are quoted (see the module docs).
     pub fn describe(&self, names: &Names) -> String {
         match self {
-            Change::Moved { item, from, to } => format!(
+            Change::Moved { item, from, to, .. } => format!(
                 "Move {} from {} to {}",
                 names.item(item),
                 names.place(*from, false),
@@ -327,6 +281,7 @@ impl Change {
                 within,
                 from,
                 to,
+                ..
             } => format!(
                 "Reorder {} {}: slot {} to slot {}",
                 names.item(item),
@@ -344,12 +299,12 @@ impl Change {
                 names.item(item),
                 names.place(*to, true)
             ),
-            Change::Removed { item, from } => format!(
+            Change::Removed { item, from, .. } => format!(
                 "Remove {} from {}",
                 names.item(item),
                 names.place(*from, false)
             ),
-            Change::Added { item, to } => {
+            Change::Added { item, to, .. } => {
                 format!("Add {} at {}", names.item(item), names.place(*to, true))
             }
             Change::FolderCreated { key: _, name, at } => format!(
@@ -414,6 +369,13 @@ impl ConflictReason {
     fn describe(&self, names: &Names) -> String {
         match self {
             ConflictReason::ItemMissing => "the item is not on screen".to_owned(),
+            ConflictReason::KindChanged { now } => {
+                format!("the item is {} now", kind_text(*now))
+            }
+            ConflictReason::Misplaced { at } => format!(
+                "on this layout the item would end at {}, not where the change puts it",
+                names.place(*at, true)
+            ),
             ConflictReason::ItemElsewhere { now } => {
                 format!("the item is {} now", names.container_in(*now, true))
             }
@@ -517,6 +479,12 @@ mod tests {
             q,
             format!("\"{}e\u{301}...\"", "x".repeat(MAX_LABEL_CHARS - 2))
         );
+        // An Indic conjunct (ka, virama, ssa) is one character: the virama never ends the text.
+        let q = quote(&format!(
+            "{}\u{915}\u{94d}\u{937}tail",
+            "x".repeat(MAX_LABEL_CHARS - 2)
+        ));
+        assert_eq!(q, format!("\"{}...\"", "x".repeat(MAX_LABEL_CHARS - 2)));
         // One character longer than the limit is cut between code points.
         let zalgo = format!("e{}", "\u{301}".repeat(200));
         let q = quote(&zalgo);

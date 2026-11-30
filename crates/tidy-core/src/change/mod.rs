@@ -8,7 +8,10 @@
 //! [`replay`] applies a change list to a base. The base may be the layout the list came from, or
 //! a different one: after a re-read the phone is the new base, and the user's edits are the list
 //! `diff(old base, draft)`. A change that no longer applies is not applied. It comes back as a
-//! [`Conflict`] with a reason. Replay never moves an item to a place the change did not name.
+//! [`Conflict`] with a reason. Each change states what it expects to find (the item, its kind)
+//! and where its item must end. Replay checks both on the base and on its own result, so it never
+//! moves an item to a place the change did not name, and never takes, duplicates or loses an
+//! item a change did not mean.
 //!
 //! [`ChangeSet::describe`] renders the list as text for a person or a model. Labels, folder names
 //! and web clip URLs are untrusted data (G17): the text quotes and escapes them, and a label
@@ -23,19 +26,62 @@
 
 mod describe;
 mod diff;
+mod post;
 mod replay;
 mod scratch;
 
 #[cfg(test)]
 mod golden;
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use crate::edit::{Container, Place};
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
-use crate::item::FolderName;
+use crate::item::{FolderName, Icon, IconKind, Tile, WidgetBody};
 
 pub use describe::{Names, UNTRUSTED_NOTICE};
 pub use diff::diff;
 pub use replay::{Conflict, ConflictReason, Library, Replayed, replay};
+
+/// What an item is. A change names the kind of its item, and replay applies the change only to
+/// an item of that kind: a widget and an app may share a display id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ItemKind {
+    /// An app or an offloaded app.
+    App,
+    WebClip,
+    WebApp,
+    /// An icon tidy does not know ([`IconKind::Unknown`]).
+    OtherIcon,
+    Widget,
+    Stack,
+    Opaque,
+    Folder,
+}
+
+impl ItemKind {
+    pub fn of(tile: &Tile) -> Self {
+        match tile {
+            Tile::Icon(i) => Self::of_icon(i),
+            Tile::Folder(_) => Self::Folder,
+            Tile::Widget(w) => match w.body() {
+                WidgetBody::Single { .. } => Self::Widget,
+                WidgetBody::Stack { .. } => Self::Stack,
+            },
+            Tile::Opaque(_) => Self::Opaque,
+        }
+    }
+
+    pub fn of_icon(icon: &Icon) -> Self {
+        match icon.kind() {
+            IconKind::App { .. } | IconKind::Offloaded => Self::App,
+            IconKind::WebClip => Self::WebClip,
+            IconKind::WebApp { .. } => Self::WebApp,
+            IconKind::Unknown => Self::OtherIcon,
+        }
+    }
+}
 
 /// One difference between two layouts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +89,7 @@ pub enum Change {
     /// The item changed container: the dock, a page, or a page of a folder.
     Moved {
         item: ItemId,
+        kind: ItemKind,
         from: Place,
         to: Place,
     },
@@ -50,6 +97,7 @@ pub enum Change {
     /// increasing subsequence of the container are reported.
     Reordered {
         item: ItemId,
+        kind: ItemKind,
         within: Container,
         from: u8,
         to: u8,
@@ -60,9 +108,17 @@ pub enum Change {
     FromLibrary { item: ItemId, to: Place },
     /// An item that is not an app left the layout: a widget, a web clip. Validation refuses
     /// web clips (C2).
-    Removed { item: ItemId, from: Place },
+    Removed {
+        item: ItemId,
+        kind: ItemKind,
+        from: Place,
+    },
     /// An item that is not an app came into the layout.
-    Added { item: ItemId, to: Place },
+    Added {
+        item: ItemId,
+        kind: ItemKind,
+        to: Place,
+    },
     FolderCreated {
         key: FolderKey,
         name: FolderName,
@@ -96,15 +152,53 @@ pub enum Change {
 /// The changes between two layouts, in reading order: the page count and new pages, then the
 /// dock, the pages in order and their folders, then renames and pins. The order is stable: the
 /// same two layouts always give the same list. [`replay`] does not depend on the order.
+///
+/// A list from [`diff`] also keeps what the target layout shows around each change, so that replay can check its result against the target and not only against
+/// the indices in the changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangeSet {
     changes: Vec<Change>,
+    intent: Intent,
+}
+
+/// Two changes of one list compete: [`ChangeSet::from_changes`] refuses the list.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ChangeSetError {
+    #[error("two changes move, add or remove item {0:?}")]
+    SameItem(ItemId),
+    #[error("two changes put an item at {0:?}")]
+    SamePlace(Place),
+    #[error("two changes make, rename or dissolve folder {0:?}")]
+    SameFolder(FolderKey),
+    #[error("two changes add page {0:?}, or add a page at one index")]
+    SamePage(PageKey),
+    #[error("two changes pin or unpin item {0:?}, or pin two items to one cell")]
+    SamePin(ItemId),
 }
 
 impl ChangeSet {
-    /// A list in the given order. Nothing is sorted or checked.
-    pub fn from_changes(changes: Vec<Change>) -> Self {
-        Self { changes }
+    /// A list in the given order. Nothing is sorted. Two changes that compete are refused: two
+    /// changes of one item, two items for one place, two changes of one folder or page, two
+    /// pins of one item or of one cell.
+    ///
+    /// The list has no target layout: replay checks each change only against its own fields. A
+    /// folder page is then the page with that index in the result, whatever it holds.
+    pub fn from_changes(changes: Vec<Change>) -> Result<Self, ChangeSetError> {
+        check(&changes)?;
+        Ok(Self {
+            changes,
+            intent: Intent::default(),
+        })
+    }
+
+    /// The changes for which `keep` holds, with what the list knows of the target. A part of a
+    /// valid list is valid.
+    #[must_use]
+    pub fn select(&self, mut keep: impl FnMut(&Change) -> bool) -> Self {
+        Self {
+            changes: self.changes.iter().filter(|c| keep(c)).cloned().collect(),
+            intent: self.intent.clone(),
+        }
     }
 
     pub fn changes(&self) -> &[Change] {
@@ -122,6 +216,115 @@ impl ChangeSet {
     pub fn iter(&self) -> std::slice::Iter<'_, Change> {
         self.changes.iter()
     }
+
+    pub(crate) fn intent(&self) -> &Intent {
+        &self.intent
+    }
+}
+
+/// What [`diff`] saw in the target layout around its changes. Replay compares its result with
+/// it: an item that lands at the index a change names but beside other items than in the
+/// target is not where the change meant.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Intent {
+    /// The identity of each item with an anonymous id that a change names. An anonymous id says
+    /// nothing about the item once it is off screen; this says what the phone showed.
+    pub(crate) identity: HashMap<ItemId, Identity>,
+    /// The pages of each folder that a change puts an icon in, as the target has them.
+    pub(crate) folders: HashMap<FolderKey, Vec<Vec<ItemId>>>,
+    /// The order of the pages of the target, when a change adds a page.
+    pub(crate) pages: Vec<PageKey>,
+}
+
+/// What the phone shows an item as: its display id, or, for an item that has none, the content
+/// hash of its dictionary. Two items with one identity are copies of one thing to a person, and
+/// an anonymous id cannot tell which copy a change meant.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Identity {
+    Shown(Arc<str>),
+    Content([u8; 12]),
+}
+
+impl Identity {
+    /// The identity that an id alone gives: a display id is unique on screen.
+    pub(crate) fn of_id(id: &ItemId) -> Option<Self> {
+        match id {
+            ItemId::Display(d) => Some(Self::Shown(Arc::from(d.as_str()))),
+            ItemId::Folder(_) | ItemId::Anon(_) => None,
+        }
+    }
+}
+
+/// The item a change moves, adds or removes, and the place it puts the item at.
+pub(crate) fn subject(c: &Change) -> Option<(&ItemId, Option<Place>)> {
+    match c {
+        Change::Moved { item, to, .. }
+        | Change::FromLibrary { item, to }
+        | Change::Added { item, to, .. } => Some((item, Some(*to))),
+        Change::Reordered {
+            item, within, to, ..
+        } => Some((
+            item,
+            Some(Place {
+                container: *within,
+                index: *to,
+            }),
+        )),
+        Change::ToLibrary { item, .. } | Change::Removed { item, .. } => Some((item, None)),
+        _ => None,
+    }
+}
+
+fn check(changes: &[Change]) -> Result<(), ChangeSetError> {
+    let mut items = HashSet::new();
+    let mut places = HashSet::new();
+    let mut folders = HashSet::new();
+    let mut pages = HashSet::new();
+    let mut page_at = HashSet::new();
+    let mut pinned = HashSet::new();
+    let mut cells = HashSet::new();
+    for c in changes {
+        if let Some((item, to)) = subject(c) {
+            if !items.insert(item) {
+                return Err(ChangeSetError::SameItem(item.clone()));
+            }
+            if let Some(to) = to
+                && !places.insert(to)
+            {
+                return Err(ChangeSetError::SamePlace(to));
+            }
+        }
+        match c {
+            Change::FolderCreated { key, at, .. } => {
+                if !folders.insert(*key) {
+                    return Err(ChangeSetError::SameFolder(*key));
+                }
+                if !places.insert(*at) {
+                    return Err(ChangeSetError::SamePlace(*at));
+                }
+            }
+            Change::FolderRenamed { key, .. } | Change::FolderDissolved { key, .. } => {
+                if !folders.insert(*key) {
+                    return Err(ChangeSetError::SameFolder(*key));
+                }
+            }
+            Change::PageAdded { key, index } => {
+                if !pages.insert(*key) || !page_at.insert(*index) {
+                    return Err(ChangeSetError::SamePage(*key));
+                }
+            }
+            Change::Pinned { item, page, cell } => {
+                if !pinned.insert(item) || !cells.insert((*page, *cell)) {
+                    return Err(ChangeSetError::SamePin(item.clone()));
+                }
+            }
+            Change::Unpinned { item, .. } if !pinned.insert(item) => {
+                return Err(ChangeSetError::SamePin(item.clone()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 impl<'a> IntoIterator for &'a ChangeSet {
