@@ -17,11 +17,12 @@ use sim_kit::{
     widgets_alone, with_validator,
 };
 use tidy_core::{
-    Cell, Container, DockTile, Folder, Icon, IconKind, ItemId, Layout, Place, PlistFormat, Session,
-    StateForm, Tile, Validator, Violation, WidgetBody, WireFlags, build_payload, place_page,
+    Cell, Container, DockTile, Folder, Icon, IconKind, ItemId, Layout, Place, PlistFormat,
+    ReadbackPolicy, Session, StateForm, Tile, Tolerance, Validator, Verdict, Violation, WidgetBody,
+    WireFlags, WriteFacts, build_payload, place_page,
 };
 use tidy_sim::fixture::synth;
-use tidy_sim::{Quirks, SimDevice};
+use tidy_sim::{Quirks, SetNote, SimDevice};
 
 // ---- projection: a layout as comparable data --------------------------------------------------
 
@@ -892,6 +893,9 @@ struct Twist {
     /// Round 3: this many newly installed apps (as dictionaries) at the end of a page, after an
     /// optional medium stack: a full page with widgets (P25) or one over the grid (it spills).
     crowd: Option<(u16, u8, bool)>,
+    /// Round 5: the phone holds a web clip that no read shows (P25). The 27.x profiles put it on
+    /// the first page with a free cell after a write.
+    unreported_clip: bool,
 }
 
 fn rare<T: std::fmt::Debug>(s: impl Strategy<Value = T>) -> impl Strategy<Value = Option<T>> {
@@ -920,13 +924,14 @@ fn arb_twist() -> impl Strategy<Value = Twist> {
         (
             rare(any::<u16>()),
             rare((any::<u16>(), 1..26u8, any::<bool>())),
+            prop::bool::weighted(0.12),
         ),
     )
         .prop_map(
             |(
                 (bare, legacy, future, drop_page, drop_opaque),
                 (dup, no_id, empty_subpage, icon_type, unique, drift, app_type),
-                (id_less_widget, crowd),
+                (id_less_widget, crowd, unreported_clip),
             )| Twist {
                 bare,
                 legacy,
@@ -942,6 +947,7 @@ fn arb_twist() -> impl Strategy<Value = Twist> {
                 app_type,
                 id_less_widget,
                 crowd,
+                unreported_clip,
             },
         )
 }
@@ -1191,8 +1197,22 @@ fn twist_round3(dev: &mut SimDevice, lists: &mut [Value], t: Twist) {
     }
 }
 
-/// `drift` and `app_type`: the phone changes after the read.
+/// `drift`, `app_type` and `unreported_clip`: the phone changes after the read, or holds what
+/// a read does not show.
 fn twist_phone(dev: &mut SimDevice, lists: &[Value], t: Twist) {
+    if t.unreported_clip {
+        let mut d = Dictionary::new();
+        d.insert(
+            "displayIdentifier".into(),
+            "5EC10000-0000-4000-8000-0000000000C9".into(),
+        );
+        d.insert("displayName".into(), "Unreported".into());
+        d.insert(
+            "webClipURL".into(),
+            "https://unreported.tidy.invalid/".into(),
+        );
+        dev.state_mut().unreported_web.push(d);
+    }
     if let Some((k, how)) = t.drift {
         if how == 0 {
             if let Some(id) = pick(&plain_app_ids(lists), k) {
@@ -1313,7 +1333,30 @@ fn refuse_or_land(
     let Ok(built) = payload(&src, &inv, &target, flags) else {
         return Ok(false);
     };
+    let unreported = !dev.state().unreported_web.is_empty();
     let notes = send(&mut dev, &built);
+    let stray = notes
+        .iter()
+        .any(|n| matches!(n, SetNote::StrayWebClipPlaced(_)));
+    if unreported && stray {
+        // The one exclusion, P25 (`tidy-sim` `apply.rs`, `stray_web_clips`): after the write the
+        // phone put a web clip on a page that neither the source read nor the inventory shows,
+        // a lone widget's page included. No check before the write can see it. The readback
+        // must not take the result for the target: the comparator either says it is not the
+        // target, or matches it only by naming the clip as added (G8).
+        let back = read(&mut dev);
+        let verdict = readback(&back, &target, &src, &built, &inv);
+        let named = |t: &Tolerance| matches!(t, Tolerance::WebClipsAdded(ids) if ids.iter().any(|d| d.as_str() == UNREPORTED_CLIP));
+        let reported = match &verdict {
+            Verdict::Match { tolerated, .. } => tolerated.iter().any(named),
+            _ => true,
+        };
+        prop_assert!(
+            reported,
+            "P25: a stray web clip read back as the target: {verdict:?}"
+        );
+        return Ok(false);
+    }
     let bad: Vec<_> = notes.iter().filter(|n| is_failure(n)).collect();
     prop_assert!(
         bad.is_empty(),
@@ -1340,6 +1383,30 @@ fn refuse_or_land(
     Ok(true)
 }
 
+const UNREPORTED_CLIP: &str = "5EC10000-0000-4000-8000-0000000000C9";
+
+/// The comparator's verdict on `back` after `built` went out for `target` from `src`.
+fn readback(
+    back: &sim_kit::Read,
+    target: &Layout,
+    src: &sim_kit::Read,
+    built: &tidy_core::WirePayload,
+    inv: &tidy_core::Inventory,
+) -> Verdict {
+    let bundle = |s: &str| tidy_core::BundleId::parse(s).unwrap();
+    let facts = WriteFacts::new(
+        built.ignored().iter().map(|d| bundle(d.as_str())),
+        inv.home_eligible(true).map(|a| a.bundle.clone()),
+    );
+    tidy_core::compare(
+        &back.reply,
+        target,
+        &src.reply,
+        &facts,
+        &ReadbackPolicy::strict(),
+    )
+}
+
 /// The governing property: for any source read, any change of the phone between the read and
 /// the lookup, and any edits, `validate` and `build_payload` either refuse, or the self-check
 /// passed and the sim, on every profile, ends in the target. Sources carry locked pages, legacy
@@ -1349,7 +1416,9 @@ fn refuse_or_land(
 /// refuses.
 ///
 /// Round 5: "the target" includes the cell of every item on the sim's own state, not only the
-/// order a read shows (P18).
+/// order a read shows (P18). The one exclusion is P25: a web clip the phone held unreported
+/// and put on a page after the write. It is skipped only when the sim's unreported-clip store
+/// was not empty, and then the comparator must name the clip or not match (see `refuse_or_land`).
 ///
 /// Runs `PROPTEST_CASES` cases (64 by default) from `PROPTEST_RNG_SEED` when set. Prints how
 /// many profile runs landed a write, and fails if none did: a property that only refuses

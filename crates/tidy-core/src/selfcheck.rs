@@ -22,6 +22,12 @@
 //! (P18), so every item with an id of its own goes out pinned at its cell, on every page, and
 //! the phone cannot keep it where it held it before.
 //!
+//! One change is outside the contract (P25): the phone may hold a web clip that no read shows,
+//! and put it on a page after the write, a lone widget's page included (the sim's
+//! `stray_web_clips`). Neither the source read nor the inventory can reveal it, so no check
+//! before the write can see it. The readback reports it: the comparator names it as
+//! `Tolerance::WebClipsAdded` or does not match.
+//!
 //! The check does not trust the encoder. It compares with the target, the source read and the
 //! inventory. The two item changes a write makes on purpose (a whole-second `iconModDate` on a
 //! modeled icon, a `uniqueIdentifier` on a configured widget, P12) come from the same functions
