@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::Arc;
 
-use tidy_core::{FolderKey, Grid, KeyAlloc, Layout, PageKey, decode};
+use tidy_core::{FolderKey, Grid, Layout, PageKey, Session};
 
 use common::*;
 
@@ -33,10 +33,18 @@ fn state(pages: &[Vec<String>]) -> String {
     format!("<array><array/>{pages}</array>")
 }
 
-fn read(body: &str, prev: Option<&Layout>, keys: &mut KeyAlloc) -> Layout {
-    decode(&xml_reply(body), Arc::new(Grid::default()), prev, keys)
-        .unwrap()
-        .0
+/// Read `body` in `session`: the first read opens it, later reads are re-reads against its
+/// current layout.
+fn read(body: &str, session: &mut Option<Session>) -> Layout {
+    let reply = xml_reply(body);
+    let grid = Arc::new(Grid::default());
+    match session {
+        Some(s) => {
+            s.reread(&reply, grid).unwrap();
+        }
+        None => *session = Some(Session::read(&reply, grid).unwrap().0),
+    }
+    session.as_ref().unwrap().layout().clone()
 }
 
 fn page_keys(l: &Layout) -> Vec<PageKey> {
@@ -61,7 +69,7 @@ fn first_read_hands_out_keys_in_reading_order() {
         vec![folder("A", &["a1"]), folder("B", &["b1"])],
         vec![app("x")],
     ]);
-    let l = read(&s, None, &mut KeyAlloc::new());
+    let l = read(&s, &mut None);
     assert_eq!(
         page_keys(&l).iter().map(|k| k.get()).collect::<Vec<_>>(),
         [1, 2]
@@ -78,9 +86,9 @@ fn unchanged_reread_keeps_every_key_and_shares_pages() {
         vec![folder("A", &["a1", "a2"]), app("x")],
         vec![app("y"), app("z")],
     ]);
-    let mut keys = KeyAlloc::new();
-    let first = read(&s, None, &mut keys);
-    let second = read(&s, Some(&first), &mut keys);
+    let mut session = None;
+    let first = read(&s, &mut session);
+    let second = read(&s, &mut session);
     assert_eq!(first, second);
     assert_eq!(page_keys(&first), page_keys(&second));
     assert_eq!(folder_keys(&first), folder_keys(&second));
@@ -99,9 +107,9 @@ fn one_icon_moved_between_pages_keeps_both_page_keys() {
     let mut p2b = p2.clone();
     p2b.push(m);
     let after = state(&[apps(&moved), apps(&p2b)]);
-    let mut keys = KeyAlloc::new();
-    let first = read(&before, None, &mut keys);
-    let second = read(&after, Some(&first), &mut keys);
+    let mut session = None;
+    let first = read(&before, &mut session);
+    let second = read(&after, &mut session);
     assert_eq!(page_keys(&first), page_keys(&second));
     assert!(!Arc::ptr_eq(&first.pages()[0], &second.pages()[0]));
 }
@@ -109,9 +117,9 @@ fn one_icon_moved_between_pages_keeps_both_page_keys() {
 #[test]
 fn reordered_pages_keep_keys_with_their_content() {
     let (a, b) = (apps(&names(4, "a")), apps(&names(4, "b")));
-    let mut keys = KeyAlloc::new();
-    let first = read(&state(&[a.clone(), b.clone()]), None, &mut keys);
-    let second = read(&state(&[b, a]), Some(&first), &mut keys);
+    let mut session = None;
+    let first = read(&state(&[a.clone(), b.clone()]), &mut session);
+    let second = read(&state(&[b, a]), &mut session);
     assert_eq!(
         page_keys(&second),
         [first.pages()[1].key(), first.pages()[0].key()]
@@ -120,73 +128,58 @@ fn reordered_pages_keep_keys_with_their_content() {
 
 #[test]
 fn folder_keeps_key_when_renamed_or_changed_members() {
-    let mut keys = KeyAlloc::new();
+    let mut session = None;
     let first = read(
         &state(&[vec![folder("Work", &["a", "b", "c", "d"])]]),
-        None,
-        &mut keys,
+        &mut session,
     );
     let renamed = read(
         &state(&[vec![folder("Office", &["a", "b", "c", "d"])]]),
-        Some(&first),
-        &mut keys,
+        &mut session,
     );
     assert_eq!(folder_keys(&first), folder_keys(&renamed));
     let grown = read(
         &state(&[vec![folder("Office", &["a", "b", "c", "d", "e"])]]),
-        Some(&renamed),
-        &mut keys,
+        &mut session,
     );
     assert_eq!(folder_keys(&first), folder_keys(&grown));
 }
 
 #[test]
 fn weak_overlap_gets_a_fresh_key() {
-    let mut keys = KeyAlloc::new();
+    let mut session = None;
     let first = read(
         &state(&[vec![folder("Work", &["a", "b", "c", "d"])]]),
-        None,
-        &mut keys,
+        &mut session,
     );
     let other = read(
         &state(&[vec![folder("Fun", &["a", "x", "y", "z"])]]),
-        Some(&first),
-        &mut keys,
+        &mut session,
     );
     assert_ne!(folder_keys(&first), folder_keys(&other));
 }
 
 #[test]
 fn same_name_with_no_shared_member_is_not_reused() {
-    let mut keys = KeyAlloc::new();
-    let first = read(
-        &state(&[vec![folder("Work", &["a", "b"])]]),
-        None,
-        &mut keys,
-    );
-    let other = read(
-        &state(&[vec![folder("Work", &["x", "y"])]]),
-        Some(&first),
-        &mut keys,
-    );
+    let mut session = None;
+    let first = read(&state(&[vec![folder("Work", &["a", "b"])]]), &mut session);
+    let other = read(&state(&[vec![folder("Work", &["x", "y"])]]), &mut session);
     assert_ne!(folder_keys(&first), folder_keys(&other));
 }
 
 #[test]
 fn split_folder_is_ambiguous_and_neither_half_takes_the_old_key() {
-    let mut keys = KeyAlloc::new();
+    let mut session = None;
     let first = read(
         &state(&[vec![folder("Work", &["a", "b", "c", "d"])]]),
-        None,
-        &mut keys,
+        &mut session,
     );
     let split = read(
         &state(&[vec![
             folder("Work", &["a", "b", "c"]),
             folder("Work", &["b", "c", "d"]),
         ]]),
-        Some(&first),
-        &mut keys,
+        &mut session,
     );
     let old = first.pages()[0].tiles()[0].id();
     for k in folder_keys(&split) {
@@ -198,14 +191,10 @@ fn split_folder_is_ambiguous_and_neither_half_takes_the_old_key() {
 
 #[test]
 fn split_page_is_ambiguous_and_gets_fresh_keys() {
-    let mut keys = KeyAlloc::new();
+    let mut session = None;
     let ids = names(6, "s");
-    let first = read(&state(&[apps(&ids)]), None, &mut keys);
-    let split = read(
-        &state(&[apps(&ids[..4]), apps(&ids[2..])]),
-        Some(&first),
-        &mut keys,
-    );
+    let first = read(&state(&[apps(&ids)]), &mut session);
+    let split = read(&state(&[apps(&ids[..4]), apps(&ids[2..])]), &mut session);
     assert!(
         page_keys(&split)
             .iter()
@@ -214,46 +203,11 @@ fn split_page_is_ambiguous_and_gets_fresh_keys() {
 }
 
 #[test]
-fn fresh_keys_never_collide_with_reused_ones_from_another_allocator() {
-    let mut a = KeyAlloc::new();
-    let first = read(
-        &state(&[vec![folder("A", &["a1"])], vec![app("x")]]),
-        None,
-        &mut a,
-    );
-    // A new allocator knows nothing about the keys already in `first`.
-    let mut b = KeyAlloc::new();
-    let second = read(
-        &state(&[
-            vec![folder("A", &["a1"])],
-            vec![app("x")],
-            vec![folder("New", &["n1"])],
-        ]),
-        Some(&first),
-        &mut b,
-    );
-    let fk = folder_keys(&second);
-    let pk = page_keys(&second);
-    assert_eq!(
-        fk.iter().collect::<std::collections::HashSet<_>>().len(),
-        fk.len()
-    );
-    assert_eq!(
-        pk.iter().collect::<std::collections::HashSet<_>>().len(),
-        pk.len()
-    );
-}
-
-#[test]
 fn keys_of_a_removed_folder_are_not_reissued() {
-    let mut keys = KeyAlloc::new();
-    let first = read(&state(&[vec![folder("A", &["a1"])]]), None, &mut keys);
-    let gone = read(&state(&[vec![app("x")]]), Some(&first), &mut keys);
-    let back = read(
-        &state(&[vec![folder("Z", &["z1"])]]),
-        Some(&gone),
-        &mut keys,
-    );
+    let mut session = None;
+    let first = read(&state(&[vec![folder("A", &["a1"])]]), &mut session);
+    read(&state(&[vec![app("x")]]), &mut session);
+    let back = read(&state(&[vec![folder("Z", &["z1"])]]), &mut session);
     assert_ne!(folder_keys(&first), folder_keys(&back));
 }
 
@@ -267,18 +221,18 @@ fn empty_folder(name: &str) -> String {
 #[test]
 fn a_lone_empty_folder_keeps_its_key_when_the_name_matches() {
     let s = state(&[vec![empty_folder("Empty")]]);
-    let mut keys = KeyAlloc::new();
-    let first = read(&s, None, &mut keys);
-    let second = read(&s, Some(&first), &mut keys);
+    let mut session = None;
+    let first = read(&s, &mut session);
+    let second = read(&s, &mut session);
     assert_eq!(folder_keys(&first), folder_keys(&second));
 }
 
 #[test]
 fn two_identical_empty_folders_are_ambiguous() {
     let s = state(&[vec![empty_folder("Empty"), empty_folder("Empty")]]);
-    let mut keys = KeyAlloc::new();
-    let first = read(&s, None, &mut keys);
-    let second = read(&s, Some(&first), &mut keys);
+    let mut session = None;
+    let first = read(&s, &mut session);
+    let second = read(&s, &mut session);
     assert!(
         folder_keys(&second)
             .iter()
@@ -300,7 +254,7 @@ fn app_with(id: &str, extra: &str, bundle_first: bool) -> String {
 
 /// Reads a dock item `d` and a page item `a` built by `before`, then by `after`.
 fn reread(before: impl Fn(&str) -> String, after: impl Fn(&str) -> String) -> (Layout, Layout) {
-    let mut keys = KeyAlloc::new();
+    let mut session = None;
     let s = |f: &dyn Fn(&str) -> String| {
         format!(
             "<array><array>{}</array><array>{}{}</array></array>",
@@ -309,8 +263,8 @@ fn reread(before: impl Fn(&str) -> String, after: impl Fn(&str) -> String) -> (L
             app("z")
         )
     };
-    let first = read(&s(&before), None, &mut keys);
-    let second = read(&s(&after), Some(&first), &mut keys);
+    let first = read(&s(&before), &mut session);
+    let second = read(&s(&after), &mut session);
     (first, second)
 }
 
@@ -442,4 +396,38 @@ fn stack_element_key_order_change_is_not_reused() {
         elements[0].keys().collect::<Vec<_>>(),
         ["uniqueIdentifier", "widgetIdentifier"]
     );
+}
+
+/// A page whose only item is a bare string: decode keeps no tile for it, and the page locks.
+fn bare(text: &str) -> String {
+    format!(
+        "<array><array/><array><string>{text}</string></array><array>{}</array></array>",
+        app("z")
+    )
+}
+
+#[test]
+fn a_page_with_no_modeled_item_gets_a_fresh_key_when_its_content_changes() {
+    let mut session = None;
+    let first = read(&bare("one"), &mut session);
+    let second = read(&bare("two"), &mut session);
+    assert!(first.pages()[0].lock().is_some());
+    assert_ne!(page_keys(&first)[0], page_keys(&second)[0]);
+    assert_eq!(page_keys(&first)[1], page_keys(&second)[1]);
+}
+
+#[test]
+fn a_page_with_no_modeled_item_keeps_its_key_when_its_content_is_the_same() {
+    let mut session = None;
+    let first = read(&bare("one"), &mut session);
+    let second = read(&bare("one"), &mut session);
+    assert_eq!(page_keys(&first), page_keys(&second));
+}
+
+#[test]
+fn empty_folders_with_different_names_do_not_share_a_key() {
+    let mut session = None;
+    let first = read(&state(&[vec![empty_folder("A")]]), &mut session);
+    let second = read(&state(&[vec![empty_folder("B")]]), &mut session);
+    assert_ne!(folder_keys(&first), folder_keys(&second));
 }

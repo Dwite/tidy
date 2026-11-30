@@ -10,10 +10,10 @@ use plist::{Dictionary, Value};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use tidy_core::{
-    DecodeError, DecodeLimits, Grid, ItemId, KeyAlloc, Layout, PageLock, RawReply, Tile, decode,
+    DecodeError, DecodeLimits, Grid, ItemId, Layout, PageLock, RawReply, Session, Tile,
 };
 
-use common::{all_ids, folders};
+use common::{all_ids, folders, read_layout};
 
 const KEYS: &[&str] = &[
     "bundleIdentifier",
@@ -245,12 +245,13 @@ fn indistinguishable(l: &Layout) -> bool {
         || dup(ps.iter().collect::<HashSet<_>>().len(), ps.len())
 }
 
-fn decode_default(
-    r: &RawReply,
-    prev: Option<&Layout>,
-    keys: &mut KeyAlloc,
-) -> Result<Layout, DecodeError> {
-    decode(r, Arc::new(Grid::default()), prev, keys).map(|(l, _)| l)
+fn decode_default(r: &RawReply) -> Result<Layout, DecodeError> {
+    read_layout(r).map(|(l, _)| l)
+}
+
+fn reread(s: &mut Session, r: &RawReply) -> Result<Layout, DecodeError> {
+    s.reread(r, Arc::new(Grid::default()))?;
+    Ok(s.layout().clone())
 }
 
 proptest! {
@@ -263,7 +264,7 @@ proptest! {
     #[test]
     fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..400)) {
         if let Ok(r) = RawReply::parse(Bytes::from(bytes)) {
-            let _ = decode_default(&r, None, &mut KeyAlloc::new());
+            let _ = decode_default(&r);
         }
     }
 
@@ -273,7 +274,7 @@ proptest! {
             let mut b = prefix.to_vec();
             b.extend_from_slice(&tail);
             if let Ok(r) = RawReply::parse_with(Bytes::from(b), &DecodeLimits::default()) {
-                let _ = decode_default(&r, None, &mut KeyAlloc::new());
+                let _ = decode_default(&r);
             }
         }
     }
@@ -281,7 +282,7 @@ proptest! {
     #[test]
     fn arbitrary_values_never_panic_and_keep_invariants(v in arb_value(), binary in any::<bool>()) {
         if let Some(r) = to_reply(&v, binary)
-            && let Ok(l) = decode_default(&r, None, &mut KeyAlloc::new())
+            && let Ok(l) = decode_default(&r)
         {
             check_invariants(&l);
         }
@@ -290,7 +291,7 @@ proptest! {
     #[test]
     fn icon_state_shaped_values_keep_invariants(v in arb_state(), binary in any::<bool>()) {
         if let Some(r) = to_reply(&v, binary)
-            && let Ok(l) = decode_default(&r, None, &mut KeyAlloc::new())
+            && let Ok(l) = decode_default(&r)
         {
             check_invariants(&l);
         }
@@ -299,24 +300,24 @@ proptest! {
     #[test]
     fn decode_is_deterministic(v in arb_state()) {
         if let Some(r) = to_reply(&v, false) {
-            let a = decode_default(&r, None, &mut KeyAlloc::new());
-            let b = decode_default(&r, None, &mut KeyAlloc::new());
+            let a = decode_default(&r);
+            let b = decode_default(&r);
             prop_assert_eq!(a, b);
         }
     }
 
     #[test]
     fn rereading_the_same_reply_keeps_every_key_and_ptr(v in arb_state()) {
-        if let Some(r) = to_reply(&v, false) {
-            let mut keys = KeyAlloc::new();
-            if let Ok(first) = decode_default(&r, None, &mut keys) {
-                let second = decode_default(&r, Some(&first), &mut keys).unwrap();
-                check_invariants(&second);
-                if !indistinguishable(&first) {
-                    prop_assert_eq!(&first, &second);
-                    for (a, b) in first.pages().iter().zip(second.pages()) {
-                        prop_assert!(Arc::ptr_eq(a, b));
-                    }
+        if let Some(r) = to_reply(&v, false)
+            && let Ok((mut s, _)) = Session::read(&r, Arc::new(Grid::default()))
+        {
+            let first = s.layout().clone();
+            let second = reread(&mut s, &r).unwrap();
+            check_invariants(&second);
+            if !indistinguishable(&first) {
+                prop_assert_eq!(&first, &second);
+                for (a, b) in first.pages().iter().zip(second.pages()) {
+                    prop_assert!(Arc::ptr_eq(a, b));
                 }
             }
         }
@@ -324,13 +325,11 @@ proptest! {
 
     #[test]
     fn decoding_a_different_reply_against_a_previous_layout_keeps_invariants(a in arb_state(), b in arb_state()) {
-        if let (Some(ra), Some(rb)) = (to_reply(&a, false), to_reply(&b, true)) {
-            let mut keys = KeyAlloc::new();
-            if let Ok(first) = decode_default(&ra, None, &mut keys)
-                && let Ok(second) = decode_default(&rb, Some(&first), &mut keys)
-            {
-                check_invariants(&second);
-            }
+        if let (Some(ra), Some(rb)) = (to_reply(&a, false), to_reply(&b, true))
+            && let Ok((mut s, _)) = Session::read(&ra, Arc::new(Grid::default()))
+            && let Ok(second) = reread(&mut s, &rb)
+        {
+            check_invariants(&second);
         }
     }
 }
