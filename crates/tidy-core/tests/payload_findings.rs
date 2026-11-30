@@ -322,20 +322,25 @@ fn dated_state(d: Date) -> Value {
 /// 0000-01-01T00:00:00Z, in seconds before the Unix epoch.
 const YEAR_ZERO: u64 = 62_167_219_200;
 
-/// One second before 0000-01-01T00:00:00Z.
-fn before_year_zero() -> Date {
-    Date::from(UNIX_EPOCH - Duration::from_secs(YEAR_ZERO + 1))
+/// `secs` seconds before the Unix epoch, or `None` where `SystemTime` cannot hold it (Windows
+/// starts at 1601, so neither tidy nor the plist crate can meet such a date there).
+fn before_epoch(secs: u64) -> Option<Date> {
+    UNIX_EPOCH
+        .checked_sub(Duration::from_secs(secs))
+        .map(Date::from)
 }
 
 #[test]
 fn f6_a_date_before_year_zero_is_a_typed_error() {
-    let bytes = binary(&dated_state(before_year_zero()));
+    let (Some(before), Some(first)) = (before_epoch(YEAR_ZERO + 1), before_epoch(YEAR_ZERO)) else {
+        return;
+    };
+    let bytes = binary(&dated_state(before));
     assert_eq!(RawReply::parse(bytes), Err(RawError::DateOutOfRange));
     assert_eq!(
-        frame_set_icon_state(&Value::Date(before_year_zero()), PlistFormat::Xml),
+        frame_set_icon_state(&Value::Date(before), PlistFormat::Xml),
         Err(FrameError::DateOutOfRange)
     );
-    let first = Date::from(UNIX_EPOCH - Duration::from_secs(YEAR_ZERO));
     assert!(RawReply::parse(binary(&dated_state(first))).is_ok());
 }
 
