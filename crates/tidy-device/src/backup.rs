@@ -1,0 +1,241 @@
+//! The backup store: every raw `getIconState` reply, byte for byte, in private files.
+//!
+//! Layout: `<root>/<udid>/icon-state-<unix ms>.plist`. The file is the exact reply the phone sent (P33),
+//! never a re-encode. Directories are `0700`, files `0600`, and a write goes through a temp file, `fsync`
+//! and rename (see [`write_private`]). A backup is never overwritten: a name clash gets a numeric suffix.
+//!
+//! The store does blocking file I/O on small files. Call it from `spawn_blocking` if the caller cares.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use tidy_core::{Device, DeviceError, RawError, RawReply, Udid, error_envelope};
+
+use crate::private::write_private;
+
+const PREFIX: &str = "icon-state-";
+const SUFFIX: &str = ".plist";
+
+/// Why a backup call failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BackupError {
+    #[error("backup file I/O failed: {0}")]
+    Io(#[from] io::Error),
+    /// The reply is an error envelope. It is not a state, so it is not worth keeping.
+    #[error("the reply is a device error, not an icon state")]
+    NotAState,
+    #[error("backup file is not a usable plist: {0}")]
+    Unreadable(#[from] RawError),
+    /// `identify` reported another phone than the one the session was opened for.
+    #[error("the phone is not the one this session was opened for")]
+    WrongPhone,
+    #[error(transparent)]
+    Device(#[from] DeviceError),
+}
+
+/// A directory of backups, one subdirectory per phone.
+#[derive(Clone, Debug)]
+pub struct BackupStore {
+    root: PathBuf,
+}
+
+impl BackupStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn dir(&self, udid: &Udid) -> PathBuf {
+        // `Udid` allows only hex digits and dashes, so this cannot leave `root`.
+        self.root.join(udid.as_str())
+    }
+
+    /// Saves the exact bytes of `reply` and returns the file path. `at` names the file.
+    pub fn save_icon_state(
+        &self,
+        udid: &Udid,
+        reply: &RawReply,
+        at: SystemTime,
+    ) -> Result<PathBuf, BackupError> {
+        if error_envelope(reply).is_some() {
+            return Err(BackupError::NotAState);
+        }
+        let dir = self.dir(udid);
+        let ms = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let mut path = dir.join(format!("{PREFIX}{ms:015}{SUFFIX}"));
+        let mut n = 1u32;
+        while path.exists() {
+            path = dir.join(format!("{PREFIX}{ms:015}-{n}{SUFFIX}"));
+            n += 1;
+        }
+        write_private(&path, reply.bytes())?;
+        Ok(path)
+    }
+
+    /// Backups of one phone, oldest first. A phone with none gives an empty list.
+    pub fn list(&self, udid: &Udid) -> Result<Vec<PathBuf>, BackupError> {
+        let entries = match std::fs::read_dir(self.dir(udid)) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let ours = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX));
+            if ours {
+                found.push(path);
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    /// Reads a backup back. The size is checked before the file is read.
+    pub fn load(&self, path: &Path) -> Result<RawReply, BackupError> {
+        let limits = tidy_core::DecodeLimits::default();
+        let len = std::fs::metadata(path)?.len();
+        if usize::try_from(len).map_or(true, |l| l > limits.max_bytes) {
+            return Err(RawError::TooLarge {
+                len: usize::try_from(len).unwrap_or(usize::MAX),
+                max: limits.max_bytes,
+            }
+            .into());
+        }
+        Ok(RawReply::parse_with(
+            Bytes::from(std::fs::read(path)?),
+            &limits,
+        )?)
+    }
+}
+
+/// Reads the icon state and saves it before returning it. Nothing else happens to the phone.
+///
+/// The phone's own UDID, from `identify`, must match `info()`. That keeps a backup out of the wrong
+/// directory when a phone is swapped under a session.
+pub async fn read_and_backup<D: Device>(
+    device: &D,
+    store: &BackupStore,
+    at: SystemTime,
+) -> Result<(RawReply, PathBuf), BackupError> {
+    let who = device.identify().await?;
+    if !who.same_device(&device.info().udid) {
+        return Err(BackupError::WrongPhone);
+    }
+    let reply = device.read_icon_state().await?;
+    let path = store.save_icon_state(&who, &reply, at)?;
+    Ok((reply, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn udid() -> Udid {
+        Udid::parse("00000000-0000000000000000").unwrap()
+    }
+
+    fn reply(body: &str) -> RawReply {
+        let doc = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
+        );
+        RawReply::parse(Bytes::from(doc)).unwrap()
+    }
+
+    fn store(name: &str) -> (BackupStore, PathBuf) {
+        let root = std::env::temp_dir().join(format!("tidy-device-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        (BackupStore::new(&root), root)
+    }
+
+    #[test]
+    fn saves_exact_bytes_and_loads_them_back() {
+        let (s, root) = store("backup-exact");
+        // Fractional date and odd whitespace: a re-encode would change both.
+        let r = reply("<array>\n <date>2026-11-30T10:11:12.345678Z</date>\n</array>");
+        let at = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+        let path = s.save_icon_state(&udid(), &r, at).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), r.bytes().as_ref());
+        assert_eq!(s.load(&path).unwrap(), r);
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            "icon-state-001700000000123.plist"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn same_instant_does_not_overwrite() {
+        let (s, root) = store("backup-clash");
+        let at = UNIX_EPOCH + Duration::from_secs(5);
+        let a = s.save_icon_state(&udid(), &reply("<array/>"), at).unwrap();
+        let b = s
+            .save_icon_state(&udid(), &reply("<array><string>x</string></array>"), at)
+            .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            std::fs::read(&a).unwrap(),
+            reply("<array/>").bytes().as_ref()
+        );
+        let listed = s.list(&udid()).unwrap();
+        assert_eq!(listed.len(), 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn list_is_oldest_first_and_empty_for_a_new_phone() {
+        let (s, root) = store("backup-list");
+        assert_eq!(s.list(&udid()).unwrap(), Vec::<PathBuf>::new());
+        let late = s
+            .save_icon_state(
+                &udid(),
+                &reply("<array/>"),
+                UNIX_EPOCH + Duration::from_secs(9),
+            )
+            .unwrap();
+        let early = s
+            .save_icon_state(
+                &udid(),
+                &reply("<array/>"),
+                UNIX_EPOCH + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(s.list(&udid()).unwrap(), vec![early, late]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn error_envelope_is_not_saved() {
+        let (s, root) = store("backup-envelope");
+        let r = reply("<dict><key>error</key><string>x</string></dict>");
+        let err = s.save_icon_state(&udid(), &r, UNIX_EPOCH).unwrap_err();
+        assert!(matches!(err, BackupError::NotAState));
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_0600_and_dirs_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, root) = store("backup-modes");
+        let path = s
+            .save_icon_state(&udid(), &reply("<array/>"), UNIX_EPOCH)
+            .unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&root), 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

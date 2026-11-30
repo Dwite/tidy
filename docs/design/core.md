@@ -48,6 +48,6 @@ Each PR lists which grafts it implements. Example: PR 1 implements G2, G3, G4. P
 ## Inference checks owed (first PR that can answer)
 
 - `plist::Dictionary` keeps key order (PR 1).
-- `send_raw` / `read_raw` on `client.idevice` work after `connect` for springboard and installation proxy (PR 8, Mac).
+- `send_raw` / `read_raw` on `client.idevice` work after `connect` for springboard and installation proxy (PR 8, Mac). **Answered from source (idevice 0.1.68), real phone pending.** Yes. `IdeviceService::connect` runs lockdown `start_session`, `start_service`, and the TLS upgrade when the service asks for it. It then calls `from_stream`, which only wraps the `Idevice`. No framing state is kept, so the socket is ready for raw bytes. `Idevice::send_raw` (`write_all`) and `Idevice::read_raw` (`read_exact`) are `pub`, and the `idevice` field of `SpringBoardServicesClient` and `InstallationProxyClient` is `pub`. The typed calls frame the same way (4-byte big-endian length, then the plist), so raw frames interoperate. Two cautions: `read_raw(len)` allocates `len` bytes before reading, so the caller caps `len` first (G2); and the `installation_proxy` cargo feature is not needed, because `IdeviceService` is public and a 10-line type connects to `com.apple.mobile.installation_proxy`. Check on a phone: the first `tidy-device` read run (`cargo test -p tidy-device --test real_phone -- --ignored`).
 - A failing PIN callback aborts `RemotePairingClient::connect` cleanly (PR 11).
 - Folder page slots = 9, dock folders allowed (PR 10, real phone).
