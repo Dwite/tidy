@@ -1,0 +1,101 @@
+//! Bench skeleton for PR 2: `place_page` and one edit on a 15-page layout (O§12 row 5).
+//!
+//! No target numbers. Run `cargo bench -p tidy-core` to measure on the current machine.
+//! States are synthetic and come from `tests/common/synth.rs`.
+
+#[path = "../tests/common/synth.rs"]
+mod synth;
+
+use std::hint::black_box;
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use synth::{Shape, state};
+use tidy_core::{Cell, Container, Grid, ItemId, Layout, Pins, Place, Tile, place_page};
+
+/// A page with pins and mixed widgets: the worst case for first-fit.
+fn mixed_page() -> (Vec<Tile>, Pins) {
+    let page = vec![
+        Shape::App,
+        Shape::Widget("medium"),
+        Shape::App,
+        Shape::Widget("medium"),
+        Shape::Widget("small"),
+        Shape::App,
+        Shape::App,
+        Shape::App,
+        Shape::App,
+    ];
+    let (layout, _) = state(&[], &[page]);
+    let tiles = layout.pages()[0].tiles().to_vec();
+    // Pin three apps so that placement has to route around them.
+    let pins: Vec<(ItemId, Cell)> = [(0, 1), (2, 9), (5, 17)]
+        .iter()
+        .map(|&(i, c)| (tiles[i].id(), Cell::new(c).unwrap()))
+        .collect();
+    (tiles, Pins::new(pins))
+}
+
+fn fifteen_pages() -> Layout {
+    let pages: Vec<Vec<Shape>> = (0..15)
+        .map(|p| {
+            let mut v: Vec<Shape> = (0..20).map(|_| Shape::App).collect();
+            if p % 3 == 0 {
+                v.push(Shape::Widget("medium"));
+            }
+            if p % 4 == 0 {
+                v.push(Shape::Folder(vec![5, 3]));
+            }
+            v
+        })
+        .collect();
+    state(&[Shape::App, Shape::App, Shape::App], &pages).0
+}
+
+fn bench(c: &mut Criterion) {
+    let grid = Grid::default();
+    let (tiles, pins) = mixed_page();
+    c.bench_function("place_page/mixed_widgets_and_pins", |b| {
+        b.iter(|| place_page(black_box(&grid), black_box(&tiles), black_box(&pins)));
+    });
+    let full: Vec<Tile> = state(&[], &[(0..24).map(|_| Shape::App).collect()])
+        .0
+        .pages()[0]
+        .tiles()
+        .to_vec();
+    c.bench_function("place_page/24_icons", |b| {
+        b.iter(|| {
+            place_page(
+                black_box(&grid),
+                black_box(&full),
+                black_box(&Pins::default()),
+            )
+        });
+    });
+
+    let layout = fifteen_pages();
+    assert_eq!(layout.pages().len(), 15);
+    let item = layout.pages()[0].tiles()[0].id();
+    let to = Place {
+        container: Container::Page(layout.pages()[14].key()),
+        index: 0,
+    };
+    c.bench_function("edit/move_between_pages_15_pages", |b| {
+        b.iter(|| black_box(&layout).move_item(black_box(&item), black_box(to)));
+    });
+    let to_dock = Place {
+        container: Container::Dock,
+        index: 0,
+    };
+    let in_page = layout.pages()[7].tiles()[3].id();
+    c.bench_function("edit/move_to_dock_15_pages", |b| {
+        b.iter(|| black_box(&layout).move_item(black_box(&in_page), black_box(to_dock)));
+    });
+    c.bench_function("edit/pin_15_pages", |b| {
+        let id = layout.pages()[2].tiles()[0].id();
+        let cell = Cell::new(23).unwrap();
+        b.iter(|| black_box(&layout).pin(black_box(&id), black_box(cell)));
+    });
+}
+
+criterion_group!(benches, bench);
+criterion_main!(benches);

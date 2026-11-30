@@ -369,6 +369,22 @@ fn page_that_needs_more_cells_than_the_grid_is_locked() {
 }
 
 #[test]
+fn page_that_fits_by_cell_count_but_not_in_2d_is_locked() {
+    let (l, notes) = decode_fixture("page_2d_unfit.xml");
+    assert_eq!(l.pages().len(), 2);
+    assert_eq!(page(&l, 0).lock(), Some(&PageLock::DoesNotFitModel));
+    assert!(notes.contains(&DecodeNote::PageOverCapacity { page: 0 }));
+    let cells: u8 = page(&l, 0).tiles().iter().filter_map(Tile::cells).sum();
+    assert!(cells <= 24, "the linear count passes: {cells}");
+    assert_eq!(
+        page(&l, 1).lock(),
+        None,
+        "the page without the small widget fits"
+    );
+    assert_eq!(l.read_only(), None);
+}
+
+#[test]
 fn non_dictionary_items_lock_the_page_and_the_dock() {
     let (l, notes) = decode_fixture("non_dictionary_items.xml");
     assert_eq!(l.read_only(), Some(&ReadOnly::DockDoesNotFitModel));
