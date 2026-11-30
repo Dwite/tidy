@@ -3814,6 +3814,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidy-sim"
+version = "0.0.1"
+dependencies = [
+ "plist",
+ "proptest",
+ "tidy-sim",
+]
+
+[[package]]
 name = "tiff"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
