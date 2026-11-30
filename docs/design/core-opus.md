@@ -394,7 +394,7 @@ Order of the checks:
 
 A tree whose top level is not a non-empty list of lists, or a dictionary with a list `buttonBar` and a list of lists `iconLists`, takes no transform. The dock, folders, the dictionary form's other keys and every unmodeled entry are only ever compared exactly: no transform touches them. So no transform adds or removes an entry of a folder page, also one that holds a widget. `EmptyPagesDropped` removes whole pages, never an entry of a page, and step 3 pairs pages after the empty ones are left out. `SingleWidgetIdMissing` and `StackSelectionReset` change only id fields, never a size. Only the stray transforms remove an entry from a page, and step 3 covers them.
 
-The id census counts every string of a whole tree: every string value and every dictionary key, at any depth, in opaque tiles, stacks, folders and unknown dictionaries too.
+The id census counts every string of a whole tree: every string value and every dictionary key, at any depth, in opaque tiles, stacks, folders and unknown dictionaries too. It skips `iconModDate` and all it holds, as every judgement does (`raw::visible`): only the write path and decode's "same bytes" check keep that field.
 
 Named transforms, in the order they run, each on the read:
 

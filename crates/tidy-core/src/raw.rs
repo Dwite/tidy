@@ -821,8 +821,7 @@ fn push_dict_pairs<'a>(
     v: Volatile,
     work: &mut Vec<(&'a Value, &'a Value)>,
 ) -> bool {
-    let kept = |(k, _): &(&String, &Value)| v == Volatile::Counted || !volatile(k);
-    let (mut xs, mut ys) = (a.iter().filter(kept), b.iter().filter(kept));
+    let (mut xs, mut ys) = (entries(a, v), entries(b, v));
     loop {
         match (xs.next(), ys.next()) {
             (None, None) => return true,
@@ -870,8 +869,26 @@ pub(crate) fn value_hash(v: &Value) -> u128 {
 /// any type, at any depth. It is the only field a readback leaves out (O§6), and the only one
 /// `diff` and `replay` do not count as a change ([`Volatile::Skipped`]). A real phone read showed
 /// no other date field, so every other date compares exactly.
+///
+/// The field and all it holds are invisible to every judgement: equality, hashes, the
+/// readback census, `diff`, `replay` and the transforms read a dictionary through [`visible`]
+/// (or [`entries`] with [`Volatile::Skipped`]). Only the write path and "same bytes"
+/// ([`Volatile::Counted`]) keep it, so the phone gets its bytes back.
 pub(crate) fn volatile(key: &str) -> bool {
     key == "iconModDate"
+}
+
+/// The entries of `d` a judgement sees: every one but the volatile field (see [`volatile`]),
+/// in order. Every walker over raw values reads a dictionary through this.
+pub(crate) fn visible(d: &Dictionary) -> impl Iterator<Item = (&String, &Value)> {
+    entries(d, Volatile::Skipped)
+}
+
+/// The entries of `d` in order: all of them under [`Volatile::Counted`], the [`visible`] ones
+/// under [`Volatile::Skipped`].
+fn entries(d: &Dictionary, v: Volatile) -> impl Iterator<Item = (&String, &Value)> {
+    d.iter()
+        .filter(move |(k, _)| v == Volatile::Counted || !volatile(k))
 }
 
 /// The readback equality (O§6): every key, every value and the order of every list must be
@@ -881,22 +898,19 @@ pub(crate) fn volatile(key: &str) -> bool {
 /// Reals compare by bit pattern, integers by value, dates exactly, and two different value
 /// types never match. Iterative, so a deep value cannot overflow the stack.
 pub(crate) fn same_content(left: &Value, right: &Value) -> bool {
-    let kept = |d: &Dictionary| d.keys().filter(|k| !volatile(k)).count();
+    let kept = |d: &Dictionary| visible(d).count();
     let mut work: Vec<(&Value, &Value)> = vec![(left, right)];
     while let Some(pair) = work.pop() {
         let same = match pair {
             (Value::Dictionary(da), Value::Dictionary(db)) => {
                 kept(da) == kept(db)
-                    && da
-                        .iter()
-                        .filter(|(k, _)| !volatile(k))
-                        .all(|(k, va)| match db.get(k) {
-                            Some(vb) => {
-                                work.push((va, vb));
-                                true
-                            }
-                            _ => false,
-                        })
+                    && visible(da).all(|(k, va)| match db.get(k) {
+                        Some(vb) => {
+                            work.push((va, vb));
+                            true
+                        }
+                        _ => false,
+                    })
             }
             (Value::Array(xa), Value::Array(xb)) => {
                 work.extend(xa.iter().zip(xb));
@@ -981,8 +995,7 @@ impl Fnv128 {
     }
 
     fn open_dict<'a>(&mut self, d: &'a Dictionary, work: &mut Vec<Work<'a>>) {
-        let mut entries: Vec<(&'a String, &'a Value)> =
-            d.iter().filter(|(k, _)| !volatile(k)).collect();
+        let mut entries: Vec<(&'a String, &'a Value)> = visible(d).collect();
         self.tagged(b'D', &(entries.len() as u64).to_be_bytes());
         entries.sort_by(|a, b| a.0.cmp(b.0));
         for (k, v) in entries.into_iter().rev() {

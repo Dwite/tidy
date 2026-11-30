@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1d84a1b91ab0ce3af643e78607909810b6c87d842ead46c3678bfddfc2d55707 # shrinks to (target, dropped) = (Spec { dock: [], pages: [[App("n1"), Widget { name: "n2", size: "small", unique: Some("u2"), selected: None }, Widget { name: "n3", size: "small", unique: Some("u3"), selected: None }]] }, Spec { dock: [], pages: [[App("n1"), Widget { name: "n2", size: "small", unique: None, selected: None }, Widget { name: "n3", size: "small", unique: None, selected: None }]] }), use_dropped = true, junks = [Some(List([Dict([(0, Dict([(18353339017218049810, Str(0))]))])]))], before_junks = [None], strict = false
