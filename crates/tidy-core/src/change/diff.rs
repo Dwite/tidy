@@ -26,6 +26,15 @@ struct FolderInfo {
     name: FolderName,
     /// Ids per folder page, in order.
     pages: Vec<Vec<ItemId>>,
+    rest: RawDict,
+    key_order: Arc<[String]>,
+}
+
+impl FolderInfo {
+    /// Whether the dictionary or its key order differs, apart from the name and the icons.
+    fn edited(&self, other: &Self) -> bool {
+        self.key_order != other.key_order || !same_raw(&self.rest, &other.rest)
+    }
 }
 
 /// Everything `diff` needs to know about one layout, from one pass over its pages.
@@ -127,6 +136,8 @@ impl Index {
             FolderInfo {
                 name: f.name().clone(),
                 pages,
+                rest: f.rest().clone(),
+                key_order: f.key_order.clone(),
             },
         );
     }
@@ -321,6 +332,14 @@ fn item_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
                 (None, None) => true,
                 _ => false,
             };
+        if let ItemId::Folder(key) = id
+            && b.folders[key].edited(&a.folders[key])
+        {
+            out.push(Change::FolderEdited {
+                key: *key,
+                at: ae.place,
+            });
+        }
         if !same_content {
             out.push(Change::Edited {
                 item: id.clone(),
@@ -510,7 +529,7 @@ fn sort_key(
         | Change::FromLibrary { to: p, .. }
         | Change::Removed { from: p, .. }
         | Change::Added { to: p, .. } => placed(*p, 1),
-        Change::Edited { at: p, .. } => placed(*p, 2),
+        Change::Edited { at: p, .. } | Change::FolderEdited { at: p, .. } => placed(*p, 2),
         // A folder comes before the icons that land where it was, or go where it is.
         Change::FolderCreated { at: p, .. } | Change::FolderDissolved { from: p, .. } => {
             placed(*p, 0)

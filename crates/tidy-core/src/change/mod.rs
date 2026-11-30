@@ -18,10 +18,11 @@
 //! Places in a change are indices in the container as it stands in the layout the change names:
 //! `from` is a place in `before`, `to` is a place in `after`.
 //!
-//! An item with one id on both sides and other content is [`Change::Edited`]. Not compared by
-//! `diff`: the keys the phone rewrites on its own (`iconModDate`), a folder's raw dictionary, and
-//! the order of the pages that exist on both sides (edits never reorder pages). [`replay`]
-//! reports a conflict for a part the user changed in those ways too.
+//! An item with one id on both sides and other content is [`Change::Edited`], and a folder with
+//! one key on both sides and another dictionary or key order is [`Change::FolderEdited`]. Not
+//! compared by `diff`: the keys the phone rewrites on its own (`iconModDate`), and the order of
+//! the pages that exist on both sides (edits never reorder pages). [`replay`] reports a conflict
+//! for a part the user changed in those ways too.
 
 mod describe;
 mod diff;
@@ -133,6 +134,10 @@ pub enum Change {
         from: FolderName,
         to: FolderName,
     },
+    /// The folder has the same key on both sides and another dictionary (apart from its name and
+    /// icons) or another key order. No edit op makes one: it comes from a read. `at` is its place
+    /// in `after`.
+    FolderEdited { key: FolderKey, at: Place },
     /// The folder is gone. Its icons are in `Moved` changes.
     FolderDissolved { key: FolderKey, from: Place },
     /// The page count changed. A summary for people. See `PageAdded`.

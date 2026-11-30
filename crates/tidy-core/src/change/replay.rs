@@ -3,24 +3,28 @@
 //! A strict three-way merge of whole parts of the layout. `base` is the read the draft started
 //! from, `draft` is that read with the user's edits, and `fresh` is a new read of the phone. The
 //! parts are the dock, each page by its key (tiles, pins and lock), each folder by its key (name,
-//! dictionary and pages), and the page list (which pages there are, in which order).
+//! dictionary, key order and pages), and the page list (which pages there are, in which order).
+//! The dock and a page hold each of their folders whole, not by key: a read can give a folder the
+//! phone made again under the same name the old folder's key.
 //!
 //! A part is user-changed when the draft's version differs from the base's, and phone-changed
 //! when the fresh version does. Versions compare exactly: item ids, kinds and dictionaries,
-//! except the keys the phone rewrites on its own ([`VOLATILE`]). A part one side does not have
-//! is a version too, so a page the phone removed is phone-changed. A folder whose key the re-read
-//! kept for other icons differs in its pages, so it is phone-changed as well.
+//! except the keys the phone rewrites on its own ([`VOLATILE`](super::VOLATILE)). A part one
+//! side does not have is a version too, so a page the phone removed is phone-changed. A change
+//! inside a folder changes the folder and the dock or page that holds it.
 //!
 //! The result takes each part whole: the draft's version when only the user changed it, the
 //! fresh version otherwise. A user-changed part is a conflict, and so comes from `fresh`, when:
 //!
-//! - the phone changed it too, or a folder it carries. A part carries a folder that the user
-//!   moved into it or out of it: the move takes the folder's icons along;
+//! - the phone changed it too, even to the same version, or a folder it carries. A part carries
+//!   a folder that the user moved into it or out of it: the move takes the folder's icons along;
 //! - it is a page locked in `fresh`, or a folder on such a page: a locked page stays as the phone
 //!   has it;
 //! - the phone changed anything, and the part, or a folder it carries, holds an item the merge
 //!   cannot tell apart from another one (its identity shows more than once in a read, or it has
-//!   no display id): a re-read may number such copies differently.
+//!   no display id): a re-read may number such copies differently;
+//! - it is a folder whose dock or page, in any of the three layouts, is a conflict, or the dock
+//!   or a page that holds such a folder: a part and the folders it holds come from one side.
 //!
 //! A move between parts changes both parts.
 //!
@@ -32,19 +36,21 @@
 //! A conflicting part is left as the phone has it, and the rest is kept, when these checks still
 //! hold. Otherwise no edit is kept.
 //!
-//! Every user-changed part that the result does not have as the draft has it gives a conflict:
-//! each change of `diff(base, draft)` that touches it, so the app can show the change, or the
-//! part itself when no change does. A false conflict is the cost of this design: an edit next to
-//! any phone change on the same page is not kept. A silently wrong layout is never the result.
+//! Every user-changed part that is a conflict, or that the result does not have as the draft has
+//! it, gives a conflict: each change of `diff(base, draft)` that touches it, so the app can show
+//! the change, or the part itself when no change does. A change inside a folder touches the dock
+//! or page that holds the folder too. A false conflict is the cost of this design: an edit next to
+//! any phone change on the same page, or inside a folder on it, is not kept. A silently wrong
+//! layout is never the result.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::iter;
 use std::sync::Arc;
 
-use super::{Change, ChangeSet, ItemKind, VOLATILE, diff, same_raw};
+use super::{Change, ChangeSet, ItemKind, diff, same_raw};
 use crate::edit::{Container, EditError};
 use crate::id::{FolderKey, ItemId, PageKey};
-use crate::item::{DockTile, Folder, Icon, Tile};
+use crate::item::{DockTile, Folder, Icon, Tile, anon_hash};
 use crate::layout::{Grid, Layout, Page};
 use crate::raw::RawDict;
 
@@ -85,6 +91,7 @@ impl Part {
                 vec![Part::Folder(*key), Part::of(at.container)]
             }
             Change::FolderRenamed { key, .. } => vec![Part::Folder(*key)],
+            Change::FolderEdited { key, at } => vec![Part::Folder(*key), Part::of(at.container)],
             Change::FolderDissolved { key, from } => {
                 vec![Part::Folder(*key), Part::of(from.container)]
             }
@@ -155,21 +162,22 @@ pub fn replay(base: &Layout, draft: &Layout, fresh: &Layout) -> Result<Replayed,
         });
     }
     let edits = diff(base, draft);
+    let phone = changed(&all, &b, &f);
+    let held = [holders(&b), holders(&d), holders(&f)];
+    let merge = Merge {
+        edits: &edits,
+        user: &user,
+        phone: &phone,
+        held: &held,
+        draft: &d,
+    };
     if !same_grid(draft.grid(), fresh.grid()) {
         return Ok(Replayed {
-            conflicts: report(
-                &edits,
-                &user,
-                &d,
-                &f,
-                &BTreeMap::new(),
-                Some(&ConflictReason::GridChanged),
-            ),
+            conflicts: merge.report(&f, &BTreeMap::new(), Some(&ConflictReason::GridChanged)),
             layout: fresh.clone(),
         });
     }
-    let phone = changed(&all, &b, &f);
-    let conflicted = conflicted(&user, &phone, [&b, &d, &f], [base, draft, fresh]);
+    let conflicted = conflicted(&user, &phone, &held, [&b, &d, &f], [base, draft, fresh]);
 
     let chosen: HashMap<Part, View<'_>> = all
         .iter()
@@ -183,25 +191,19 @@ pub fn replay(base: &Layout, draft: &Layout, fresh: &Layout) -> Result<Replayed,
         && sound(&layout, &chosen, &all, [base, draft, fresh])
     {
         return Ok(Replayed {
-            conflicts: report(&edits, &user, &d, &parts(&layout), &conflicted, None),
+            conflicts: merge.report(&parts(&layout), &conflicted, None),
             layout,
         });
     }
     Ok(Replayed {
-        conflicts: report(
-            &edits,
-            &user,
-            &d,
-            &f,
-            &conflicted,
-            Some(&ConflictReason::Unmergeable),
-        ),
+        conflicts: merge.report(&f, &conflicted, Some(&ConflictReason::Unmergeable)),
         layout: fresh.clone(),
     })
 }
 
 /// The conflicts when no edit is kept for `reason`: every change of `diff(base, draft)`, and
-/// each user-changed part that `fresh` does not have as the draft has it and no change names.
+/// each user-changed part that the phone changed too, or that `fresh` does not have as the
+/// draft has it, and that no change names.
 pub(crate) fn refused(
     base: &Layout,
     draft: &Layout,
@@ -209,29 +211,29 @@ pub(crate) fn refused(
     reason: &ConflictReason,
 ) -> Vec<Conflict> {
     let (b, d, f) = (parts(base), parts(draft), parts(fresh));
-    let all: BTreeSet<Part> = b.keys().chain(d.keys()).copied().collect();
-    let user = changed(&all, &b, &d);
-    report(
-        &diff(base, draft),
-        &user,
-        &d,
-        &f,
-        &BTreeMap::new(),
-        Some(reason),
-    )
+    let all: BTreeSet<Part> = b.keys().chain(d.keys()).chain(f.keys()).copied().collect();
+    Merge {
+        edits: &diff(base, draft),
+        user: &changed(&all, &b, &d),
+        phone: &changed(&all, &b, &f),
+        held: &[holders(&b), holders(&d), holders(&f)],
+        draft: &d,
+    }
+    .report(&f, &BTreeMap::new(), Some(reason))
 }
 
 /// The user-changed parts that must come from `fresh`, each with its reason (see the module
 /// docs). The first rule that holds gives the reason: a locked page, then a phone change, then
-/// an item the merge cannot tell apart.
+/// an item the merge cannot tell apart. A part tied to a conflict through a folder it holds, or
+/// through the part that holds it, takes that conflict's reason.
 fn conflicted(
     user: &BTreeSet<Part>,
     phone: &BTreeSet<Part>,
+    held: &[BTreeMap<FolderKey, Part>; 3],
     sides: [&Parts<'_>; 3],
     layouts: [&Layout; 3],
 ) -> BTreeMap<Part, ConflictReason> {
-    let [b, d, _] = sides;
-    let (was, now) = (holders(b), holders(d));
+    let [was, now, _] = held;
     let carried: Vec<(FolderKey, [Part; 2])> = now
         .iter()
         .filter_map(|(k, to)| {
@@ -278,7 +280,37 @@ fn conflicted(
             out.insert(*p, r);
         }
     }
+    tie(&mut out, user, held);
     out
+}
+
+/// Spread each conflict to the user-changed parts tied to it, until none is left: a folder and
+/// the dock or page that holds it in `base`, `draft` or `fresh`. The result takes a part and the
+/// folders it holds from one side, so a conflict in one is a conflict in the other.
+fn tie(
+    out: &mut BTreeMap<Part, ConflictReason>,
+    user: &BTreeSet<Part>,
+    held: &[BTreeMap<FolderKey, Part>; 3],
+) {
+    let mut todo: Vec<Part> = out.keys().copied().collect();
+    while let Some(p) = todo.pop() {
+        let tied: Vec<Part> = match p {
+            Part::Folder(k) => held.iter().filter_map(|h| h.get(&k)).copied().collect(),
+            Part::Dock | Part::Page(_) => held
+                .iter()
+                .flat_map(|h| h.iter().filter(|(_, at)| **at == p))
+                .map(|(k, _)| Part::Folder(*k))
+                .collect(),
+            Part::Pages => Vec::new(),
+        };
+        for q in tied {
+            if user.contains(&q) && !out.contains_key(&q) {
+                let reason = out[&p].clone();
+                out.insert(q, reason);
+                todo.push(q);
+            }
+        }
+    }
 }
 
 /// The part that holds each folder: the dock or a page.
@@ -318,48 +350,76 @@ fn locked_in(l: &Layout) -> HashMap<Part, PageKey> {
     out
 }
 
-/// The conflicts of a merge whose layout has the parts `result`. A change of `diff(base, draft)`
-/// is lost when it touches a part in `conflicted`, or always when `rest` is set (no edit kept).
-/// A user-changed part that `result` does not have as the draft has it, and that no lost change
-/// touches, is lost as a part.
-fn report(
-    edits: &ChangeSet,
-    user: &BTreeSet<Part>,
-    draft: &Parts<'_>,
-    result: &Parts<'_>,
-    conflicted: &BTreeMap<Part, ConflictReason>,
-    rest: Option<&ConflictReason>,
-) -> Vec<Conflict> {
-    let mut out: Vec<Conflict> = edits
-        .iter()
-        .filter_map(|c| {
-            let reason = Part::touched_by(c)
-                .iter()
-                .find_map(|p| conflicted.get(p))
-                .or(rest)?;
-            Some(Conflict {
+/// What the conflict report needs to know about a merge.
+struct Merge<'m, 'a> {
+    edits: &'m ChangeSet,
+    user: &'m BTreeSet<Part>,
+    phone: &'m BTreeSet<Part>,
+    /// The part that holds each folder in `base`, `draft` and `fresh`.
+    held: &'m [BTreeMap<FolderKey, Part>; 3],
+    draft: &'m Parts<'a>,
+}
+
+impl Merge<'_, '_> {
+    /// The parts a change of `diff(base, draft)` changes: the ones it names, and the dock or
+    /// page that holds a folder it names, in `base` or in `draft`.
+    fn touched(&self, c: &Change) -> Vec<Part> {
+        let mut out = Part::touched_by(c);
+        let holders: Vec<Part> = out
+            .iter()
+            .filter_map(|p| match p {
+                Part::Folder(k) => Some(*k),
+                _ => None,
+            })
+            .flat_map(|k| {
+                self.held[..2]
+                    .iter()
+                    .filter_map(move |h| h.get(&k).copied())
+            })
+            .collect();
+        out.extend(holders);
+        out
+    }
+
+    /// The conflicts of a merge whose layout has the parts `result`. A change of
+    /// `diff(base, draft)` is lost when it touches a part in `conflicted`, or always when `rest`
+    /// is set (no edit kept). A user-changed part that is in `conflicted`, or that the phone
+    /// changed too, or that `result` does not have as the draft has it, and that no lost change
+    /// touches, is lost as a part.
+    fn report(
+        &self,
+        result: &Parts<'_>,
+        conflicted: &BTreeMap<Part, ConflictReason>,
+        rest: Option<&ConflictReason>,
+    ) -> Vec<Conflict> {
+        let mut out: Vec<Conflict> = Vec::new();
+        let mut named: BTreeSet<Part> = BTreeSet::new();
+        for c in self.edits {
+            let touched = self.touched(c);
+            let Some(reason) = touched.iter().find_map(|p| conflicted.get(p)).or(rest) else {
+                continue;
+            };
+            named.extend(touched);
+            out.push(Conflict {
                 lost: Lost::Change(c.clone()),
                 reason: reason.clone(),
-            })
-        })
-        .collect();
-    for p in user {
-        if same(result.get(p).copied(), draft.get(p).copied()) {
-            continue;
+            });
         }
-        let named = out.iter().any(|c| match &c.lost {
-            Lost::Change(ch) => Part::touched_by(ch).contains(p),
-            Lost::Part(_) => false,
-        });
-        if !named {
+        for p in self.user {
+            let both = self.phone.contains(p) || conflicted.contains_key(p);
+            if named.contains(p)
+                || (!both && same(result.get(p).copied(), self.draft.get(p).copied()))
+            {
+                continue;
+            }
             let reason = conflicted.get(p).or(rest).cloned();
             out.push(Conflict {
                 lost: Lost::Part(*p),
                 reason: reason.unwrap_or(ConflictReason::Unmergeable),
             });
         }
+        out
     }
-    out
 }
 
 fn same_grid(a: &Grid, b: &Grid) -> bool {
@@ -423,8 +483,8 @@ fn changed(all: &BTreeSet<Part>, from: &Parts<'_>, to: &Parts<'_>) -> BTreeSet<P
         .collect()
 }
 
-/// An item as a part holds it. A folder in the dock or on a page is only its key: its icons and
-/// name are the folder's own part.
+/// An item as a part holds it. A folder in the dock or on a page is the whole folder: a read
+/// can give the old key to a folder the phone made again.
 struct Entry<'a> {
     id: ItemId,
     kind: ItemKind,
@@ -433,7 +493,7 @@ struct Entry<'a> {
 
 enum Body<'a> {
     Item(&'a RawDict),
-    Folder(FolderKey),
+    Folder(&'a Folder),
 }
 
 impl<'a> Entry<'a> {
@@ -442,7 +502,7 @@ impl<'a> Entry<'a> {
             Tile::Icon(i) => Body::Item(i.raw()),
             Tile::Widget(w) => Body::Item(w.raw()),
             Tile::Opaque(o) => Body::Item(o.raw()),
-            Tile::Folder(f) => Body::Folder(f.key()),
+            Tile::Folder(f) => Body::Folder(f),
         };
         Self {
             id: t.id(),
@@ -457,7 +517,7 @@ impl<'a> Entry<'a> {
             DockTile::Folder(f) => Self {
                 id: f.id(),
                 kind: ItemKind::Folder,
-                body: Body::Folder(f.key()),
+                body: Body::Folder(f),
             },
         }
     }
@@ -475,7 +535,7 @@ impl<'a> Entry<'a> {
             && self.kind == o.kind
             && match (&self.body, &o.body) {
                 (Body::Item(a), Body::Item(b)) => same_raw(a, b),
-                (Body::Folder(a), Body::Folder(b)) => a == b,
+                (Body::Folder(a), Body::Folder(b)) => a.key() == b.key() && same_folder(a, b),
                 _ => false,
             }
     }
@@ -513,22 +573,27 @@ fn same(a: Option<View<'_>>, b: Option<View<'_>>) -> bool {
                     y.tiles().iter().map(Entry::tile),
                 )
         }
-        (Some(View::Folder(x)), Some(View::Folder(y))) => {
-            x.name() == y.name()
-                && x.key_order() == y.key_order()
-                && same_raw(x.rest(), y.rest())
-                && x.pages().len() == y.pages().len()
-                && x.pages().iter().zip(y.pages()).all(|(p, q)| {
-                    same_entries(p.icons().map(Entry::icon), q.icons().map(Entry::icon))
-                })
-        }
+        (Some(View::Folder(x)), Some(View::Folder(y))) => same_folder(x, y),
         _ => false,
     }
 }
 
+/// Whether two versions of one folder are the same: name, dictionary, key order and pages.
+fn same_folder(x: &Folder, y: &Folder) -> bool {
+    x.name() == y.name()
+        && x.key_order() == y.key_order()
+        && same_raw(x.rest(), y.rest())
+        && x.pages().len() == y.pages().len()
+        && x.pages()
+            .iter()
+            .zip(y.pages())
+            .all(|(p, q)| same_entries(p.icons().map(Entry::icon), q.icons().map(Entry::icon)))
+}
+
 impl View<'_> {
     /// Whether the part itself holds an item with one of `ids` or an anonymous id. A folder in
-    /// the dock or on a page counts as its key, not as its icons.
+    /// the dock or on a page counts as its key, not as its icons: the folder's own part holds
+    /// them, and a conflict there is one for its dock or page too.
     fn holds_any(&self, ids: &BTreeSet<Ident>) -> bool {
         let hit = |e: &Entry<'_>| matches!(e.id, ItemId::Anon(_)) || ids.contains(&ident(e));
         match self {
@@ -554,7 +619,7 @@ enum Ident {
 fn ident(e: &Entry<'_>) -> Ident {
     let raw = match e.body {
         Body::Item(raw) => raw,
-        Body::Folder(k) => return Ident::Folder(k),
+        Body::Folder(f) => return Ident::Folder(f.key()),
     };
     let shown = match e.kind {
         ItemKind::App | ItemKind::WebClip | ItemKind::WebApp | ItemKind::OtherIcon => raw
@@ -564,7 +629,7 @@ fn ident(e: &Entry<'_>) -> Ident {
     };
     match shown {
         Some(s) => Ident::Shown(e.kind, Arc::from(s)),
-        None => Ident::Content(e.kind, raw.without_keys(VOLATILE).content_hash()),
+        None => Ident::Content(e.kind, anon_hash(raw)),
     }
 }
 

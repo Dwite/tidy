@@ -523,7 +523,13 @@ pub(crate) fn widget_display_id(raw: &RawDict) -> Option<DisplayId> {
 
 /// The id of an item with no usable display id. Occurrence 0. Decode fixes the occurrence.
 pub(crate) fn anon_id(raw: &RawDict) -> ItemId {
-    ItemId::Anon(AnonId::from_hash(raw.content_hash(), 0))
+    ItemId::Anon(AnonId::from_hash(anon_hash(raw), 0))
+}
+
+/// The content hash an anonymous id comes from. It leaves out the keys the phone rewrites on
+/// its own ([`VOLATILE`](crate::change::VOLATILE)), so such a rewrite keeps the id.
+pub(crate) fn anon_hash(raw: &RawDict) -> u128 {
+    raw.without_keys(crate::change::VOLATILE).content_hash()
 }
 
 #[cfg(test)]

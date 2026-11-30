@@ -16,8 +16,8 @@ use plist::{Dictionary, Value};
 
 use crate::id::{AnonId, DisplayId, FolderKey, ItemId, KeyAlloc, KeysExhausted, PageKey};
 use crate::item::{
-    Class, DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Tile, Widget, anon_id,
-    classify, icon_display_id, widget_display_id,
+    Class, DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Tile, Widget,
+    anon_hash, anon_id, classify, icon_display_id, widget_display_id,
 };
 use crate::keys::{Score, unambiguous_matches};
 use crate::layout::{Grid, Layout, MAX_PLACES, Page, PageLock, Pins, ReadOnly};
@@ -400,7 +400,7 @@ fn dedupe_ids(dock: &mut [DockTile], pages: &mut [DraftPage<'_>], notes: &mut Ve
                 if reported.insert(d.clone()) {
                     notes.push(DecodeNote::DuplicateId(d.clone()));
                 }
-                AnonId::from_hash(raw.content_hash(), 0).base()
+                AnonId::from_hash(anon_hash(raw), 0).base()
             }
             ItemId::Anon(a) => a.base(),
             _ => return,

@@ -35,7 +35,8 @@ pub struct Names {
     folders: HashMap<FolderKey, String>,
     before: HashMap<PageKey, usize>,
     after: HashMap<PageKey, usize>,
-    cols: u8,
+    /// Grid columns of `before` and of `after`.
+    cols: [u8; 2],
 }
 
 impl Names {
@@ -43,7 +44,7 @@ impl Names {
     /// `to` place by `after`.
     pub fn for_layouts(before: &Layout, after: &Layout) -> Self {
         let mut n = Self {
-            cols: after.grid().cols,
+            cols: [before.grid().cols, after.grid().cols],
             ..Self::default()
         };
         for (l, pages) in [(before, &mut n.before), (after, &mut n.after)] {
@@ -147,9 +148,10 @@ impl Names {
         }
     }
 
-    /// `row 2, column 3 of page 1`. A cell counts from 0 along the rows.
+    /// `row 2, column 3 of page 1`. A cell counts from 0 along the rows of the grid of `after`
+    /// or of `before`.
     fn cell(&self, cell: crate::id::Cell, page: PageKey, after: bool) -> String {
-        let cols = u32::from(self.cols.max(1));
+        let cols = u32::from(self.cols[usize::from(after)].max(1));
         let n = u32::from(cell.get());
         format!(
             "row {}, column {} of {}",
@@ -314,6 +316,11 @@ impl Change {
             Change::FolderCreated { key: _, name, at } => format!(
                 "Create folder {} at {}",
                 name_text(name),
+                names.place(*at, true)
+            ),
+            Change::FolderEdited { key, at } => format!(
+                "Change data tidy does not show of folder {} at {}",
+                names.folder(*key),
                 names.place(*at, true)
             ),
             Change::FolderRenamed { from, to, .. } => {

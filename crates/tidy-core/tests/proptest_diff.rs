@@ -10,16 +10,21 @@
 //! deletions, moves, copies, folders dissolved and made again under the same name, an app
 //! replaced by a web clip with its display id, web clips without a display id, renames, pages
 //! added and removed, a folder's icons replaced under the same key, a page locked by an item tidy
-//! does not model, and an item given another field). The user edits include an app put back
-//! with its id and other data. Pins come only from the draft: a read never holds pins (P18).
+//! does not model, the page of a folder locked, an item given another field, a folder given a
+//! field or another key order, and two pages swapped). The user edits include an app put back
+//! with its id and other data, a folder moved on its page, and an item put next to a folder.
+//! Pins come only from the draft: a read never holds pins (P18). A third property makes the
+//! draft a read too, with the phone edits as the user's, so a draft can hold what no edit op
+//! makes; there the phone often makes the user's edits again.
 //!
 //! The oracle works from the three layouts alone, never from the replay code or the fields of a
 //! change. It splits each layout into parts (the page list, the dock, each page, each folder) and
 //! calls a part user-changed when `draft` differs from `base` there, phone-changed when `fresh`
-//! does. Replay either reports conflicts, or returns a layout whose every part is the draft's
+//! does. The dock and a page hold their folders whole: name, dictionary, key order and pages. Replay either reports conflicts, or returns a layout whose every part is the draft's
 //! version when only the user changed it and the fresh version otherwise. With conflicts, a part
-//! is still one of those two versions. Every user-changed part the result does not have as the
-//! draft has it is named by a conflict, and so is every change that touches such a part. A folder
+//! is still one of those two versions. Every part both sides changed, and every user-changed
+//! part the result does not have as the draft has it, is named by a conflict, and so is every
+//! change that touches such a part. A change inside a folder touches the folder's dock or page. A folder
 //! the user moved is where the draft has it only if the phone did not change it. Every page
 //! locked in `fresh` is in the result as `fresh` has it. Unless the result is `fresh` itself (no
 //! edit kept), its item identities are those of `fresh` plus what the user added and minus what
@@ -155,6 +160,17 @@ enum Op {
     Reinsert {
         item: usize,
     },
+    /// A folder moves inside the dock or the page that holds it.
+    NudgeFolder {
+        folder: usize,
+        index: u8,
+    },
+    /// An item goes next to a folder, before or after it.
+    BesideFolder {
+        item: usize,
+        folder: usize,
+        after: bool,
+    },
 }
 
 fn arb_index() -> impl Strategy<Value = u8> {
@@ -175,7 +191,9 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => n.clone().prop_map(|folder| Op::Dissolve { folder }),
         3 => (n.clone(), 0u8..32).prop_map(|(item, cell)| Op::Pin { item, cell }),
         1 => n.clone().prop_map(|item| Op::Unpin { item }),
-        2 => n.prop_map(|item| Op::Reinsert { item }),
+        2 => n.clone().prop_map(|item| Op::Reinsert { item }),
+        2 => (n.clone(), arb_index()).prop_map(|(folder, index)| Op::NudgeFolder { folder, index }),
+        2 => (n.clone(), n, any::<bool>()).prop_map(|(item, folder, after)| Op::BesideFolder { item, folder, after }),
     ]
 }
 
@@ -267,6 +285,23 @@ enum PhoneEdit {
     Flag {
         item: usize,
     },
+    /// The page that holds a folder locks.
+    LockFolderPage {
+        folder: usize,
+        index: usize,
+    },
+    /// A folder's dictionary gets a field tidy keeps and does not show.
+    FolderField {
+        folder: usize,
+    },
+    /// A folder's dictionary keys come in the reverse order.
+    FolderKeyOrder {
+        folder: usize,
+    },
+    /// Two pages next to each other change places.
+    SwapPages {
+        page: usize,
+    },
 }
 
 fn arb_phone_edit() -> impl Strategy<Value = PhoneEdit> {
@@ -289,7 +324,11 @@ fn arb_phone_edit() -> impl Strategy<Value = PhoneEdit> {
         1 => n.clone().prop_map(|page| PhoneEdit::RemovePage { page }),
         2 => n.clone().prop_map(|folder| PhoneEdit::RefillFolder { folder }),
         1 => (n.clone(), 0usize..12).prop_map(|(page, index)| PhoneEdit::Lock { page, index }),
-        2 => n.prop_map(|item| PhoneEdit::Flag { item }),
+        2 => n.clone().prop_map(|item| PhoneEdit::Flag { item }),
+        1 => (n.clone(), 0usize..12).prop_map(|(folder, index)| PhoneEdit::LockFolderPage { folder, index }),
+        1 => n.clone().prop_map(|folder| PhoneEdit::FolderField { folder }),
+        1 => n.clone().prop_map(|folder| PhoneEdit::FolderKeyOrder { folder }),
+        1 => n.prop_map(|page| PhoneEdit::SwapPages { page }),
     ]
 }
 
@@ -631,6 +670,55 @@ fn phone(v: &Value, edits: &[PhoneEdit]) -> RawReply {
                     l.insert((*index).min(l.len()), Value::Dictionary(d));
                 }
             }
+            PhoneEdit::LockFolderPage { folder, index } => {
+                let on_pages: Vec<(ListPath, usize)> =
+                    matching(&v, all, |d| d.contains_key("iconLists"))
+                        .into_iter()
+                        .filter(|((t, inner), _)| *t > 0 && inner.is_none())
+                        .collect();
+                if let Some((path, _)) = pick(&on_pages, *folder) {
+                    fresh += 1;
+                    let mut d = plist::Dictionary::new();
+                    d.insert(
+                        "elementType".to_owned(),
+                        Value::String("appPredictions".to_owned()),
+                    );
+                    d.insert(
+                        "displayIdentifier".to_owned(),
+                        Value::String(format!("com.example.lock{fresh}")),
+                    );
+                    let l = list_mut(&mut v, path).unwrap();
+                    l.insert((*index).min(l.len()), Value::Dictionary(d));
+                }
+            }
+            PhoneEdit::FolderField { folder } => {
+                let fs = matching(&v, all, |d| d.contains_key("iconLists"));
+                if let Some((path, i)) = pick(&fs, *folder) {
+                    let d = list_mut(&mut v, path).unwrap()[i]
+                        .as_dictionary_mut()
+                        .unwrap();
+                    d.insert("tidyExtra".to_owned(), Value::Boolean(true));
+                }
+            }
+            PhoneEdit::FolderKeyOrder { folder } => {
+                let fs = matching(&v, all, |d| d.contains_key("iconLists"));
+                if let Some((path, i)) = pick(&fs, *folder) {
+                    let d = list_mut(&mut v, path).unwrap()[i]
+                        .as_dictionary_mut()
+                        .unwrap();
+                    let mut keys: Vec<(String, Value)> =
+                        d.iter().map(|(k, x)| (k.clone(), x.clone())).collect();
+                    keys.reverse();
+                    *d = keys.into_iter().collect();
+                }
+            }
+            PhoneEdit::SwapPages { page } => {
+                let top = v.as_array_mut().unwrap();
+                if top.len() > 2 {
+                    let at = 1 + page % (top.len() - 2);
+                    top.swap(at, at + 1);
+                }
+            }
             PhoneEdit::Flag { item } => {
                 let plain = matching(&v, all, |d| !d.contains_key("iconLists"));
                 if let Some((path, i)) = pick(&plain, *item) {
@@ -771,6 +859,36 @@ fn run(s: &mut Session, library: &mut Vec<Icon>, ops: &[Op]) {
             Op::Unpin { item } => {
                 if let Some(id) = pick(&ids, *item) {
                     let _ = s.unpin(&id);
+                }
+            }
+            Op::NudgeFolder { folder, index } => {
+                if let Some(f) = pick(&fs, *folder)
+                    && let Some(at) = places(&before).get(&f.id()).copied()
+                {
+                    let _ = s.move_item(
+                        &f.id(),
+                        Place {
+                            container: at.container,
+                            index: usize::from(*index),
+                        },
+                    );
+                }
+            }
+            Op::BesideFolder {
+                item,
+                folder,
+                after,
+            } => {
+                if let (Some(id), Some(f)) = (pick(&ids, *item), pick(&fs, *folder))
+                    && let Some(at) = places(&before).get(&f.id()).copied()
+                {
+                    let _ = s.move_item(
+                        &id,
+                        Place {
+                            container: at.container,
+                            index: at.index + usize::from(*after),
+                        },
+                    );
                 }
             }
             Op::Reinsert { item } => {
@@ -948,16 +1066,41 @@ enum Part {
     Folder(FolderKey),
 }
 
-/// An item as its part holds it. A folder in the dock or on a page is its key only.
+/// A folder's version: key, name, dictionary, key order and pages.
+#[derive(Clone, Debug, PartialEq)]
+struct FolderVersion {
+    key: FolderKey,
+    name: FolderName,
+    rest: RawDict,
+    key_order: Vec<String>,
+    pages: Vec<Vec<Icon>>,
+}
+
+fn folder_version(f: &Folder) -> FolderVersion {
+    FolderVersion {
+        key: f.key(),
+        name: f.name().clone(),
+        rest: f.rest().clone(),
+        key_order: f.key_order().to_vec(),
+        pages: f
+            .pages()
+            .iter()
+            .map(|p| p.icons().cloned().collect())
+            .collect(),
+    }
+}
+
+/// An item as its part holds it. A folder in the dock or on a page is the whole folder: a read
+/// can give the old key to a folder the phone made again.
 #[derive(Clone, Debug, PartialEq)]
 enum Item {
     Tile(Tile),
-    Folder(FolderKey),
+    Folder(FolderVersion),
 }
 
 fn item(t: &Tile) -> Item {
     match t {
-        Tile::Folder(f) => Item::Folder(f.key()),
+        Tile::Folder(f) => Item::Folder(folder_version(f)),
         other => Item::Tile(other.clone()),
     }
 }
@@ -972,11 +1115,7 @@ enum Version {
         pins: Vec<(ItemId, Cell)>,
         lock: Option<PageLock>,
     },
-    Folder {
-        name: FolderName,
-        rest: RawDict,
-        pages: Vec<Vec<Icon>>,
-    },
+    Folder(FolderVersion),
 }
 
 fn versions(l: &Layout) -> BTreeMap<Part, Version> {
@@ -990,7 +1129,7 @@ fn versions(l: &Layout) -> BTreeMap<Part, Version> {
         .iter()
         .map(|t| match t {
             DockTile::Icon(i) => Item::Tile(Tile::Icon(i.clone())),
-            DockTile::Folder(f) => Item::Folder(f.key()),
+            DockTile::Folder(f) => Item::Folder(folder_version(f)),
         })
         .collect();
     out.insert(Part::Dock, Version::Dock(dock));
@@ -1007,28 +1146,29 @@ fn versions(l: &Layout) -> BTreeMap<Part, Version> {
         );
     }
     for f in folders(l) {
-        out.insert(
-            Part::Folder(f.key()),
-            Version::Folder {
-                name: f.name().clone(),
-                rest: f.rest().clone(),
-                pages: f
-                    .pages()
-                    .iter()
-                    .map(|p| p.icons().cloned().collect())
-                    .collect(),
-            },
-        );
+        out.insert(Part::Folder(f.key()), Version::Folder(folder_version(f)));
     }
     out
 }
 
 /// What a person sees an item as: its kind and display id, or its kind and whole dictionary
-/// when it has no display id. A folder is its key.
+/// (less `iconModDate`) when it has no display id. A folder is its key. The variants keep a
+/// display id apart from a dictionary that reads the same.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Who {
-    Item(ItemKind, String),
+    Shown(ItemKind, String),
+    Content(ItemKind, String),
     Folder(FolderKey),
+}
+
+fn who_raw(kind: ItemKind, raw: &RawDict, shown: Option<&str>) -> Who {
+    match shown {
+        Some(s) => Who::Shown(kind, s.to_owned()),
+        None => Who::Content(
+            kind,
+            format!("{:?}", raw.without_keys(&["iconModDate"]).as_dictionary()),
+        ),
+    }
 }
 
 fn who_icon(i: &Icon) -> Who {
@@ -1036,10 +1176,7 @@ fn who_icon(i: &Icon) -> Who {
     let shown = raw
         .get_str("displayIdentifier")
         .or_else(|| raw.get_str("bundleIdentifier"));
-    Who::Item(
-        ItemKind::of(&Tile::Icon(i.clone())),
-        shown.map_or_else(|| format!("{:?}", raw.as_dictionary()), str::to_owned),
-    )
+    who_raw(ItemKind::of(&Tile::Icon(i.clone())), raw, shown)
 }
 
 fn who(t: &Tile) -> Who {
@@ -1049,11 +1186,7 @@ fn who(t: &Tile) -> Who {
         Tile::Widget(w) => w.raw(),
         Tile::Opaque(o) => o.raw(),
     };
-    Who::Item(
-        ItemKind::of(t),
-        raw.get_str("displayIdentifier")
-            .map_or_else(|| format!("{:?}", raw.as_dictionary()), str::to_owned),
-    )
+    who_raw(ItemKind::of(t), raw, raw.get_str("displayIdentifier"))
 }
 
 fn census(l: &Layout) -> BTreeMap<Who, i64> {
@@ -1077,9 +1210,24 @@ fn census(l: &Layout) -> BTreeMap<Who, i64> {
     out
 }
 
-/// The parts a change names by its places and keys. Only to check that a part the result does
-/// not take from the draft is named by a conflict.
-fn named(c: &Change) -> Vec<Part> {
+/// The parts a change names by its places and keys, and the dock or page that holds a folder
+/// it names in `base` or `draft` (`held`): a page holds its folders whole. Only to check that a
+/// part the result does not take from the draft is named by a conflict.
+fn named(c: &Change, held: &[BTreeMap<FolderKey, Part>; 2]) -> Vec<Part> {
+    let mut out = named_here(c);
+    let holders: Vec<Part> = out
+        .iter()
+        .filter_map(|p| match p {
+            Part::Folder(k) => Some(held.iter().filter_map(|h| h.get(k).copied())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    out.extend(holders);
+    out
+}
+
+fn named_here(c: &Change) -> Vec<Part> {
     let of = |c: Container| match c {
         Container::Dock => Part::Dock,
         Container::Page(k) => Part::Page(k),
@@ -1091,7 +1239,9 @@ fn named(c: &Change) -> Vec<Part> {
         Change::Reordered { within, .. } => vec![of(*within)],
         Change::ToLibrary { from, .. } | Change::Removed { from, .. } => vec![of(from.container)],
         Change::FromLibrary { to, .. } | Change::Added { to, .. } => vec![of(to.container)],
-        Change::FolderCreated { key, at, .. } => vec![Part::Folder(*key), of(at.container)],
+        Change::FolderCreated { key, at, .. } | Change::FolderEdited { key, at } => {
+            vec![Part::Folder(*key), of(at.container)]
+        }
         Change::FolderRenamed { key, .. } => vec![Part::Folder(*key)],
         Change::FolderDissolved { key, from } => vec![Part::Folder(*key), of(from.container)],
         Change::PageCount { .. } => vec![Part::Pages],
@@ -1101,9 +1251,9 @@ fn named(c: &Change) -> Vec<Part> {
 }
 
 /// The parts a conflict names.
-fn lost_parts(l: &Lost) -> Vec<Part> {
+fn lost_parts(l: &Lost, held: &[BTreeMap<FolderKey, Part>; 2]) -> Vec<Part> {
     match l {
-        Lost::Change(c) => named(c),
+        Lost::Change(c) => named(c, held),
         Lost::Part(p) => vec![match *p {
             tidy_core::Part::Pages => Part::Pages,
             tidy_core::Part::Dock => Part::Dock,
@@ -1145,6 +1295,7 @@ fn grid_numbers(g: &Grid) -> (u8, u8, u8, u8, u8) {
 /// each. Returns the parts they name.
 fn check_conflict_list(
     edits: &tidy_core::ChangeSet,
+    held: &[BTreeMap<FolderKey, Part>; 2],
     r: &Replayed,
     text: &str,
 ) -> Result<BTreeSet<Part>, TestCaseError> {
@@ -1164,14 +1315,14 @@ fn check_conflict_list(
                 at += found.unwrap() + 1;
             }
             Lost::Part(_) => {
-                let p = lost_parts(&c.lost)[0];
+                let p = lost_parts(&c.lost, held)[0];
                 prop_assert!(lost.insert(p), "{:?} twice\n{}", p, text);
             }
         }
     }
     Ok(r.conflicts
         .iter()
-        .flat_map(|c| lost_parts(&c.lost))
+        .flat_map(|c| lost_parts(&c.lost, held))
         .collect())
 }
 
@@ -1247,7 +1398,8 @@ fn check_merge(
         .collect();
     let edits = diff(base, draft);
 
-    let reported = check_conflict_list(&edits, r, &text)?;
+    let held = [holders(base), holders(draft)];
+    let reported = check_conflict_list(&edits, &held, r, &text)?;
 
     let mut both = false;
     let mut dropped: BTreeSet<Part> = BTreeSet::new();
@@ -1256,6 +1408,14 @@ fn check_merge(
         let user = d != b;
         let phone = f != b;
         both |= user && phone;
+        if user && phone {
+            prop_assert!(
+                reported.contains(p),
+                "{:?}: both changed, not named\n{}",
+                p,
+                text
+            );
+        }
         if user && !phone {
             if r.conflicts.is_empty() {
                 prop_assert!(got == d, "{:?}: not the draft's\n{}", p, text);
@@ -1275,7 +1435,7 @@ fn check_merge(
     }
     // A change that touches a dropped part is not kept, so it is a conflict.
     for c in &edits {
-        if named(c).iter().any(|p| dropped.contains(p)) {
+        if named(c, &held).iter().any(|p| dropped.contains(p)) {
             prop_assert!(
                 r.conflicts
                     .iter()
@@ -1495,6 +1655,50 @@ proptest! {
         prop_assert_eq!(s.layout(), &r.layout);
         check_merge(&a, &b, &c, &r)?;
     }
+
+    /// The draft is a read too: the user's edits are made on the reply plist, so a draft can
+    /// hold what no edit op makes (a folder field or key order, pages in another order, an edit
+    /// on a page locked in `base`). `mirror` 0 gives the phone the user's edits, so the two sides
+    /// often agree; 1 gives it the user's edits and then its own.
+    #[test]
+    fn three_reads_keep_one_side_per_part(
+        (dock, pages) in arb_state_with(true),
+        ours in arb_phone_edits(),
+        theirs in arb_phone_edits(),
+        mirror in 0u8..4,
+    ) {
+        let a_value = value(&dock, &pages);
+        let theirs: Vec<PhoneEdit> = match mirror {
+            0 => ours.clone(),
+            1 => ours.iter().chain(&theirs).cloned().collect(),
+            _ => theirs,
+        };
+        let base_reply = reply_of(&a_value);
+        let grid = || Arc::new(Grid::default());
+        let read = || Session::read(&base_reply, grid()).unwrap().0;
+        let a = read().layout().clone();
+        let reread = |edits: &[PhoneEdit]| {
+            let mut s = read();
+            s.reread(&phone(&a_value, edits), grid()).ok()?;
+            Some(s.base().clone())
+        };
+        let (Some(b), Some(c)) = (reread(&ours), reread(&theirs)) else {
+            return Ok(());
+        };
+        if a.read_only().is_some() || b.read_only().is_some() {
+            return Ok(());
+        }
+        let r = match replay(&a, &b, &c) {
+            Ok(r) => r,
+            Err(e) => {
+                prop_assert!(matches!(e, EditError::ReadOnly(_)));
+                prop_assert!(c.read_only().is_some());
+                return Ok(());
+            }
+        };
+        prop_assert_eq!(&r, &replay(&a, &b, &c).unwrap(), "replay is deterministic");
+        check_merge(&a, &b, &c, &r)?;
+    }
 }
 
 fn reply_of(v: &Value) -> RawReply {
@@ -1560,4 +1764,46 @@ fn the_oracle_needs_a_conflict_for_each_dropped_part() {
             "conflict {i} left out"
         );
     }
+}
+
+/// The oracle refuses a merge that drops a folder's key order and reports no conflict.
+#[test]
+fn the_oracle_sees_a_folder_key_order() {
+    let a_value = value(&[], &[vec![Shape::Folder(vec![2]), Shape::App]]);
+    let base_reply = reply_of(&a_value);
+    let grid = || Arc::new(Grid::default());
+    let mut s = Session::read(&base_reply, grid()).unwrap().0;
+    let a = s.layout().clone();
+    s.reread(
+        &phone(&a_value, &[PhoneEdit::FolderKeyOrder { folder: 0 }]),
+        grid(),
+    )
+    .unwrap();
+    let b = s.base().clone();
+    assert_eq!(folders(&b)[0].key(), folders(&a)[0].key());
+    assert_ne!(folders(&b)[0].key_order(), folders(&a)[0].key_order());
+    let kept = replay(&a, &b, &a).unwrap();
+    assert_eq!(kept.layout, b);
+    check_merge(&a, &b, &a, &kept).unwrap();
+    let dropped = Replayed {
+        layout: a.clone(),
+        conflicts: Vec::new(),
+    };
+    assert!(check_merge(&a, &b, &a, &dropped).is_err());
+}
+
+/// The census keeps a web clip without a display id apart from one whose display id reads
+/// like the first one's dictionary.
+#[test]
+fn the_census_keeps_a_dictionary_apart_from_a_display_id() {
+    let anon = clip_dict(None);
+    let text = format!("{:?}", anon.as_dictionary().unwrap());
+    let reply = reply_of(&Value::Array(vec![
+        Value::Array(vec![]),
+        Value::Array(vec![anon.clone(), clip_dict(Some(&text))]),
+    ]));
+    let (l, _) = read_layout(&reply).unwrap();
+    let c = census(&l);
+    assert_eq!(c.len(), 2, "{c:?}");
+    assert!(c.values().all(|n| *n == 1));
 }

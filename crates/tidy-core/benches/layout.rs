@@ -34,8 +34,8 @@ fn folder_icon(l: &Layout, p: usize, f: usize) -> ItemId {
 }
 
 /// A draft that renames every folder and moves `n` folder icons onto the free cells of the
-/// first pages, and a phone on which other folder icons took those cells first. The pages
-/// conflict, and without them the draft's moves lose their icons, so no edit is kept.
+/// first pages, and a phone on which other folder icons took those cells first. Those pages
+/// conflict, and so do the folders on them: the merge keeps only the renames on the other pages.
 fn blocked(base: &Layout, n: usize) -> (Layout, Layout) {
     let (mut draft, mut phone) = (base.clone(), base.clone());
     for p in base.pages() {
@@ -231,8 +231,18 @@ fn bench_blocked(c: &mut Criterion) {
     for n in [15, 30, 60] {
         let (draft, phone) = blocked(&base, n);
         let r = replay(&base, &draft, &phone).expect("the phone is editable");
-        assert_eq!(r.conflicts.len(), diff(&base, &draft).len());
-        assert_eq!(r.layout, phone);
+        // Each blocked page loses its 20 renames, and every move is lost.
+        let blocked_pages = n.div_ceil(4);
+        assert_eq!(r.conflicts.len(), n + 20 * blocked_pages);
+        assert!(diff(&base, &draft).len() >= r.conflicts.len());
+        assert_eq!(
+            r.layout.pages()[..blocked_pages],
+            phone.pages()[..blocked_pages]
+        );
+        assert_eq!(
+            r.layout.pages()[blocked_pages..],
+            draft.pages()[blocked_pages..]
+        );
         c.bench_function(&format!("replay/{n}_conflicting_moves_300_folders"), |b| {
             b.iter(|| replay(black_box(&base), black_box(&draft), black_box(&phone)));
         });
