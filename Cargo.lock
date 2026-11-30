@@ -3628,6 +3628,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidy-core"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "plist",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tidy-sim"
 version = "0.0.1"
 dependencies = [

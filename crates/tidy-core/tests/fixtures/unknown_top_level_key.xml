@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §2.2 (on-disk form also carries listUniqueIdentifiers, listMetadata, today). Decode does not model them, so the layout is view-only (G3). -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>buttonBar</key>
+  <array><dict><key>bundleIdentifier</key><string>com.example.dockone</string><key>displayIdentifier</key><string>com.example.dockone</string></dict></array>
+  <key>iconLists</key>
+  <array><array><dict><key>bundleIdentifier</key><string>com.example.alpha</string><key>displayIdentifier</key><string>com.example.alpha</string></dict></array></array>
+  <key>listUniqueIdentifiers</key>
+  <array><string>00000000-0000-0000-0000-00000000ff01</string></array>
+</dict>
+</plist>

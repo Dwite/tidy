@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §3.7 (stack: iconType custom, displayIdentifier UUID, gridSize, elements list, userSelectedElementIdentifier names the visible element; no elementType) and P13, P14. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict>
+      <key>iconType</key><string>custom</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000cc01</string>
+      <key>gridSize</key><string>large</string>
+      <key>userSelectedElementIdentifier</key><string>elem-b</string>
+      <key>elements</key>
+      <array>
+        <dict>
+          <key>uniqueIdentifier</key><string>elem-a</string>
+          <key>bundleIdentifier</key><string>com.example.alpha.widget</string>
+          <key>containerBundleIdentifier</key><string>com.example.alpha</string>
+          <key>widgetIdentifier</key><string>example.one</string>
+        </dict>
+        <dict>
+          <key>uniqueIdentifier</key><string>elem-b</string>
+          <key>bundleIdentifier</key><string>com.example.beta.widget</string>
+          <key>containerBundleIdentifier</key><string>com.example.beta</string>
+          <key>widgetIdentifier</key><string>example.two</string>
+        </dict>
+      </array>
+    </dict>
+  </array>
+</array>
+</plist>
