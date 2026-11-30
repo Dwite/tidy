@@ -6,14 +6,14 @@
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use tidy_core::{DecodeLimits, HelperList, RawInventory, RawReply, decode_inventory};
+use tidy_core::{DecodeLimits, HelperList, RawInventory, RawMessage, decode_inventory};
 
 fuzz_target!(|data: &[u8]| {
     let limits = DecodeLimits {
         max_bytes: 1 << 20,
         ..DecodeLimits::default()
     };
-    let Ok(reply) = RawReply::parse_with(Bytes::copy_from_slice(data), &limits) else {
+    let Ok(reply) = RawMessage::parse_with(Bytes::copy_from_slice(data), &limits) else {
         return;
     };
     let Ok(raw) = RawInventory::new(reply.clone(), &reply) else {
