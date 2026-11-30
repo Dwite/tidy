@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §4 and P16 (placement is 2-D, so a page can pass the linear count of 24 cells and still not fit). Page 0: an icon and three widgets need 1 + 8 + 8 + 4 = 21 cells, but the two medium widgets leave no free 2x2 block. Page 1 is the same page without the small widget. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict><key>bundleIdentifier</key><string>com.example.p2d</string><key>displayIdentifier</key><string>com.example.p2d</string></dict>
+    <dict>
+      <key>elementType</key><string>widget</string>
+      <key>iconType</key><string>custom</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000401</string>
+      <key>gridSize</key><string>medium</string>
+    </dict>
+    <dict>
+      <key>elementType</key><string>widget</string>
+      <key>iconType</key><string>custom</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000402</string>
+      <key>gridSize</key><string>medium</string>
+    </dict>
+    <dict>
+      <key>elementType</key><string>widget</string>
+      <key>iconType</key><string>custom</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000403</string>
+      <key>gridSize</key><string>small</string>
+    </dict>
+  </array>
+  <array>
+    <dict><key>bundleIdentifier</key><string>com.example.p2e</string><key>displayIdentifier</key><string>com.example.p2e</string></dict>
+    <dict>
+      <key>elementType</key><string>widget</string>
+      <key>iconType</key><string>custom</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000404</string>
+      <key>gridSize</key><string>medium</string>
+    </dict>
+    <dict>
+      <key>elementType</key><string>widget</string>
+      <key>iconType</key><string>custom</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000405</string>
+      <key>gridSize</key><string>medium</string>
+    </dict>
+  </array>
+</array>
+</plist>

@@ -164,10 +164,21 @@ Encode rebuilds an item only for the transforms in spec §7.2. All other items g
 - Duplicate display ids in one read (should not happen `[inf]`) get `Anon` ids with an occurrence index and a `DecodeNote::DuplicateId`.
 - `FolderKey` and `PageKey` are assigned at decode by matching against the previous `Layout` of the same UDID: folders by (same name, max member Jaccard), then by member Jaccard >= 0.5, else new key; pages by max member overlap. Greedy, sorted by score, deterministic. Reason: annotations and the change list must survive an apply-and-reread.
 
+- Matching needs member overlap. Two empty member sets do not match by overlap: an empty folder reuses a key only by name, and a page with no modeled item (only entries decode drops) only when its raw items are the same. When either side has more than 512 folders or pages, none of that kind reuses a key: scoring only some could hide a tie.
+- One `Session` per phone owns the only key allocator (crate-private `KeyAlloc`), the base (the last `Layout` read from the phone), the draft and its undo stack. Reads and the edits that make a page or a folder go through it, so a key is handed out once per session. Undo does not rewind the allocator. A re-read matches against the base, never the draft: the phone does not hold edits that were not written, and matching an unchanged phone against a draft with two pages swapped would swap their notes. Only the readback after an apply matches against the draft that was written. A key that undo, an edit or a re-read removed never comes back on other content. The allocator never repeats a key: past `u32::MAX` of one kind, reads and edits that need one fail with `KeysExhausted`.
+
 ```rust
-pub struct KeyAlloc { next_folder: u32, next_page: u32 }
-pub fn decode(reply: &RawReply, grid: Arc<Grid>, prev: Option<&Layout>, keys: &mut KeyAlloc)
-    -> Result<(Layout, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply
+pub struct Session { /* keys: KeyAlloc, history: undo + redo stacks of Layout */ }
+impl Session {
+    pub fn read(reply: &RawReply, grid: Arc<Grid>)
+        -> Result<(Session, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply
+    pub fn reread(&mut self, reply: &RawReply, grid: Arc<Grid>)
+        -> Result<Vec<DecodeNote>, DecodeError>;   // prev = base; drops the draft, undo and redo
+    pub fn readback_after_apply(&mut self, reply: &RawReply, grid: Arc<Grid>)
+        -> Result<Vec<DecodeNote>, DecodeError>;   // prev = draft; only after the draft was written
+    pub fn base(&self) -> &Layout;                 // last read
+    pub fn layout(&self) -> &Layout;               // draft
+}
 pub struct Snapshot { pub udid: Udid, pub device: DeviceInfo, pub read_at: UnixMillis,
                       pub reply: RawReply, pub layout: Layout, pub fingerprint: Fingerprint }
 ```

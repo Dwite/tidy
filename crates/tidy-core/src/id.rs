@@ -130,59 +130,71 @@ pub struct Cell(u8);
 
 impl Cell {
     /// `None` when `n >= 32`.
-    pub fn new(n: u8) -> Option<Self> {
-        (n < 32).then_some(Self(n))
+    pub const fn new(n: u8) -> Option<Self> {
+        if n < 32 { Some(Self(n)) } else { None }
     }
 
-    pub fn get(self) -> u8 {
+    pub const fn get(self) -> u8 {
         self.0
     }
 }
 
-/// Hands out fresh [`FolderKey`] and [`PageKey`] values. Keys are never reused within one allocator.
+/// A session handed out every page key or every folder key there is (`u32::MAX` of one kind).
 ///
-/// Keys count up from 1. After `u32::MAX` allocations the counter saturates. That is 4 billion
-/// reads of one phone in a single process, so the case is documented and not handled.
-#[derive(Clone, Debug)]
-pub struct KeyAlloc {
-    next_folder: u32,
-    next_page: u32,
+/// The session cannot make another page or folder. Reads and edits that need one fail with this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("this session has no {0:?} keys left")]
+pub struct KeysExhausted(pub KeyKind);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    Page,
+    Folder,
 }
 
-impl Default for KeyAlloc {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Hands out fresh [`FolderKey`] and [`PageKey`] values. Keys are never reused within one allocator.
+///
+/// Crate-private: a [`Session`](crate::Session) owns the only allocator of a session, so no
+/// caller can make a second one that hands out the same keys again.
+///
+/// Keys count up from 1 to `u32::MAX`. After that the kind is exhausted and every request fails
+/// with [`KeysExhausted`]. It never repeats a key.
+#[derive(Debug)]
+pub(crate) struct KeyAlloc {
+    /// The next key of each kind. `None` once `u32::MAX` was handed out.
+    next_folder: Option<NonZeroU32>,
+    next_page: Option<NonZeroU32>,
+}
+
+fn take(next: &mut Option<NonZeroU32>, kind: KeyKind) -> Result<NonZeroU32, KeysExhausted> {
+    let n = next.ok_or(KeysExhausted(kind))?;
+    *next = n.checked_add(1);
+    Ok(n)
 }
 
 impl KeyAlloc {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            next_folder: 1,
-            next_page: 1,
+            next_folder: Some(NonZeroU32::MIN),
+            next_page: Some(NonZeroU32::MIN),
         }
     }
 
-    pub fn folder(&mut self) -> FolderKey {
-        let n = self.next_folder;
-        self.next_folder = n.saturating_add(1);
-        FolderKey(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN))
+    /// An allocator whose next key of both kinds is `n`.
+    #[cfg(test)]
+    pub(crate) fn starting_at(n: NonZeroU32) -> Self {
+        Self {
+            next_folder: Some(n),
+            next_page: Some(n),
+        }
     }
 
-    pub fn page(&mut self) -> PageKey {
-        let n = self.next_page;
-        self.next_page = n.saturating_add(1);
-        PageKey(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN))
+    pub(crate) fn folder(&mut self) -> Result<FolderKey, KeysExhausted> {
+        take(&mut self.next_folder, KeyKind::Folder).map(FolderKey)
     }
 
-    /// Make sure later keys are larger than `key`. Used when a previous layout came from
-    /// another allocator, so a fresh key can never collide with a reused one.
-    pub(crate) fn reserve_folder(&mut self, key: FolderKey) {
-        self.next_folder = self.next_folder.max(key.get().saturating_add(1));
-    }
-
-    pub(crate) fn reserve_page(&mut self, key: PageKey) {
-        self.next_page = self.next_page.max(key.get().saturating_add(1));
+    pub(crate) fn page(&mut self) -> Result<PageKey, KeysExhausted> {
+        take(&mut self.next_page, KeyKind::Page).map(PageKey)
     }
 }
 
@@ -202,19 +214,19 @@ mod tests {
     #[test]
     fn alloc_counts_up_from_one() {
         let mut a = KeyAlloc::new();
-        assert_eq!(a.folder().get(), 1);
-        assert_eq!(a.folder().get(), 2);
-        assert_eq!(a.page().get(), 1);
+        assert_eq!(a.folder().unwrap().get(), 1);
+        assert_eq!(a.folder().unwrap().get(), 2);
+        assert_eq!(a.page().unwrap().get(), 1);
     }
 
     #[test]
-    fn reserve_moves_counter_past_key() {
-        let mut a = KeyAlloc::new();
-        let mut b = KeyAlloc::new();
-        let _ = b.folder();
-        let k = b.folder();
-        a.reserve_folder(k);
-        assert!(a.folder().get() > k.get());
+    fn alloc_never_repeats_the_last_key() {
+        let mut a = KeyAlloc::starting_at(NonZeroU32::MAX);
+        assert_eq!(a.folder().unwrap().get(), u32::MAX);
+        assert_eq!(a.folder(), Err(KeysExhausted(KeyKind::Folder)));
+        assert_eq!(a.folder(), Err(KeysExhausted(KeyKind::Folder)));
+        assert_eq!(a.page().unwrap().get(), u32::MAX);
+        assert_eq!(a.page(), Err(KeysExhausted(KeyKind::Page)));
     }
 
     #[test]

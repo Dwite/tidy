@@ -7,7 +7,7 @@
 
 use std::time::SystemTime;
 
-use tidy_core::{Device, Grid, KeyAlloc, decode};
+use tidy_core::{Device, Grid};
 use tidy_device::{BackupStore, IdeviceDevice, read_and_backup};
 
 #[tokio::test]
@@ -29,11 +29,11 @@ async fn read_and_back_up_one_phone() {
     );
     println!("state: {saved} bytes saved");
 
-    let (layout, notes) =
-        decode(&reply, Grid::default().into(), None, &mut KeyAlloc::new()).expect("decode");
+    let (editing, notes) =
+        tidy_core::Session::read(&reply, Grid::default().into()).expect("decode");
     println!(
         "pages: {}, decode notes: {}",
-        layout.pages().len(),
+        editing.layout().pages().len(),
         notes.len()
     );
 

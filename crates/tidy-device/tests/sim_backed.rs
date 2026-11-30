@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use common::{SimConnector, info};
-use tidy_core::{BundleId, Device, DeviceError, Grid, KeyAlloc, decode};
+use tidy_core::{BundleId, Device, DeviceError, Grid};
 use tidy_device::{BackupError, BackupStore, Session, read_and_backup};
 use tidy_sim::{LookupOptions, Quirks, SimDevice, fixture};
 
@@ -22,8 +22,8 @@ async fn icon_state_matches_the_sim_and_core_decodes_it() {
     let want = c.sim().get_icon_state();
     let got = s.read_icon_state().await.unwrap();
     assert_eq!(got.bytes().as_ref(), want.as_slice());
-    let (layout, _) = decode(&got, Arc::new(Grid::default()), None, &mut KeyAlloc::new()).unwrap();
-    assert!(layout.pages().len() >= 3);
+    let (editing, _) = tidy_core::Session::read(&got, Arc::new(Grid::default())).unwrap();
+    assert!(editing.layout().pages().len() >= 3);
 }
 
 #[tokio::test]

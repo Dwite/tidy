@@ -1,14 +1,16 @@
 //! Shared helpers for the integration tests.
 #![allow(dead_code)]
 
+pub mod synth;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use plist::Value;
 use tidy_core::{
-    DecodeNote, DockTile, Folder, Grid, Icon, ItemId, KeyAlloc, Layout, Page, RawReply, Tile,
-    decode,
+    DecodeError, DecodeNote, DockTile, Folder, Grid, Icon, ItemId, Layout, Page, RawReply, Session,
+    Tile,
 };
 
 pub fn fixture_dir() -> PathBuf {
@@ -25,14 +27,13 @@ pub fn load(name: &str) -> RawReply {
     RawReply::parse(fixture_bytes(name)).expect("fixture parses")
 }
 
+/// The layout of a first read of `reply`, with the default grid.
+pub fn read_layout(reply: &RawReply) -> Result<(Layout, Vec<DecodeNote>), DecodeError> {
+    Session::read(reply, Arc::new(Grid::default())).map(|(s, notes)| (s.layout().clone(), notes))
+}
+
 pub fn decode_fixture(name: &str) -> (Layout, Vec<DecodeNote>) {
-    decode(
-        &load(name),
-        Arc::new(Grid::default()),
-        None,
-        &mut KeyAlloc::new(),
-    )
-    .expect("fixture decodes")
+    read_layout(&load(name)).expect("fixture decodes")
 }
 
 pub fn xml_reply(body: &str) -> RawReply {

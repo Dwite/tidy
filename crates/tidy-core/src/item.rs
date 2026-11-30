@@ -23,13 +23,32 @@ pub enum Shape {
 }
 
 impl Shape {
-    pub fn cells(self) -> u8 {
+    /// All shapes, in `index` order.
+    pub const ALL: [Shape; 4] = [Shape::S1x1, Shape::W2x2, Shape::W4x2, Shape::W4x4];
+
+    /// Position in [`Shape::ALL`]. Row of the footprint table.
+    pub const fn index(self) -> usize {
         match self {
-            Shape::S1x1 => 1,
-            Shape::W2x2 => 4,
-            Shape::W4x2 => 8,
-            Shape::W4x4 => 16,
+            Shape::S1x1 => 0,
+            Shape::W2x2 => 1,
+            Shape::W4x2 => 2,
+            Shape::W4x4 => 3,
         }
+    }
+
+    /// Width and height in cells.
+    pub const fn size(self) -> (u8, u8) {
+        match self {
+            Shape::S1x1 => (1, 1),
+            Shape::W2x2 => (2, 2),
+            Shape::W4x2 => (4, 2),
+            Shape::W4x4 => (4, 4),
+        }
+    }
+
+    pub const fn cells(self) -> u8 {
+        let (w, h) = self.size();
+        w * h
     }
 }
 
@@ -100,6 +119,20 @@ impl Icon {
     /// The item as the phone sent it. Written back unchanged (P6).
     pub fn raw(&self) -> &RawDict {
         &self.raw
+    }
+
+    /// Apps, offloaded apps and web clips can be pinned (spec §6).
+    pub fn is_pinnable(&self) -> bool {
+        matches!(
+            self.kind,
+            IconKind::App { .. } | IconKind::Offloaded | IconKind::WebClip
+        )
+    }
+
+    /// Apps and offloaded apps can go to the App Library and come back. Web clips and web apps
+    /// must stay on screen (P10, C2), and an unknown item is never edited.
+    pub fn is_library_app(&self) -> bool {
+        matches!(self.kind, IconKind::App { .. } | IconKind::Offloaded)
     }
 }
 
@@ -230,6 +263,25 @@ impl Folder {
     }
 }
 
+impl Folder {
+    /// A folder made by an edit. It has no device dictionary, so `rest` is empty and the key order
+    /// is the one SpringBoard itself writes for a new folder.
+    pub(crate) fn created(key: FolderKey, name: &str, first: Icon, second: Icon) -> Self {
+        let page = NonEmptyVec::new(vec![first, second]).map(FolderPage);
+        Self {
+            key,
+            name: FolderName::Custom(Arc::from(name)),
+            pages: page.into_iter().collect(),
+            rest: RawDict::new(plist::Dictionary::new()),
+            key_order: Arc::from(vec![
+                "displayName".to_owned(),
+                "iconLists".to_owned(),
+                "listType".to_owned(),
+            ]),
+        }
+    }
+}
+
 /// One page inside a folder. Never empty, holds only 1x1 icons (spec §3.8).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FolderPage(pub(crate) NonEmptyVec<Icon>);
@@ -272,13 +324,23 @@ impl Tile {
         }
     }
 
+    /// Footprint of the tile, or `None` for an [`Opaque`] we cannot size.
+    pub fn shape(&self) -> Option<Shape> {
+        match self {
+            Tile::Icon(_) | Tile::Folder(_) => Some(Shape::S1x1),
+            Tile::Widget(w) => Some(w.size.shape()),
+            Tile::Opaque(o) => o.footprint,
+        }
+    }
+
     /// Cells the tile covers, or `None` for an [`Opaque`] we cannot size.
     pub fn cells(&self) -> Option<u8> {
-        match self {
-            Tile::Icon(_) | Tile::Folder(_) => Some(1),
-            Tile::Widget(w) => Some(w.size.shape().cells()),
-            Tile::Opaque(o) => o.footprint.map(Shape::cells),
-        }
+        self.shape().map(Shape::cells)
+    }
+
+    /// Only apps, offloaded apps and web clips can hold a pinned cell (spec §6).
+    pub fn is_pinnable(&self) -> bool {
+        matches!(self, Tile::Icon(i) if i.is_pinnable())
     }
 }
 
@@ -294,6 +356,25 @@ impl DockTile {
         match self {
             DockTile::Icon(i) => i.id.clone(),
             DockTile::Folder(f) => f.id(),
+        }
+    }
+
+    pub fn into_tile(self) -> Tile {
+        match self {
+            DockTile::Icon(i) => Tile::Icon(i),
+            DockTile::Folder(f) => Tile::Folder(f),
+        }
+    }
+}
+
+impl Tile {
+    /// The tile as a dock tile. Widgets and opaque items cannot go in the dock, so they come back
+    /// as `Err`.
+    pub fn into_dock(self) -> Result<DockTile, Tile> {
+        match self {
+            Tile::Icon(i) => Ok(DockTile::Icon(i)),
+            Tile::Folder(f) => Ok(DockTile::Folder(f)),
+            other @ (Tile::Widget(_) | Tile::Opaque(_)) => Err(other),
         }
     }
 }
