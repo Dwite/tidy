@@ -48,6 +48,6 @@ Each PR lists which grafts it implements. Example: PR 1 implements G2, G3, G4. P
 ## Inference checks owed (first PR that can answer)
 
 - `plist::Dictionary` keeps key order (PR 1).
-- `send_raw` / `read_raw` on `client.idevice` work after `connect` for springboard and installation proxy (PR 8, Mac).
+- `send_raw` / `read_raw` on `client.idevice` work after `connect` for springboard and installation proxy (PR 8, Mac). **Answered from source (idevice 0.1.68), real phone pending.** Raw frames work on an `Idevice` once the service port is open: `Idevice::send_raw` (`write_all`) and `Idevice::read_raw` (`read_exact`) are `pub` and keep no framing state. But tidy does not use `IdeviceService::connect`: idevice's usbmuxd reader (16-byte header) and lockdown reader (4-byte length) allocate whatever the length field says, before any cap (G2). So `tidy-device` speaks usbmuxd (`ListDevices`, `ReadPairRecord`, `Connect`) and lockdown (`StartSession`, `GetValue UniqueDeviceID`, `StartService`) itself, with capped framing, and keeps from idevice only `Idevice::new`, its TLS upgrade (`start_session`) and `PairingFile::from_bytes`. idevice needs no feature beyond `ring`. `read_raw(len)` allocates `len` bytes, so the caller caps `len` first. Check on a phone: the first `tidy-device` read run (`cargo test -p tidy-device --test real_phone -- --ignored`).
 - A failing PIN callback aborts `RemotePairingClient::connect` cleanly (PR 11).
 - Folder page slots = 9, dock folders allowed (PR 10, real phone).
