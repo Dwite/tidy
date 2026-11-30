@@ -17,7 +17,8 @@ use idevice::{
 use crate::{
     Target, Via,
     output::{
-        describe_png, ms, out_dir, redact_udid, save_icon_state, scrub, scrub_text, timestamp,
+        create_private_dir, describe_png, ms, out_dir, redact_udid, save_icon_state, scrub,
+        scrub_text, timestamp, write_private,
     },
     summary::Summary,
 };
@@ -213,7 +214,7 @@ pub async fn read_with(
 pub async fn icons(target: &Target, bundle_ids: &[String]) -> anyhow::Result<()> {
     let (mut sb, _) = springboard(target).await?;
     let dir = out_dir()?.join(format!("icons-{}", timestamp()));
-    std::fs::create_dir_all(&dir)?;
+    create_private_dir(&dir)?;
     let total = Instant::now();
     for (i, id) in bundle_ids.iter().enumerate() {
         let t = Instant::now();
@@ -221,7 +222,7 @@ pub async fn icons(target: &Target, bundle_ids: &[String]) -> anyhow::Result<()>
             Ok(png) => {
                 let elapsed = t.elapsed();
                 let path = dir.join(format!("{i:03}.png"));
-                std::fs::write(&path, &png)?;
+                write_private(&path, &png)?;
                 println!(
                     "icon #{i}: {} in {} -> {}",
                     describe_png(&png),
@@ -254,7 +255,7 @@ pub async fn wallpaper(target: &Target) -> anyhow::Result<()> {
         .context("getWallpaperPreviewImage homescreen")?;
     let elapsed = t.elapsed();
     let path = out_dir()?.join(format!("wallpaper-{}.png", timestamp()));
-    std::fs::write(&path, &png)?;
+    write_private(&path, &png)?;
     println!(
         "wallpaper: {} in {} -> {}",
         describe_png(&png),

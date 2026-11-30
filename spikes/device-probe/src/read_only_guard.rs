@@ -4,6 +4,9 @@
 //! this file, which must name the forbidden tokens. `main.rs` includes this
 //! file only under `#[cfg(test)]`, so nothing in it reaches the binary.
 //!
+//! This guard is a tripwire: it catches the obvious ways to add a write, and
+//! its denylist is not complete. Code review is the real control.
+//!
 //! The probe has no raw send. If a read ever needs one, route it through a
 //! single function that takes a closed enum of read-only commands, allow
 //! that function here, and assert the enum's variants.
@@ -96,6 +99,15 @@ const FORBIDDEN_FEATURES: &[&str] = &[
     "\"full\"",
 ];
 
+/// `\r\n` to `\n`, so every text check also passes on a CRLF checkout.
+fn normalize(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+fn read_normalized(path: &Path) -> String {
+    normalize(&std::fs::read_to_string(path).unwrap())
+}
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -119,7 +131,7 @@ fn sources() -> Vec<(String, String)> {
         .filter(|p| !p.ends_with(THIS_FILE))
         .map(|p| {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            (name, std::fs::read_to_string(&p).unwrap())
+            (name, read_normalized(&p))
         })
         .collect();
     let names: Vec<&str> = scanned.iter().map(|(n, _)| n.as_str()).collect();
@@ -129,14 +141,28 @@ fn sources() -> Vec<(String, String)> {
     scanned
 }
 
+/// A call of `method`: `.method(`, `Type::method(`, with optional whitespace
+/// around the dot and before `(`. A lowercase qualifier is a module path
+/// (`wifi::pair(`), not a call on a device client type.
 fn called(src: &str, method: &str) -> bool {
-    src.contains(&format!(".{method}("))
+    src.match_indices(method).any(|(at, _)| {
+        let after = src[at + method.len()..].trim_start();
+        let before = src[..at].trim_end();
+        after.starts_with('(')
+            && (before.ends_with('.')
+                || before.strip_suffix("::").is_some_and(|path| {
+                    path.chars()
+                        .rev()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .last()
+                        .is_some_and(char::is_uppercase)
+                }))
+    })
 }
 
 #[test]
 fn guard_is_test_only() {
-    let main =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
+    let main = read_normalized(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"));
     assert!(main.contains("#[cfg(test)]\nmod read_only_guard;"));
 }
 
@@ -182,7 +208,7 @@ fn wifi_read_never_pair_setups() {
 
 #[test]
 fn no_write_capable_idevice_features() {
-    let manifest = include_str!("../Cargo.toml");
+    let manifest = normalize(include_str!("../Cargo.toml"));
     let line = manifest
         .lines()
         .find(|l| l.starts_with("idevice ="))
@@ -191,4 +217,33 @@ fn no_write_capable_idevice_features() {
     for feature in FORBIDDEN_FEATURES {
         assert!(!line.contains(feature), "idevice feature {feature} enabled");
     }
+}
+
+#[test]
+fn crlf_sources_are_normalized() {
+    assert_eq!(normalize("a\r\nb\n"), "a\nb\n");
+    assert!(
+        normalize("#[cfg(test)]\r\nmod read_only_guard;")
+            .contains("#[cfg(test)]\nmod read_only_guard;")
+    );
+}
+
+#[test]
+fn call_check_tolerates_whitespace_and_qualified_calls() {
+    for src in [
+        "c.set_value(1)",
+        "c.set_value (1)",
+        "c\n    .set_value\n    (1)",
+        "c. set_value(1)",
+        "LockdownClient::set_value(&mut c, 1)",
+        "Self::set_value (c)",
+    ] {
+        assert!(called(src, "set_value"), "{src}");
+    }
+    assert!(!called("fn set_value(&self)", "set_value"));
+    assert!(!called("c.set_value_later(1)", "set_value"));
+    assert!(!called("c.reset_value(1)", "set_value"));
+    assert!(!called("wifi::pair(&t)", "pair"));
+    assert!(!called("// set_value is forbidden", "set_value"));
+    assert!(!called("let f = c.set_value;", "set_value"));
 }
