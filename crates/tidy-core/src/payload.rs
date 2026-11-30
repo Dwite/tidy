@@ -7,10 +7,11 @@
 //!    `uniqueIdentifier` (P12), and an app from the App Library is made fresh (P9). Each item,
 //!    every key the encoder adds and the `ignored` list are charged against the write limits
 //!    (size, events, depth, dates) before they are copied.
-//! 2. A page with pins goes out in screen order (P19).
+//! 2. A page goes out in screen order (P19).
 //! 3. `ignored` is every eligible app that is not on the screen (P2, P3).
 //! 4. Check that `ignored` and the apps on the screen do not overlap.
-//! 5. Pins: page ids and `listMetadata` (spec §5.1).
+//! 5. Pins: page ids and `listMetadata` that pin every item with an id of its own, on every
+//!    page, at the cell it goes out on (spec §5.1, P18).
 //! 6. Whole-second `iconModDate` on modeled icons only (see [`DatePrecision`]), the write
 //!    limits, XML, frame, hash.
 //! 7. The self-check: the framed bytes are parsed and decoded back with core's own decoder and
@@ -28,10 +29,12 @@ use bytes::Bytes;
 use plist::{Dictionary, Integer, Value};
 use sha2::{Digest, Sha256};
 
-use crate::id::{DisplayId, ItemId, PageKey};
+use crate::id::{Cell, DisplayId, ItemId, PageKey};
 use crate::inventory::{Inventory, InventoryStamp};
 use crate::item::{DockTile, Folder, FolderName, Icon, IconKind, Tile, Widget, WidgetBody};
 use crate::layout::Page;
+use crate::place::{list_cells, place_page};
+use crate::selfcheck::item_id;
 use crate::validate::{Validated, page_order};
 use crate::wire::{
     Budget, DatePrecision, FrameError, IgnoredHidden, StateForm, WriteLimits, frame_within,
@@ -87,14 +90,11 @@ pub enum PayloadError {
     /// A page does not place on the grid.
     #[error("page #{} does not place on the grid", .0.get())]
     Placement(PageKey),
-    /// A pin names an item with no display id.
-    #[error("a pin names an item with no id of its own")]
-    PinWithoutId,
     /// The page id source gave the same id twice.
     #[error("two pages got the same page id")]
     DuplicatePageUuid,
-    /// The list form needs an empty `ignored` and no pin. [`validate`](crate::validate()) refuses
-    /// it otherwise, so this is a second guard.
+    /// The list form carries no `ignored` and no pins, and every write pins (P18).
+    /// [`validate`](crate::validate()) refuses it, so this is a second guard.
     #[error("the list form cannot carry `ignored` or pins")]
     ListFormUnsafe,
     /// A locked page has no raw items. [`Validated`] always has them.
@@ -342,19 +342,17 @@ fn assemble(
         inv,
         budget: Budget::new(limits),
     };
-    let form = v.flags().state_form;
-    // Dictionary form: state, then `buttonBar`/`iconLists`, then a page, then its items. The
-    // list form has no key level: state, then the dock or a page, then its items.
-    let (list_depth, page_items) = match form {
-        StateForm::Dict => (STATE_DEPTH + 1, STATE_DEPTH + 3),
-        StateForm::List => (STATE_DEPTH + 1, STATE_DEPTH + 2),
-    };
-    enc.budget.shell(STATE_DEPTH)?;
-    if form == StateForm::Dict {
-        enc.budget.text("buttonBar")?;
-        enc.budget.text("iconLists")?;
-        enc.budget.shell(list_depth)?;
+    // The list form cannot say which apps stay off the screen, and it cannot carry the pins
+    // every write needs (step 5).
+    if v.flags().state_form == StateForm::List {
+        return Err(PayloadError::ListFormUnsafe);
     }
+    // State, then `buttonBar`/`iconLists`, then a page, then its items.
+    let (list_depth, page_items) = (STATE_DEPTH + 1, STATE_DEPTH + 3);
+    enc.budget.shell(STATE_DEPTH)?;
+    enc.budget.text("buttonBar")?;
+    enc.budget.text("iconLists")?;
+    enc.budget.shell(list_depth)?;
     enc.budget.shell(list_depth)?;
     let dock: Vec<Value> = v
         .target()
@@ -368,38 +366,23 @@ fn assemble(
         enc.budget.shell(depth)?;
         pages.push(Value::Array(enc.page(p, depth + 1)?));
     }
-    let (state, ignored, page_uuids) = match form {
-        StateForm::Dict => {
-            enc.budget.text("ignored")?;
-            enc.budget.shell(STATE_DEPTH + 1)?;
-            let ignored = ignored_list(v, inv, &mut enc.budget)?;
-            let mut state = Dictionary::new();
-            state.insert("buttonBar".to_owned(), Value::Array(dock));
-            state.insert("iconLists".to_owned(), Value::Array(pages));
-            state.insert(
-                "ignored".to_owned(),
-                Value::Array(
-                    ignored
-                        .iter()
-                        .map(|d| Value::String(d.as_str().to_owned()))
-                        .collect(),
-                ),
-            );
-            let uuids = pin_metadata(v, &mut state, next_page_id, &mut enc.budget)?;
-            (Value::Dictionary(state), ignored, uuids)
-        }
-        StateForm::List => {
-            // The list form cannot say which apps stay off the screen, and it cannot carry pins.
-            let pinned = v.target().pages().iter().any(|p| !p.pins().is_empty());
-            if !ignored_list(v, inv, &mut Budget::new(limits))?.is_empty() || pinned {
-                return Err(PayloadError::ListFormUnsafe);
-            }
-            let mut lists = Vec::with_capacity(pages.len() + 1);
-            lists.push(Value::Array(dock));
-            lists.extend(pages);
-            (Value::Array(lists), Vec::new(), Vec::new())
-        }
-    };
+    enc.budget.text("ignored")?;
+    enc.budget.shell(STATE_DEPTH + 1)?;
+    let ignored = ignored_list(v, inv, &mut enc.budget)?;
+    let mut state = Dictionary::new();
+    state.insert("buttonBar".to_owned(), Value::Array(dock));
+    state.insert("iconLists".to_owned(), Value::Array(pages));
+    state.insert(
+        "ignored".to_owned(),
+        Value::Array(
+            ignored
+                .iter()
+                .map(|d| Value::String(d.as_str().to_owned()))
+                .collect(),
+        ),
+    );
+    let page_uuids = pin_metadata(v, &mut state, next_page_id, &mut enc.budget)?;
+    let state = Value::Dictionary(state);
     Ok(Assembled {
         state,
         ignored,
@@ -445,8 +428,13 @@ fn ignored_list(
     Ok(ignored)
 }
 
-/// Step 5: with a pin on any page, one fresh id per page and `listMetadata` for pinned pages.
-/// Both are charged to `budget` before either is built.
+/// Step 5: one fresh id per page and `listMetadata` that pins every item with an id of its own
+/// ([`page_pins`]) on every page. A read shows neither pins nor gaps (P18), so the phone may
+/// hold pins or gaps the draft does not show. A page that goes out without pins keeps them on a
+/// phone that does not close gaps, and loses them on one that does: the items land on different
+/// cells, in the same order, so a readback cannot tell. A page whose items are all pinned lands
+/// on the draft's cells whatever the phone held. Every part is charged to `budget` before it is
+/// built.
 fn pin_metadata(
     v: &Validated,
     state: &mut Dictionary,
@@ -454,9 +442,10 @@ fn pin_metadata(
     budget: &mut Budget,
 ) -> Result<Vec<PageUuid>, PayloadError> {
     let pages = v.target().pages();
-    if pages.iter().all(|p| p.pins().is_empty()) {
-        return Ok(Vec::new());
-    }
+    let pins = pages
+        .iter()
+        .map(|p| page_pins(v, p))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut seen = HashSet::new();
     let mut uuids = Vec::with_capacity(pages.len());
     for _ in pages {
@@ -475,19 +464,16 @@ fn pin_metadata(
     }
     budget.text("listMetadata")?;
     budget.shell(depth)?;
-    for (p, u) in pages.iter().zip(&uuids) {
-        if p.pins().is_empty() {
+    for (fixed, u) in pins.iter().zip(&uuids) {
+        if fixed.is_empty() {
             continue;
         }
         budget.text(u.as_str())?;
         budget.shell(depth + 1)?;
         budget.text("fixedLocations")?;
         budget.shell(depth + 2)?;
-        for (id, _) in p.pins().iter() {
-            let ItemId::Display(d) = id else {
-                return Err(PayloadError::PinWithoutId);
-            };
-            budget.text(d.as_str())?;
+        for (id, _) in fixed {
+            budget.text(id)?;
             budget.scalar()?;
         }
         for key in ["fixedLocationsGridColumns", "fixedLocationsGridRows"] {
@@ -496,20 +482,19 @@ fn pin_metadata(
         }
     }
     let mut meta = Dictionary::new();
-    for (p, u) in pages.iter().zip(&uuids) {
-        if p.pins().is_empty() {
+    for (fixed, u) in pins.iter().zip(&uuids) {
+        if fixed.is_empty() {
             continue;
         }
-        let mut fixed = Dictionary::new();
-        for (id, cell) in p.pins().iter() {
-            let ItemId::Display(d) = id else {
-                return Err(PayloadError::PinWithoutId);
-            };
-            fixed.insert(
-                d.as_str().to_owned(),
-                Value::Integer(Integer::from(u64::from(cell.get()))),
-            );
-        }
+        let fixed: Dictionary = fixed
+            .iter()
+            .map(|(id, cell)| {
+                (
+                    (*id).to_owned(),
+                    Value::Integer(Integer::from(u64::from(cell.get()))),
+                )
+            })
+            .collect();
         let mut entry = Dictionary::new();
         entry.insert("fixedLocations".to_owned(), Value::Dictionary(fixed));
         entry.insert(
@@ -528,10 +513,48 @@ fn pin_metadata(
             .map(|u| Value::String(u.as_str().to_owned()))
             .collect(),
     );
-    let meta = Value::Dictionary(meta);
     state.insert("listUniqueIdentifiers".to_owned(), list);
-    state.insert("listMetadata".to_owned(), meta);
+    state.insert("listMetadata".to_owned(), Value::Dictionary(meta));
     Ok(uuids)
+}
+
+/// Every item of page `p` with an id of its own, at the cell it goes out on: the draft's cell on
+/// an unlocked page ([`place_page`] with its pins), the first-fit cell of the source's list on a
+/// locked page. The id is the one SpringBoard keys a pin by: `displayIdentifier`, else
+/// `bundleIdentifier`. A folder has none (P35). The ids are borrowed: they are charged before
+/// anything copies them.
+fn page_pins<'v>(v: &'v Validated, p: &'v Page) -> Result<Vec<(&'v str, Cell)>, PayloadError> {
+    let bad = || PayloadError::Placement(p.key());
+    if p.lock().is_some() {
+        let items = v
+            .fixed
+            .locked
+            .get(&p.key())
+            .ok_or(PayloadError::LockedPageMissing)?;
+        let cells = list_cells(v.grid(), items).ok_or_else(bad)?;
+        return Ok(items
+            .iter()
+            .zip(cells)
+            .filter_map(|(item, c)| Some((item_id(item).filter(|id| !id.is_empty())?, c)))
+            .collect());
+    }
+    let cells = place_page(v.grid(), p.tiles(), p.pins()).map_err(|_| bad())?;
+    Ok(p.tiles()
+        .iter()
+        .zip(cells)
+        .filter_map(|(t, c)| {
+            let raw = match t {
+                Tile::Folder(_) => return None,
+                Tile::Icon(i) => &i.raw,
+                Tile::Widget(w) => w.raw(),
+                Tile::Opaque(o) => o.raw(),
+            };
+            let id = raw
+                .get_str("displayIdentifier")
+                .or_else(|| raw.get_str("bundleIdentifier"))?;
+            (!id.is_empty()).then_some((id, c))
+        })
+        .collect())
 }
 
 /// Step 1 encodes each item into the payload. `budget` is charged with every item, at the depth
@@ -842,7 +865,7 @@ mod tests {
         use crate::raw::RawReply;
         use crate::session::Session;
         use crate::validate::{Source, WriteContext, validate};
-        use crate::wire::{StateForm, WireFlags};
+        use crate::wire::WireFlags;
 
         fn doc(body: &str) -> RawReply {
             RawReply::parse(crate::raw::xml_body_to_binary(body)).unwrap()
@@ -1089,7 +1112,8 @@ mod tests {
         /// Round 3, finding 7: assembly charges every part of the state, the keys the encoder
         /// adds (a folder's `listType` and name, a widget's `uniqueIdentifier`, the state's own
         /// keys), the `ignored` list and the pin metadata included: the budget at the end is
-        /// what the finished state costs.
+        /// what the finished state costs. Round 5: every write pins, and a renamed folder's
+        /// name replaces the value it had.
         #[test]
         fn the_write_budget_charges_every_part_of_the_state() {
             let reply = doc(&format!(
@@ -1100,15 +1124,18 @@ mod tests {
                  <key>elementType</key><string>widget</string>\
                  <key>gridSize</key><string>small</string>\
                  <key>userSelectedElementIdentifier</key><string>cfg</string></dict></array>\
-                 <array>{d}{e}</array></array>",
+                 <array>{d}{e}<dict><key>displayName</key><true/>\
+                 <key>iconLists</key><array><array>{f}</array></array>\
+                 <key>listType</key><string>folder</string></dict></array></array>",
                 a = app("x.a"),
                 b = app("x.b"),
                 c = app("x.c"),
                 d = app("x.d"),
                 e = app("x.e"),
+                f = app("x.f"),
             ));
             let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
-            let ids = ["x.a", "x.b", "x.c", "x.d", "x.e", "x.off1", "x.off2"];
+            let ids = ["x.a", "x.b", "x.c", "x.d", "x.e", "x.f", "x.off1", "x.off2"];
             let inv = inventory(&ids);
             let udid = Udid::parse("00000000-0000000000000000").unwrap();
             let base = session.base();
@@ -1118,19 +1145,15 @@ mod tests {
                     crate::id::Cell::new(7).unwrap(),
                 )
                 .unwrap();
-            for (target, form) in [
-                (base.clone(), StateForm::Dict),
-                (pinned, StateForm::Dict),
-                (base.clone(), StateForm::List),
-            ] {
-                let flags = WireFlags {
-                    state_form: form,
-                    ..WireFlags::default()
-                };
-                let mut inv_for = inv.clone();
-                if form == StateForm::List {
-                    inv_for = inventory(&ids[..5]);
-                }
+            // Round 5: a folder whose read had a Boolean `displayName`, renamed. The name goes
+            // out in place of the Boolean.
+            let crate::item::Tile::Folder(f) = &base.pages()[1].tiles()[2] else {
+                panic!("a folder")
+            };
+            let renamed = base.rename_folder(f.key(), "Renamed").unwrap();
+            for target in [base.clone(), pinned, renamed] {
+                let flags = WireFlags::default();
+                let inv_for = inv.clone();
                 let v = validate(
                     &target,
                     &WriteContext {
@@ -1155,7 +1178,7 @@ mod tests {
                 .unwrap();
                 let mut whole = crate::wire::Budget::new(&limits);
                 whole.charge(&got.state, STATE_DEPTH).unwrap();
-                assert_eq!(got.budget.totals(), whole.totals(), "{form:?}");
+                assert_eq!(got.budget.totals(), whole.totals());
             }
         }
 

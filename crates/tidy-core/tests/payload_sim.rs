@@ -171,32 +171,65 @@ fn same_layout_with(
             if sorted(ep) != sorted(ap) {
                 return Err(format!("pinned page {i} has other items"));
             }
-            pinned_cells(e, &dev.state().pages[i])?;
         } else if ep != ap {
             return Err(format!("page {i} differs:\n want {ep:#?}\n got  {ap:#?}"));
         }
+        // Round 5: a read shows the order only (P18), so the sim's own cells are checked: every
+        // item, pinned or not, is on the cell the draft puts it on.
+        same_cells(e, &dev.state().pages[i]).map_err(|m| format!("page {i}: {m}"))?;
     }
     Ok(())
 }
 
-fn pinned_cells(want: &tidy_core::Page, sim: &tidy_sim::Page) -> Result<(), String> {
-    for (id, cell) in want.pins().iter() {
-        let ItemId::Display(d) = id else {
-            return Err("a pin without a display id".to_owned());
-        };
-        let at = sim
-            .slots
-            .iter()
-            .find(|s| s.icon.id == d.as_str())
-            .map(|s| s.cell);
-        if at != Some(cell.get()) {
-            return Err(format!(
-                "pin for {d} wanted cell {}, sim has {at:?}",
-                cell.get()
-            ));
+/// What a tile of a core page and a slot of a sim page are matched by: the wire id of an item,
+/// the member ids of a folder (P35: a folder has no id).
+fn core_key(t: &Tile) -> String {
+    match t {
+        Tile::Folder(f) => {
+            let members: Vec<String> = f
+                .icons()
+                .map(|i| wire_id(i.id(), i.raw().as_dictionary()))
+                .collect();
+            format!("folder:{}", members.join(","))
         }
+        Tile::Icon(i) => wire_id(i.id(), i.raw().as_dictionary()),
+        Tile::Widget(w) => wire_id(w.id(), w.raw().as_dictionary()),
+        Tile::Opaque(o) => wire_id(o.id(), o.raw().as_dictionary()),
     }
-    Ok(())
+}
+
+fn sim_key(icon: &tidy_sim::Icon) -> String {
+    match &icon.kind {
+        tidy_sim::IconKind::Folder(pages) => {
+            let members: Vec<&str> = pages.iter().flatten().map(|c| c.id.as_str()).collect();
+            format!("folder:{}", members.join(","))
+        }
+        _ => icon.id.clone(),
+    }
+}
+
+/// Every tile of `want` is on the cell `place_page` gives it, in the sim's state.
+fn same_cells(want: &tidy_core::Page, sim: &tidy_sim::Page) -> Result<(), String> {
+    let cells = place_page(&tidy_core::Grid::default(), want.tiles(), want.pins())
+        .map_err(|e| format!("the draft does not place: {e:?}"))?;
+    let mut want: Vec<(String, u8)> = want
+        .tiles()
+        .iter()
+        .zip(cells)
+        .map(|(t, c)| (core_key(t), c.get()))
+        .collect();
+    let mut got: Vec<(String, u8)> = sim
+        .slots
+        .iter()
+        .map(|s| (sim_key(&s.icon), s.cell))
+        .collect();
+    want.sort();
+    got.sort();
+    if want == got {
+        Ok(())
+    } else {
+        Err(format!("cells differ:\n want {want:?}\n got  {got:?}"))
+    }
 }
 
 // ---- edits ------------------------------------------------------------------------------------
@@ -474,14 +507,19 @@ proptest! {
         agree(&case, flags, ALL, false)?;
     }
 
-    /// 8, list form: the form a read returns, written back. Only when no app is off the screen
-    /// (it carries no `ignored`) and with no pins. Every profile accepts it, because nothing is
-    /// left unlisted for P1 to put back.
+    /// 8, list form: the form a read returns. It carries no pins, and every write pins every
+    /// item (round 5, P18): a page sent without pins lands where the phone held its items on
+    /// a phone that keeps gaps, so the list form is refused, even with every app on the screen.
     #[test]
-    fn sim_agreement_list_form(case in arb_case()) {
+    fn list_form_is_refused((p, seed, pages, folders, widgets, _s) in arb_case()) {
+        let mut dev = phone(&profile(p), seed, pages, folders, widgets);
+        let placed = dev.state().placed_app_ids();
+        dev.state_mut().apps.retain(|id, _| placed.contains(id));
+        let src = read(&mut dev);
+        let inv = inventory(&dev);
         let flags = WireFlags { state_form: StateForm::List, ..WireFlags::default() };
-        let allow = Allow { library: false, pins: false };
-        agree(&case, flags, allow, true)?;
+        let r = plan(&src, &inv, src.layout(), flags);
+        prop_assert!(r.is_err_and(|r| r.violations().contains(&Violation::ListFormUnsafe)));
     }
 
     /// 1: encode(decode(r)) keeps every item value, except the spec §7.2 changes and whole-second
@@ -598,7 +636,7 @@ proptest! {
         prop_assert!(ignored.is_subset(&eligible));
     }
 
-    /// 6: a page with pins goes out in cell order (P19), and every pin is in `listMetadata`.
+    /// 6: a page goes out in cell order (P19), and `listMetadata` pins every item of it.
     #[test]
     fn pinned_pages_go_out_in_cell_order(
         (p, seed, pages, folders, widgets, _s) in arb_case(),
@@ -631,10 +669,10 @@ proptest! {
         let built = built.unwrap();
         let state = built.state().as_dictionary().unwrap();
         let lists = state.get("iconLists").unwrap().as_array().unwrap();
-        let any_pin = target.pages().iter().any(|pg| !pg.pins().is_empty());
-        prop_assert_eq!(built.page_uuids().len(), if any_pin { target.pages().len() } else { 0 });
+        prop_assert_eq!(built.page_uuids().len(), target.pages().len());
+        let meta = state.get("listMetadata").unwrap().as_dictionary().unwrap();
         for (i, pg) in target.pages().iter().enumerate() {
-            if pg.pins().is_empty() {
+            if pg.lock().is_some() {
                 continue;
             }
             let cells = place_page(&tidy_core::Grid::default(), pg.tiles(), pg.pins()).unwrap();
@@ -650,13 +688,25 @@ proptest! {
                 .collect();
             let got: Vec<String> = lists[i].as_array().unwrap().iter().map(id_of).collect();
             prop_assert_eq!(got, want);
-            // listMetadata names exactly this page's pins.
-            let uuid = built.page_uuids()[i].as_str();
-            let fixed = state
-                .get("listMetadata").unwrap().as_dictionary().unwrap()
-                .get(uuid).unwrap().as_dictionary().unwrap()
-                .get("fixedLocations").unwrap().as_dictionary().unwrap();
-            prop_assert_eq!(fixed.len(), pg.pins().len());
+            // Round 5: `listMetadata` pins every item with an id of its own at its cell, the
+            // draft's pins among them (P18).
+            let want: BTreeSet<(String, u64)> = pg
+                .tiles()
+                .iter()
+                .zip(&cells)
+                .filter_map(|(t, c)| match t.id() {
+                    ItemId::Display(d) => Some((d.as_str().to_owned(), u64::from(c.get()))),
+                    _ => None,
+                })
+                .collect();
+            let got: BTreeSet<(String, u64)> = meta
+                .get(built.page_uuids()[i].as_str())
+                .and_then(|e| e.as_dictionary()?.get("fixedLocations")?.as_dictionary())
+                .into_iter()
+                .flatten()
+                .map(|(id, c)| (id.clone(), c.as_unsigned_integer().unwrap()))
+                .collect();
+            prop_assert_eq!(got, want);
         }
     }
 }
@@ -1297,6 +1347,9 @@ fn refuse_or_land(
 /// empty page, unknown `iconType` values, malformed `uniqueIdentifier` values; the phone drops
 /// or adds an app or reports an unknown `ApplicationType`; targets include layouts `validate`
 /// refuses.
+///
+/// Round 5: "the target" includes the cell of every item on the sim's own state, not only the
+/// order a read shows (P18).
 ///
 /// Runs `PROPTEST_CASES` cases (64 by default) from `PROPTEST_RNG_SEED` when set. Prints how
 /// many profile runs landed a write, and fails if none did: a property that only refuses

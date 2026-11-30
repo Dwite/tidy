@@ -50,14 +50,14 @@ pub enum WebItemRemoval {
 /// The form of the `iconState` of a write (spec §2.2, P1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StateForm {
-    /// `{buttonBar, iconLists, ignored[, listUniqueIdentifiers, listMetadata]}`. The only form that
+    /// `{buttonBar, iconLists, ignored, listUniqueIdentifiers, listMetadata}`. The only form that
     /// can say which apps stay in the App Library (P1, P2) and that can carry pins.
     #[default]
     Dict,
     /// `[dock, page, ...]`, the form a read returns. The write carries no `ignored`, so
-    /// SpringBoard puts every app it was not told about on a page (P1). Validation allows this
-    /// form only when no app is off the screen and no pin or web item removal needs `Dict`. For
-    /// the phone experiment that tests whether the form a read returns is also accepted back.
+    /// SpringBoard puts every app it was not told about on a page (P1), and no pins. Every write
+    /// pins every item (P18), so validation and `build_payload` refuse this form. Kept for the
+    /// phone experiment that tests whether the form a read returns is also accepted back.
     List,
 }
 
@@ -81,7 +81,8 @@ pub struct WireFlags {
     pub date_precision: DatePrecision,
     pub ignored_hidden: IgnoredHidden,
     pub web_item_removal: WebItemRemoval,
-    /// Pins are written only when this is on and the grid is 4 x 6 (spec §6).
+    /// Pins are written only when this is on and the grid is 4 x 6 (spec §6). Every write pins
+    /// every item (P18), so with this off every write is refused.
     pub pins_enabled: bool,
     pub state_form: StateForm,
     pub plist_format: PlistFormat,

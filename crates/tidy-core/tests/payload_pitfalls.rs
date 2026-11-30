@@ -619,6 +619,8 @@ fn pins_of_the_gapped_page(d: &SimDevice) -> (usize, Vec<(String, u8)>) {
     )
 }
 
+/// The sim closes the gaps of a page a write sends without pins. Tidy's own payload pins every
+/// item (round 5), so the pins are taken out here to show the hazard.
 #[test]
 fn p18_sim_catches_closed_gaps() {
     let mut d = dev(&Quirks::ios26_6());
@@ -626,7 +628,10 @@ fn p18_sim_catches_closed_gaps() {
     let src = read(&mut d);
     let inv = inventory(&d);
     let built = payload(&src, &inv, src.layout(), flags()).unwrap();
-    let notes = send(&mut d, &built);
+    let mut state = state_of(&built);
+    state.remove("listUniqueIdentifiers");
+    state.remove("listMetadata");
+    let notes = send_state(&mut d, &Value::Dictionary(state));
     assert!(
         notes
             .iter()
@@ -893,7 +898,8 @@ fn g3_tidy_refuses_a_dock_over_the_grid() {
 
 #[test]
 fn page_ids_come_from_the_caller() {
-    // No pins: no ids, and the closure is not called.
+    // No pin in the draft: every page still gets an id from the closure, and its items are
+    // pinned where they go out (round 5, P18).
     let reply = xml_state(&[], &[vec![app_xml("x.one")]]);
     let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
     let inv = xml_inventory(&["x.one"]);
@@ -904,15 +910,17 @@ fn page_ids_come_from_the_caller() {
         PageUuid::parse("0000AAAA-0000-4000-8000-000000000001").unwrap()
     })
     .unwrap();
-    assert_eq!(calls, 0);
-    assert_eq!(built.page_uuids().len(), 0);
-    assert!(
-        !built
-            .state()
-            .as_dictionary()
-            .unwrap()
-            .contains_key("listMetadata")
-    );
+    assert_eq!(calls, 1);
+    assert_eq!(built.page_uuids().len(), 1);
+    let fixed = built.state().as_dictionary().unwrap()["listMetadata"]
+        .as_dictionary()
+        .unwrap()["0000AAAA-0000-4000-8000-000000000001"]
+        .as_dictionary()
+        .unwrap()["fixedLocations"]
+        .clone();
+    let mut want = Dictionary::new();
+    want.insert("x.one".to_owned(), Value::Integer(0.into()));
+    assert_eq!(fixed, Value::Dictionary(want));
 
     // A changed inventory is refused.
     let other = xml_inventory(&["x.one", "x.new"]);

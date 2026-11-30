@@ -10,10 +10,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use plist::{Dictionary, Value};
-use sim_kit::{Read, inventory, plan};
+use sim_kit::{Read, inventory, plan, read, send, uuids};
 use tidy_core::item::WIDGET_KEYS_REWRITTEN;
-use tidy_core::{Grid, KeepRule, RawReply, Session, Violation, WireFlags};
-use tidy_sim::{App, Quirks, SbState, SetOutcome, SimDevice};
+use tidy_core::{
+    Cell, DisplayId, Grid, ItemId, KeepRule, RawReply, Session, Violation, WireFlags, build_payload,
+};
+use tidy_sim::fixture::gapped_page;
+use tidy_sim::{App, Icon, Quirks, SbState, SetOutcome, SimDevice};
 
 fn s(v: &str) -> Value {
     Value::String(v.to_owned())
@@ -241,4 +244,49 @@ fn r5_f1_the_sim_rewrites_only_the_keys_core_lists() {
     // Each listed key is one the sim does rewrite: the table is not wider than the evidence.
     let listed: BTreeSet<String> = WIDGET_KEYS_REWRITTEN.map(str::to_owned).into();
     assert_eq!(seen_rewrite, listed);
+}
+
+// ---- 2: no profile keeps a pin the draft does not have -----------------------------------------
+
+/// Finding 2: the phone holds `x.b` pinned at cell 8 (a read shows neither the pin nor the
+/// gap, P18). The draft pins it at 8, then unpins it: the target is two apps, unpinned, on
+/// cells 0 and 1. On a8304c3 the page went out without pins, the ideal profile kept the old pin
+/// (`[0, 8]`) and the iOS profiles closed the gap (`[0, 1]`); the readback order is the same
+/// for both. Every item now goes out pinned at the draft's cell, so every profile lands `[0, 1]`.
+#[test]
+fn r5_f2_a_removed_pin_lands_on_the_drafts_cell_on_every_profile() {
+    for (name, quirks) in Quirks::profiles() {
+        let mut state = SbState::empty();
+        for id in ["x.a", "x.b"] {
+            state.install(App::user(id, "Fake"));
+        }
+        let page = gapped_page(
+            &mut state,
+            vec![Icon::app("x.a"), Icon::app("x.b")],
+            &[0, 8],
+        );
+        state.pages = vec![page];
+        let mut dev = SimDevice::new(state, quirks);
+        let src = read(&mut dev);
+        let inv = inventory(&dev);
+        let mut session = Session::read(&src.reply, Arc::new(Grid::default()))
+            .unwrap()
+            .0;
+        let b = ItemId::Display(DisplayId::parse("x.b").unwrap());
+        session.pin(&b, Cell::new(8).unwrap()).unwrap();
+        session.unpin(&b).unwrap();
+        let v = plan(&src, &inv, session.layout(), WireFlags::default()).unwrap();
+        let built = build_payload(&v, &inv, &mut uuids()).unwrap();
+        send(&mut dev, &built);
+        let cells: Vec<(String, u8)> = dev.state().pages[0]
+            .slots
+            .iter()
+            .map(|s| (s.icon.id.clone(), s.cell))
+            .collect();
+        assert_eq!(
+            cells,
+            [("x.a".to_owned(), 0), ("x.b".to_owned(), 1)],
+            "{name}"
+        );
+    }
 }
