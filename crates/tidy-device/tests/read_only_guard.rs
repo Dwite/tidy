@@ -182,6 +182,7 @@ const ALLOWED_MUX_LITERALS: &[&str] = &[
     "USB",
     "PairRecordData",
     "Number",
+    "Result",
     "USBMUXD_SOCKET_ADDRESS",
     "/var/run/usbmuxd",
     "an XML plist write to a Vec cannot fail",

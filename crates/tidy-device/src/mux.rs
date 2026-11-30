@@ -3,20 +3,31 @@
 //!
 //! usbmuxd frames each message with a 16-byte little-endian header: total length (header included),
 //! version (1, XML plist), message type (8, plist) and a tag, then the plist. The reader checks the length
-//! against [`MAX_REPLY`] before it allocates (G2). `idevice`'s own usbmuxd client allocates whatever the
-//! length field says, so tidy does not use it.
+//! against [`MAX_REPLY`] before it allocates (G2), and the version, message type and echoed tag before it
+//! reads the body. The body goes through core's bounded parse with [`LIMITS`], so deep nesting cannot
+//! overflow the stack. `idevice`'s own usbmuxd client allocates whatever the length field says, so tidy
+//! does not use it.
 
 #[cfg(unix)]
 use std::path::PathBuf;
 
+use bytes::Bytes;
 use plist::{Dictionary, Value};
-use tidy_core::{DeviceError, Udid};
+use tidy_core::{DecodeLimits, DeviceError, RawReply, Udid};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::scrub::detail;
 
 /// Largest usbmuxd reply body. A device list or a pair record is a few KiB.
 pub(crate) const MAX_REPLY: u32 = 1024 * 1024;
+
+/// Bounds on the plist of one usbmuxd reply. A `ListDevices` reply is 4 levels deep and about 30 nodes
+/// per phone. A pair record reply is one dictionary of a few keys.
+const LIMITS: DecodeLimits = DecodeLimits {
+    max_bytes: MAX_REPLY as usize,
+    max_depth: 8,
+    max_nodes: 16 * 1024,
+};
 
 const HEADER: u32 = 16;
 const VERSION_XML: u32 = 1;
@@ -130,17 +141,29 @@ pub(crate) async fn exchange<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     socket.write_all(&request.packet(tag)).await.map_err(io)?;
     let mut head = [0u8; HEADER as usize];
     socket.read_exact(&mut head).await.map_err(io)?;
-    let total = u32::from_le_bytes(head[..4].try_into().expect("4 bytes"));
-    let Some(len) = total.checked_sub(HEADER).filter(|&l| l > 0) else {
+    let word = |i: usize| u32::from_le_bytes(head[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
+    let Some(len) = word(0).checked_sub(HEADER).filter(|&l| l > 0) else {
         return Err(DeviceError::Protocol("usbmuxd reply header is short"));
     };
     if len > max {
         return Err(DeviceError::TooLarge(len));
     }
+    if word(1) != VERSION_XML || word(2) != MESSAGE_PLIST {
+        return Err(DeviceError::Protocol(
+            "usbmuxd reply is not an XML plist message",
+        ));
+    }
+    if word(3) != tag {
+        return Err(DeviceError::Protocol(
+            "usbmuxd reply tag is not the request's",
+        ));
+    }
     let mut body = vec![0u8; len as usize];
     socket.read_exact(&mut body).await.map_err(io)?;
-    match plist::from_bytes::<Value>(&body) {
-        Ok(Value::Dictionary(d)) => Ok(d),
+    let reply = RawReply::parse_with(Bytes::from(body), &LIMITS)
+        .map_err(|_| DeviceError::Protocol("usbmuxd reply is not a usable plist"))?;
+    match reply.value() {
+        Value::Dictionary(d) => Ok(d.clone()),
         _ => Err(DeviceError::Protocol(
             "usbmuxd reply is not a plist dictionary",
         )),
@@ -182,8 +205,13 @@ pub(crate) fn pair_record(reply: &Dictionary) -> Result<&[u8], DeviceError> {
     }
 }
 
-/// Checks a `Connect` result. 0 is success; 3 means the phone refused the port.
+/// Checks a `Connect` result: a `Result` message whose `Number` is 0. 3 means the phone refused the port.
 pub(crate) fn connected(reply: &Dictionary) -> Result<(), DeviceError> {
+    if reply.get("MessageType").and_then(Value::as_string) != Some("Result") {
+        return Err(DeviceError::Protocol(
+            "usbmuxd connect reply is not a Result",
+        ));
+    }
     match reply.get("Number").and_then(Value::as_unsigned_integer) {
         Some(0) => Ok(()),
         Some(2) => Err(DeviceError::Gone),
@@ -200,12 +228,34 @@ mod tests {
 
     use super::*;
 
-    fn reply_with_header(total: u32) -> Vec<u8> {
+    /// The tag `serve` sends its request with.
+    const TAG: u32 = 7;
+
+    fn header(total: u32, version: u32, message: u32, tag: u32) -> Vec<u8> {
         let mut out = Vec::new();
-        for word in [total, VERSION_XML, MESSAGE_PLIST, 0] {
+        for word in [total, version, message, tag] {
             out.extend_from_slice(&word.to_le_bytes());
         }
         out
+    }
+
+    fn reply_with_header(total: u32) -> Vec<u8> {
+        header(total, VERSION_XML, MESSAGE_PLIST, TAG)
+    }
+
+    fn framed_reply(body: &[u8]) -> Vec<u8> {
+        let mut bytes = reply_with_header(u32::try_from(body.len()).unwrap() + HEADER);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn result_xml(number: u64) -> Vec<u8> {
+        let mut d = Dictionary::new();
+        d.insert("MessageType".into(), "Result".into());
+        d.insert("Number".into(), number.into());
+        let mut body = Vec::new();
+        Value::Dictionary(d).to_writer_xml(&mut body).unwrap();
+        body
     }
 
     async fn serve(bytes: Vec<u8>, max: u32) -> Result<Dictionary, DeviceError> {
@@ -217,7 +267,7 @@ mod tests {
             // Keep the pipe open, so a reader that wants more bytes waits instead of seeing EOF.
             std::future::pending::<()>().await;
         });
-        exchange(&mut client, &MuxRequest::ListDevices, 7, max).await
+        exchange(&mut client, &MuxRequest::ListDevices, TAG, max).await
     }
 
     #[tokio::test]
@@ -238,17 +288,58 @@ mod tests {
 
     #[tokio::test]
     async fn a_good_reply_round_trips() {
-        let mut body = Vec::new();
+        let body = result_xml(0);
+        let got = serve(framed_reply(&body), MAX_REPLY).await.unwrap();
+        let want: Value = plist::from_bytes(&body).unwrap();
+        assert_eq!(&got, want.as_dictionary().unwrap());
+        assert!(connected(&got).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_a_wrong_header_is_refused() {
+        let body = result_xml(0);
+        let total = u32::try_from(body.len()).unwrap() + HEADER;
+        for head in [
+            header(total, 0, MESSAGE_PLIST, TAG),
+            header(total, VERSION_XML, 1, TAG),
+            header(total, VERSION_XML, MESSAGE_PLIST, TAG + 1),
+        ] {
+            let mut bytes = head;
+            bytes.extend_from_slice(&body);
+            assert!(matches!(
+                serve(bytes, MAX_REPLY).await,
+                Err(DeviceError::Protocol(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn deep_nesting_under_the_size_cap_is_a_protocol_error() {
+        // About 750 KiB, under `MAX_REPLY`. A recursive parse of 50 000 levels overflows the stack.
+        let n = 50_000;
+        let body = format!(
+            "<?xml version=\"1.0\"?><plist version=\"1.0\">{}{}</plist>",
+            "<array>".repeat(n),
+            "</array>".repeat(n)
+        );
+        assert!(body.len() < MAX_REPLY as usize);
+        assert!(matches!(
+            serve(framed_reply(body.as_bytes()), MAX_REPLY).await,
+            Err(DeviceError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn connect_needs_a_result_message() {
         let mut d = Dictionary::new();
         d.insert("Number".into(), 0.into());
-        Value::Dictionary(d.clone())
-            .to_writer_xml(&mut body)
-            .unwrap();
-        let mut bytes = reply_with_header(u32::try_from(body.len()).unwrap() + HEADER);
-        bytes.extend_from_slice(&body);
-        let got = serve(bytes, MAX_REPLY).await.unwrap();
-        assert_eq!(got, d);
-        assert!(connected(&got).is_ok());
+        assert!(matches!(connected(&d), Err(DeviceError::Protocol(_))));
+        d.insert("MessageType".into(), "Attached".into());
+        assert!(matches!(connected(&d), Err(DeviceError::Protocol(_))));
+        d.insert("MessageType".into(), "Result".into());
+        assert_eq!(connected(&d), Ok(()));
+        d.insert("Number".into(), 2.into());
+        assert_eq!(connected(&d), Err(DeviceError::Gone));
     }
 
     #[test]

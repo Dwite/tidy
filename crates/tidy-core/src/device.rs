@@ -14,8 +14,8 @@ use bytes::Bytes;
 use crate::id::BundleId;
 use crate::raw::RawReply;
 
-/// A device UDID. Display and Debug show only the first and last 4 characters, so a log line or a panic
-/// message never carries the full value. [`Udid::as_str`] gives the full value.
+/// A device UDID. Display and Debug show only the first and last 4 characters (nothing for a short one), so
+/// a log line or a panic message never carries the full value. [`Udid::as_str`] gives the full value.
 ///
 /// Only ASCII hex digits and `-` are accepted, 8 to 64 characters. That also makes the value safe as a
 /// directory name.
@@ -43,10 +43,17 @@ impl Udid {
         &self.0
     }
 
-    /// First and last 4 characters, for logs.
+    /// First and last 4 characters, for logs. A UDID shorter than [`Self::SHOWN_FROM`] shows nothing, since
+    /// its ends would give away most or all of it.
     pub fn redacted(&self) -> String {
+        if self.0.len() < Self::SHOWN_FROM {
+            return "…".to_owned();
+        }
         format!("{}…{}", &self.0[..4], &self.0[self.0.len() - 4..])
     }
+
+    /// Shortest UDID whose ends [`Self::redacted`] shows. Real UDIDs are 25 or 40 characters.
+    const SHOWN_FROM: usize = 16;
 
     /// Case-insensitive equality. usbmuxd and lockdown may disagree on case.
     pub fn same_device(&self, other: &Self) -> bool {
@@ -279,6 +286,19 @@ mod tests {
         assert_eq!(u.to_string(), "0000…6F70");
         assert_eq!(format!("{u:?}"), "Udid(0000…6F70)");
         assert_eq!(u.as_str(), "00008110-001A2B3C4D5E6F70");
+    }
+
+    #[test]
+    fn a_short_udid_prints_nothing_of_itself() {
+        for s in ["01234567", "0123456789abcde"] {
+            let u = Udid::parse(s).unwrap();
+            assert_eq!(u.to_string(), "…");
+            assert_eq!(format!("{u:?}"), "Udid(…)");
+        }
+        assert_eq!(
+            Udid::parse("0123456789abcdef").unwrap().to_string(),
+            "0123…cdef"
+        );
     }
 
     #[test]

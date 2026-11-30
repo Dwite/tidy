@@ -5,11 +5,12 @@
 //!
 //! The reply can come as several messages. Like libimobiledevice's `instproxy_lookup`, tidy reads messages
 //! until one has `Status` `Complete`. Unlike it, tidy fails closed: the reply is whole only when exactly one
-//! message held a `LookupResult` and a `Complete` status arrived. Every entry must have a matching
-//! `CFBundleIdentifier` and a known `ApplicationType`.
+//! message held a `LookupResult` and a `Complete` status arrived. Every entry must have a valid bundle id as
+//! its key, a `CFBundleIdentifier` equal to that key, and a known `ApplicationType`. A repeated dictionary
+//! key (two `LookupResult`s in one message, say) fails the core parse before this code sees the message.
 
 use plist::Value;
-use tidy_core::{DeviceError, InventoryFault, RawInventory, RawReply};
+use tidy_core::{BundleId, DeviceError, InventoryFault, RawInventory, RawReply};
 
 use crate::session::Replies;
 
@@ -74,6 +75,9 @@ fn check_apps(apps: &Value) -> Result<(), DeviceError> {
         let Value::Dictionary(entry) = entry else {
             return Err(partial("an entry is not a dictionary"));
         };
+        if BundleId::parse(key).is_err() {
+            return Err(partial("an entry has an empty bundle id"));
+        }
         match entry.get("CFBundleIdentifier").and_then(Value::as_string) {
             Some(id) if id == key => {}
             _ => return Err(partial("an entry has no matching CFBundleIdentifier")),
@@ -228,6 +232,16 @@ mod tests {
         assert!(is_partial(&run(vec![lookup(
             "Complete",
             "<key>fake.one</key><string>x</string>"
+        )])));
+    }
+
+    #[test]
+    fn an_empty_bundle_id_is_partial() {
+        // An empty key and an empty CFBundleIdentifier match each other, so only the id check stops them.
+        let empty = app("", "User");
+        assert!(is_partial(&run(vec![lookup(
+            "Complete",
+            &(app("fake.one", "User") + &empty)
         )])));
     }
 

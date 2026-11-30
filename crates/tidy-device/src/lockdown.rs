@@ -5,7 +5,7 @@
 //! field says, so tidy does not use it.
 
 use plist::{Dictionary, Value};
-use tidy_core::{DeviceError, RawReply, Udid};
+use tidy_core::{DecodeLimits, DeviceError, RawReply, Udid};
 
 use crate::scrub::detail;
 
@@ -14,6 +14,13 @@ pub(crate) const PORT: u16 = 62078;
 
 /// Largest lockdown reply. Real ones are under 4 KiB `[inf]`.
 pub(crate) const MAX_REPLY: u32 = 1024 * 1024;
+
+/// Bounds on the plist of one lockdown reply. The replies tidy asks for are one flat dictionary.
+const LIMITS: DecodeLimits = DecodeLimits {
+    max_bytes: MAX_REPLY as usize,
+    max_depth: 8,
+    max_nodes: 4 * 1024,
+};
 
 const LABEL: &str = "tidy";
 
@@ -63,7 +70,7 @@ impl LockdownRequest<'_> {
 
 /// The reply as a dictionary, with a lockdown `Error` turned into an error.
 pub(crate) fn reply(bytes: Vec<u8>) -> Result<Dictionary, DeviceError> {
-    let reply = RawReply::parse(bytes.into())
+    let reply = RawReply::parse_with(bytes.into(), &LIMITS)
         .map_err(|_| DeviceError::Protocol("lockdown reply is not a usable plist"))?;
     let Value::Dictionary(d) = reply.value() else {
         return Err(DeviceError::Protocol("lockdown reply is not a dictionary"));
@@ -143,6 +150,18 @@ mod tests {
         assert!(matches!(e, DeviceError::DeviceSaid(_)));
         assert!(!e.to_string().contains("Alice"));
         assert!(!format!("{e:?}").contains("Alice"));
+    }
+
+    #[test]
+    fn deep_or_repeated_replies_are_refused() {
+        let deep = format!(
+            "<key>Value</key>{}{}",
+            "<array>".repeat(20),
+            "</array>".repeat(20)
+        );
+        assert!(matches!(reply(xml(&deep)), Err(DeviceError::Protocol(_))));
+        let twice = "<key>Port</key><integer>1</integer><key>Port</key><integer>2</integer>";
+        assert!(matches!(reply(xml(twice)), Err(DeviceError::Protocol(_))));
     }
 
     #[test]

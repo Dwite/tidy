@@ -294,6 +294,32 @@ async fn inventory_fails_closed() {
 }
 
 #[tokio::test]
+async fn two_lookup_results_in_one_message_are_refused() {
+    // The first `LookupResult` is partial, the second whole. A parse that kept either one would hide the
+    // other, so the message is not a reply at all.
+    let entry = |id: &str| {
+        format!(
+            "<key>{id}</key><dict><key>CFBundleIdentifier</key><string>{id}</string>\
+             <key>ApplicationType</key><string>User</string></dict>"
+        )
+    };
+    let doc = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+         <key>LookupResult</key><dict>{}</dict>\
+         <key>LookupResult</key><dict>{}{}</dict>\
+         <key>Status</key><string>Complete</string></dict></plist>",
+        entry("fake.one"),
+        entry("fake.one"),
+        entry("fake.two"),
+    );
+    let s = session(Scripted::serving(doc.as_bytes()));
+    assert!(matches!(
+        s.read_inventory().await,
+        Err(DeviceError::Protocol(_))
+    ));
+}
+
+#[tokio::test]
 async fn inventory_reads_until_complete() {
     let mut result = apps(&[("fake.one", "User")]);
     result.as_dictionary_mut().unwrap().remove("Status");
