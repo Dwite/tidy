@@ -109,7 +109,7 @@ fn dragging_app_1_onto_slot_6_reorders_the_grid() {
     let [x6, y6] = center(rect(&before, "app-6"));
     let script = json!({"events": [
         {"t": 0.2, "type": "drag", "key": "app-1", "dx": x6 - x1, "dy": y6 - y1, "dur": 0.6},
-        {"t": 0.5, "type": "mark", "name": "mid"},
+        {"t": 0.75, "type": "mark", "name": "mid"},
         {"t": 2.0, "type": "mark", "name": "end"},
     ]});
     let script_path = dir.join("drag-app-1-to-slot-6.json");
@@ -150,6 +150,14 @@ fn dragging_app_1_onto_slot_6_reorders_the_grid() {
             theme,
         ]);
     }
+
+    let during = tree(&dir.join("tree-during-light.json"));
+    assert_eq!(during["animating"], true, "icons are still moving mid-drag");
+    let (x2_before, x2_during) = (rect(&before, "app-2")[0], rect(&during, "app-2")[0]);
+    assert!(
+        x2_during < x2_before - 1.0,
+        "App 2 steps aside toward slot 1 while App 1 is held: x {x2_before} -> {x2_during}"
+    );
 
     let after = tree(&dir.join("tree-after-light.json"));
     assert_eq!(
