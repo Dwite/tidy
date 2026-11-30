@@ -35,7 +35,7 @@ fn widget_page(n: usize, read: bool) -> RawReply {
     }
     let root = Value::Array(vec![Value::Array(vec![]), Value::Array(page)]);
     let mut out = Vec::new();
-    root.to_writer_xml(&mut out).unwrap();
+    root.to_writer_binary(&mut out).unwrap();
     RawReply::parse(Bytes::from(out)).unwrap()
 }
 

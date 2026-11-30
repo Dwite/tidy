@@ -131,7 +131,12 @@ const KNOWN_TOP_LEVEL: [&str; 3] = ["buttonBar", "iconLists", "ignored"];
 /// An envelope is a dictionary with an `error` or `Error` key and no state. Spec §1.3.
 /// The device crate calls this on the raw reply, before any decode.
 pub fn error_envelope(reply: &RawReply) -> Option<Arc<str>> {
-    let Value::Dictionary(d) = reply.value() else {
+    error_envelope_in(reply.value())
+}
+
+/// [`error_envelope`] of any parsed value: a reply or a protocol message (`RawMessage`).
+pub fn error_envelope_in(value: &Value) -> Option<Arc<str>> {
+    let Value::Dictionary(d) = value else {
         return None;
     };
     let msg = d.get("error").or_else(|| d.get("Error"))?;
@@ -787,15 +792,11 @@ fn build_pages(
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
 
     use super::*;
 
     fn reply(body: &str) -> RawReply {
-        RawReply::parse(Bytes::from(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">{body}</plist>"
-        )))
-        .unwrap()
+        RawReply::parse(crate::raw::xml_body_to_binary(body)).unwrap()
     }
 
     fn run(body: &str) -> (Layout, Vec<DecodeNote>) {

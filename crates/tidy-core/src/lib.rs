@@ -37,7 +37,7 @@ pub use compare::{
     AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, TargetHeld, Tolerance, Unproven,
     Unverifiable, Verdict, WriteFacts, compare,
 };
-pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope};
+pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope, error_envelope_in};
 pub use device::{
     BadUdid, Detail, Device, DeviceError, DeviceInfo, InventoryFault, Op, RawInventory, RawMetrics,
     Transport, Udid,
@@ -54,5 +54,5 @@ pub use item::{
 pub use layout::{Grid, GridSource, Layout, LayoutError, Page, PageLock, Pins, ReadOnly};
 pub use nonempty::NonEmptyVec;
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
-pub use raw::{DecodeLimits, RawDict, RawError, RawReply};
+pub use raw::{DecodeLimits, RawDict, RawError, RawMessage, RawReply};
 pub use session::Session;

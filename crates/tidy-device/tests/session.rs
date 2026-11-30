@@ -50,17 +50,33 @@ async fn icon_state_request_has_the_exact_shape() {
 #[tokio::test]
 async fn icon_state_reply_is_kept_byte_for_byte() {
     // Fractional date: a typed read would have truncated it.
-    let date = "<array><date>2026-11-30T10:11:12.5Z</date></array>";
-    let reply =
-        format!("<?xml version=\"1.0\"?><plist version=\"1.0\">{date}</plist>").into_bytes();
+    let at = std::time::UNIX_EPOCH + Duration::new(1_796_040_672, 500_000_000);
+    let reply = binary(&Value::Array(vec![Value::Date(at.into())]));
     let s = session(Scripted::serving(&reply));
     let got = s.read_icon_state().await.unwrap();
     assert_eq!(got.bytes().as_ref(), reply.as_slice());
 }
 
 #[tokio::test]
+async fn an_xml_springboard_reply_is_refused() {
+    // A phone sends SpringBoard replies as binary plists. The XML reader reads distinct inputs as
+    // one value (CDATA, leap seconds), so XML is never a reply.
+    let reply = xml(&Value::Array(vec![]));
+    let s = session(Scripted::serving(&reply));
+    assert_eq!(
+        s.read_icon_state().await.unwrap_err(),
+        DeviceError::Protocol("reply is not a binary plist")
+    );
+    let s = session(Scripted::serving(&xml(&dict(vec![]))));
+    assert!(matches!(
+        s.read_metrics().await,
+        Err(DeviceError::Protocol(_))
+    ));
+}
+
+#[tokio::test]
 async fn error_envelope_is_device_said_not_a_value() {
-    let reply = xml(&dict(vec![(
+    let reply = binary(&dict(vec![(
         "error",
         "InvalidService com.example.app".into(),
     )]));
@@ -70,7 +86,7 @@ async fn error_envelope_is_device_said_not_a_value() {
         panic!("expected DeviceSaid, got {err:?}");
     };
     assert_eq!(detail.reveal(), "InvalidService <bundle-id>");
-    let reply = xml(&dict(vec![("Error", Value::Integer(5.into()))]));
+    let reply = binary(&dict(vec![("Error", Value::Integer(5.into()))]));
     let s = session(Scripted::serving(&reply));
     assert!(matches!(
         s.read_metrics().await,

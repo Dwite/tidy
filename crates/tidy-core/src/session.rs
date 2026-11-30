@@ -262,8 +262,6 @@ impl Session {
 mod tests {
     use std::num::NonZeroU32;
 
-    use bytes::Bytes;
-
     use super::*;
     use crate::compare::{ReadbackPolicy, WriteFacts};
     use crate::decode::DecodeError;
@@ -287,9 +285,8 @@ mod tests {
             body.extend(p.iter().map(|n| app(*n)));
             body.push_str("</array>");
         }
-        RawReply::parse(Bytes::from(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <plist version=\"1.0\"><array><array/>{body}</array></plist>"
+        RawReply::parse(crate::raw::xml_body_to_binary(&format!(
+            "<array><array/>{body}</array>"
         )))
         .unwrap()
     }

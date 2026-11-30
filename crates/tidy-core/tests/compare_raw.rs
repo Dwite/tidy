@@ -45,7 +45,7 @@ fn sites(v: &Verdict) -> Vec<Site> {
 
 fn reply_of(v: &Value) -> RawReply {
     let mut out = Vec::new();
-    v.to_writer_xml(&mut out).unwrap();
+    v.to_writer_binary(&mut out).unwrap();
     RawReply::parse(Bytes::from(out)).unwrap()
 }
 

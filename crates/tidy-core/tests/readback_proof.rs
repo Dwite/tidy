@@ -70,7 +70,7 @@ fn legacy_with(spec: &Spec, key: &str, extra: Value) -> RawReply {
         (key, extra),
     ]);
     let mut bytes = Vec::new();
-    root.to_writer_xml(&mut bytes).unwrap();
+    root.to_writer_binary(&mut bytes).unwrap();
     RawReply::parse(Bytes::from(bytes)).unwrap()
 }
 

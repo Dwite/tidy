@@ -137,7 +137,7 @@ impl Spec {
                 .map(|p| Value::Array(p.iter().map(value).collect())),
         );
         let mut bytes = Vec::new();
-        Value::Array(out).to_writer_xml(&mut bytes).unwrap();
+        Value::Array(out).to_writer_binary(&mut bytes).unwrap();
         RawReply::parse(Bytes::from(bytes)).unwrap()
     }
 }

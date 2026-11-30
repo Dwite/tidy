@@ -10,7 +10,7 @@ use plist::{Dictionary, Value};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use tidy_core::{
-    DecodeError, DecodeLimits, Grid, ItemId, Layout, PageLock, RawReply, Session, Tile,
+    DecodeError, DecodeLimits, Grid, ItemId, Layout, PageLock, RawMessage, RawReply, Session, Tile,
 };
 
 use common::{all_ids, folders, read_layout};
@@ -181,7 +181,9 @@ fn to_reply(v: &Value, binary: bool) -> Option<RawReply> {
     if binary {
         v.to_writer_binary(&mut out).ok()?;
     } else {
+        // Replies are binary only: the XML events, written as binary.
         v.to_writer_xml(&mut out).ok()?;
+        out = common::try_xml_to_binary(&out)?;
     }
     RawReply::parse(Bytes::from(out)).ok()
 }
@@ -273,6 +275,7 @@ proptest! {
         for prefix in [&b"bplist00"[..], &b"<?xml version=\"1.0\"?><plist><array>"[..]] {
             let mut b = prefix.to_vec();
             b.extend_from_slice(&tail);
+            let _ = RawMessage::parse_with(Bytes::from(b.clone()), &DecodeLimits::default());
             if let Ok(r) = RawReply::parse_with(Bytes::from(b), &DecodeLimits::default()) {
                 let _ = decode_default(&r);
             }

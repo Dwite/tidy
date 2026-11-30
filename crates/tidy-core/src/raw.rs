@@ -1,16 +1,27 @@
 //! The raw layer (O§2.2): the exact bytes of one reply, plus their bounded parse.
 //!
-//! [`RawReply::parse`] is the only way to make a reply. It reads plist events and builds the
-//! value on a heap stack, so hostile nesting never grows the call stack. It stops at
-//! [`DecodeLimits`] (G2). Every later walk over the value is bounded by those limits.
+//! [`RawReply::parse`] is the only way to make a reply. It accepts only a binary plist: a real
+//! phone sends SpringBoard replies as `bplist00`. The XML reader collapses distinct inputs to one
+//! value (it drops CDATA sections and reads a leap second as the second before it), so an XML
+//! reply could read equal to a target it is not. A binary date is accepted only in the one
+//! encoding `plist` writes for it, so two different dates never parse to one value.
+//!
+//! [`RawMessage`] is for protocol messages that are XML by protocol (lockdown, usbmuxd) or whose
+//! form was never measured (Installation Proxy). It reads XML too, and refuses CDATA and any date
+//! outside a strict form. It never becomes a [`RawReply`], so decode and compare never see XML.
+//!
+//! Both read plist events and build the value on a heap stack, so hostile nesting never grows the
+//! call stack. They stop at [`DecodeLimits`] (G2). Every later walk over the value is bounded by
+//! those limits.
 //!
 //! A dictionary with a repeated key is an error. Keeping either value would hide the other one.
 
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use plist::stream::{Event, Reader};
+use plist::stream::{BinaryReader, Event, OwnedEvent, XmlReader};
 use plist::{Dictionary, Value};
 
 /// Bounds on one reply (G2).
@@ -56,6 +67,23 @@ pub enum RawError {
     TooManyNodes { max: usize },
     #[error("not a valid plist: {0}")]
     Plist(Arc<str>),
+    /// A reply must be a binary plist (`bplist00`). XML and ASCII plists are refused.
+    #[error("reply is not a binary plist")]
+    NotBinary,
+    /// A binary date that is not the encoding `plist` writes for the date it reads as. Two such
+    /// encodings (`0.0` and `-0.0`, or two values under 1 ns apart) would read as one date.
+    #[error("binary plist date {bits:#018x} is not in canonical form")]
+    NonCanonicalDate { bits: u64 },
+    /// A message is neither a binary plist nor UTF-8 text.
+    #[error("message is neither a binary plist nor UTF-8 XML")]
+    NotUtf8,
+    /// An XML message holds a CDATA section. The XML reader drops its text.
+    #[error("XML plist holds a CDATA section")]
+    XmlCdata,
+    /// An XML date outside `YYYY-MM-DDTHH:MM:SS[.f{1,9}](Z|±HH:MM)` with hours under 24 and
+    /// minutes and seconds under 60. The reader reads a leap second as the second before it.
+    #[error("XML plist date is not in the strict form")]
+    XmlDate,
 }
 
 /// One reply: the bytes as the phone sent them, and their parse.
@@ -80,15 +108,13 @@ impl RawReply {
         Self::parse_with(bytes, &DecodeLimits::default())
     }
 
-    /// Parse XML, binary or ASCII plist bytes, within `limits`.
+    /// Parse binary plist bytes, within `limits`. Anything else is [`RawError::NotBinary`].
     pub fn parse_with(bytes: Bytes, limits: &DecodeLimits) -> Result<Self, RawError> {
-        if bytes.len() > limits.max_bytes {
-            return Err(RawError::TooLarge {
-                len: bytes.len(),
-                max: limits.max_bytes,
-            });
+        check_len(&bytes, limits)?;
+        if !is_binary(&bytes) {
+            return Err(RawError::NotBinary);
         }
-        let value = build_value(&bytes, limits)?;
+        let value = parse_binary(&bytes, limits)?;
         Ok(Self { bytes, value })
     }
 
@@ -99,6 +125,216 @@ impl RawReply {
 
     pub fn value(&self) -> &Value {
         &self.value
+    }
+}
+
+/// One protocol message: lockdown, usbmuxd or Installation Proxy. Binary or XML.
+///
+/// Never a layout: there is no way from a `RawMessage` to a [`RawReply`]. A binary message
+/// follows the [`RawReply`] rules. An XML message must be UTF-8, and is refused when it holds a
+/// CDATA section or a date outside the strict form (see [`RawError::XmlDate`]), the two places
+/// where the XML reader reads distinct inputs as one value.
+#[derive(Clone, Debug)]
+pub struct RawMessage {
+    bytes: Bytes,
+    value: Value,
+}
+
+impl PartialEq for RawMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl RawMessage {
+    /// Parse with [`DecodeLimits::default`].
+    pub fn parse(bytes: Bytes) -> Result<Self, RawError> {
+        Self::parse_with(bytes, &DecodeLimits::default())
+    }
+
+    /// Parse binary or strict XML plist bytes, within `limits`.
+    pub fn parse_with(bytes: Bytes, limits: &DecodeLimits) -> Result<Self, RawError> {
+        check_len(&bytes, limits)?;
+        let value = if is_binary(&bytes) {
+            parse_binary(&bytes, limits)?
+        } else {
+            let text = std::str::from_utf8(&bytes).map_err(|_| RawError::NotUtf8)?;
+            check_xml(text)?;
+            build_value(XmlReader::new(Cursor::new(&bytes[..])), limits)?
+        };
+        Ok(Self { bytes, value })
+    }
+
+    /// The exact bytes of the message.
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+}
+
+const BINARY_MAGIC: &[u8] = b"bplist00";
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.starts_with(BINARY_MAGIC)
+}
+
+fn check_len(bytes: &[u8], limits: &DecodeLimits) -> Result<(), RawError> {
+    if bytes.len() > limits.max_bytes {
+        return Err(RawError::TooLarge {
+            len: bytes.len(),
+            max: limits.max_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn parse_binary(bytes: &[u8], limits: &DecodeLimits) -> Result<Value, RawError> {
+    let value = build_value(BinaryReader::new(Cursor::new(bytes)), limits)?;
+    check_binary_dates(bytes)?;
+    Ok(value)
+}
+
+/// 2001-01-01T00:00:00Z, the epoch of binary plist dates, in Unix seconds.
+const PLIST_EPOCH: Duration = Duration::from_hours(271_752); // 978,307,200 s
+
+/// The seconds since the plist epoch that `plist` writes for `t`: the same arithmetic as its
+/// binary writer, so a date reads back to the bits it was written with.
+pub(crate) fn plist_seconds(t: SystemTime) -> f64 {
+    let epoch = UNIX_EPOCH + PLIST_EPOCH;
+    match t.duration_since(epoch) {
+        Ok(d) => d.as_secs_f64(),
+        Err(e) => -e.duration().as_secs_f64(),
+    }
+}
+
+/// Every date object of a binary plist is the encoding `plist` writes for the date it reads as.
+///
+/// Run after the reader accepted the bytes, so the trailer and the offset table are sound. Every
+/// object the offset table lists is checked, also one no reference reaches.
+fn check_binary_dates(bytes: &[u8]) -> Result<(), RawError> {
+    let bad = || shape_err("binary plist trailer is malformed");
+    let trailer = bytes
+        .len()
+        .checked_sub(32)
+        .and_then(|at| bytes.get(at..))
+        .ok_or_else(bad)?;
+    let be = |b: &[u8]| b.iter().fold(0u64, |n, &x| (n << 8) | u64::from(x));
+    let offset_size = usize::from(trailer[6]);
+    let objects = usize::try_from(be(&trailer[8..16])).map_err(|_| bad())?;
+    let table = usize::try_from(be(&trailer[24..32])).map_err(|_| bad())?;
+    if !(1..=8).contains(&offset_size) {
+        return Err(bad());
+    }
+    let table_end = objects
+        .checked_mul(offset_size)
+        .and_then(|n| n.checked_add(table))
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(bad)?;
+    for entry in bytes[table..table_end].chunks_exact(offset_size) {
+        let at = usize::try_from(be(entry)).map_err(|_| bad())?;
+        if bytes.get(at) != Some(&0x33) {
+            continue;
+        }
+        let raw: [u8; 8] = bytes
+            .get(at + 1..at + 9)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(bad)?;
+        let secs = f64::from_be_bytes(raw);
+        if !canonical_date(secs) {
+            return Err(RawError::NonCanonicalDate {
+                bits: secs.to_bits(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `secs` is what `plist` writes for the date it reads `secs` as.
+fn canonical_date(secs: f64) -> bool {
+    let Ok(d) = Duration::try_from_secs_f64(secs.abs()) else {
+        return false;
+    };
+    let epoch = UNIX_EPOCH + PLIST_EPOCH;
+    let t = if secs < 0.0 {
+        epoch.checked_sub(d)
+    } else {
+        epoch.checked_add(d)
+    };
+    t.is_some_and(|t| plist_seconds(t).to_bits() == secs.to_bits())
+}
+
+/// Refuse what the XML reader would read as the same value as another input: a CDATA section
+/// (its text is dropped) and a date outside the strict form (a leap second reads as the second
+/// before it). Conservative: a `<date` inside a comment is checked too.
+fn check_xml(text: &str) -> Result<(), RawError> {
+    if text.contains("<![CDATA[") {
+        return Err(RawError::XmlCdata);
+    }
+    let mut rest = text;
+    while let Some(at) = rest.find("<date") {
+        let after = &rest[at + "<date".len()..];
+        let is_tag = matches!(after.as_bytes().first(), Some(b) if *b == b'>' || *b == b'/' || b.is_ascii_whitespace());
+        if !is_tag {
+            rest = after;
+            continue;
+        }
+        let close = after.find('>').ok_or(RawError::XmlDate)?;
+        if after[..close].ends_with('/') {
+            // `<date/>`: no text. The reader refuses an empty date.
+            rest = &after[close + 1..];
+            continue;
+        }
+        let body = &after[close + 1..];
+        let end = body.find('<').unwrap_or(body.len());
+        if !strict_xml_date(&body[..end]) {
+            return Err(RawError::XmlDate);
+        }
+        rest = &body[end..];
+    }
+    Ok(())
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.f{1,9}](Z|±HH:MM)`, hours under 24, minutes and seconds under 60.
+fn strict_xml_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    let num = |from: usize, to: usize| -> Option<u32> {
+        let part = b.get(from..to)?;
+        part.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| part.iter().fold(0, |n, &d| n * 10 + u32::from(d - b'0')))
+    };
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    let head = num(0, 4).is_some()
+        && at(4, b'-')
+        && num(5, 7).is_some()
+        && at(7, b'-')
+        && num(8, 10).is_some()
+        && at(10, b'T')
+        && num(11, 13).is_some_and(|h| h < 24)
+        && at(13, b':')
+        && num(14, 16).is_some_and(|m| m < 60)
+        && at(16, b':')
+        && num(17, 19).is_some_and(|s| s < 60);
+    if !head {
+        return false;
+    }
+    let mut i = 19;
+    if at(i, b'.') {
+        let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=9).contains(&digits) {
+            return false;
+        }
+        i += 1 + digits;
+    }
+    match b.get(i..) {
+        Some(b"Z") => true,
+        Some(&[sign, _, _, b':', _, _]) if sign == b'+' || sign == b'-' => {
+            num(i + 1, i + 3).is_some_and(|h| h < 24) && num(i + 4, i + 6).is_some_and(|m| m < 60)
+        }
+        _ => false,
     }
 }
 
@@ -119,12 +355,15 @@ fn shape_err(msg: &str) -> RawError {
     RawError::Plist(Arc::from(msg))
 }
 
-fn build_value(bytes: &[u8], limits: &DecodeLimits) -> Result<Value, RawError> {
+fn build_value(
+    events: impl Iterator<Item = Result<OwnedEvent, plist::Error>>,
+    limits: &DecodeLimits,
+) -> Result<Value, RawError> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut root: Option<Value> = None;
     let mut nodes = 0usize;
 
-    for event in Reader::new(Cursor::new(bytes)) {
+    for event in events {
         let event = event.map_err(|e| plist_err(&e))?;
         nodes += 1;
         if nodes > limits.max_nodes {
@@ -466,14 +705,43 @@ impl Fnv128 {
     }
 }
 
+/// Test only: the same events as `xml`, written as a binary plist. Keeps key order and repeated
+/// keys. Never for device bytes: it would carry the XML reader's ambiguities into a reply.
+#[cfg(test)]
+pub(crate) fn xml_to_binary(xml: &[u8]) -> Vec<u8> {
+    use plist::stream::Writer;
+    let mut out = Vec::new();
+    let mut w = plist::stream::BinaryWriter::new(&mut out);
+    for e in XmlReader::new(Cursor::new(xml)) {
+        w.write(e.expect("test XML parses")).expect("binary write");
+    }
+    drop(w);
+    out
+}
+
+/// Test only: a plist document around `body`, as binary.
+#[cfg(test)]
+pub(crate) fn xml_body_to_binary(body: &str) -> Bytes {
+    Bytes::from(xml_to_binary(
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">{body}</plist>"
+        )
+        .as_bytes(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn xml(body: &str) -> Bytes {
+    fn xml_text(body: &str) -> Bytes {
         Bytes::from(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">{body}</plist>"
         ))
+    }
+
+    fn xml(body: &str) -> Bytes {
+        xml_body_to_binary(body)
     }
 
     #[test]
@@ -751,5 +1019,179 @@ mod tests {
         let a = Value::String("a".into());
         let b = Value::Dictionary(dict(&[("k", Value::from(1))]));
         assert_ne!(entries_hash(&[a.clone(), b.clone()]), entries_hash(&[b, a]));
+    }
+
+    // ---- binary only, exact dates, strict XML messages ------------------------------------
+
+    /// A binary plist whose root is one object: `marker` then `payload`.
+    fn one_object(marker: u8, payload: &[u8]) -> Bytes {
+        let mut out = b"bplist00".to_vec();
+        out.push(marker);
+        out.extend_from_slice(payload);
+        let table = out.len();
+        out.push(8); // offset of object 0
+        out.extend_from_slice(&[0; 6]);
+        out.push(1); // offset size
+        out.push(1); // reference size
+        out.extend_from_slice(&1u64.to_be_bytes()); // objects
+        out.extend_from_slice(&0u64.to_be_bytes()); // root
+        out.extend_from_slice(&(table as u64).to_be_bytes());
+        Bytes::from(out)
+    }
+
+    fn date_bits(secs: f64) -> Bytes {
+        one_object(0x33, &secs.to_be_bytes())
+    }
+
+    #[test]
+    fn xml_is_not_a_reply() {
+        for body in ["<string>AB</string>", "<array/>", "<true/>"] {
+            assert_eq!(RawReply::parse(xml_text(body)), Err(RawError::NotBinary));
+        }
+        assert_eq!(
+            RawReply::parse(Bytes::from_static(b"(\"a\")")),
+            Err(RawError::NotBinary),
+            "ASCII plists are refused too"
+        );
+    }
+
+    /// Review round 5: `<string>A<![CDATA[C]]>B</string>` read as `AB`.
+    #[test]
+    fn cdata_never_reads_as_other_text() {
+        let plain = xml_text("<string>AB</string>");
+        let cdata = xml_text("<string>A<![CDATA[C]]>B</string>");
+        assert_eq!(RawReply::parse(cdata.clone()), Err(RawError::NotBinary));
+        assert_eq!(RawMessage::parse(cdata), Err(RawError::XmlCdata));
+        let m = RawMessage::parse(plain).unwrap();
+        assert_eq!(m.value(), &Value::String("AB".into()));
+    }
+
+    /// Review round 5: a leap second read as the second before it.
+    #[test]
+    fn a_leap_second_never_reads_as_another_date() {
+        let before = xml_text("<date>2016-12-31T23:59:59.999999999Z</date>");
+        let leap = xml_text("<date>2016-12-31T23:59:60Z</date>");
+        assert_eq!(RawReply::parse(leap.clone()), Err(RawError::NotBinary));
+        assert_eq!(RawMessage::parse(leap), Err(RawError::XmlDate));
+        assert!(RawMessage::parse(before).is_ok());
+        for bad in [
+            "<date>2016-12-31T23:59:61Z</date>",
+            "<date >2016-12-31T23:59:60Z</date>",
+            "<date>2016-12-31T23:59:5&#57;Z</date>",
+            "<date>2016-12-31T23:59:59.9999999999Z</date>",
+            "<date>2016-12-31T24:00:00Z</date>",
+            "<date>2016-12-31t23:59:59Z</date>",
+            "<date> 2016-12-31T23:59:59Z</date>",
+            "<array><!-- <date>2016-12-31T23:59:60Z</date> --></array>",
+        ] {
+            assert_eq!(
+                RawMessage::parse(xml_text(bad)),
+                Err(RawError::XmlDate),
+                "{bad}"
+            );
+        }
+        for good in [
+            "<date>2016-12-31T23:59:59Z</date>",
+            "<date>2016-12-31T23:59:59.5+01:00</date>",
+            "<array><key>dates</key></array>",
+        ] {
+            assert!(RawMessage::parse(xml_text(good)).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn a_message_reads_binary_too_and_never_non_utf8_text() {
+        let m = RawMessage::parse(xml("<string>AB</string>")).unwrap();
+        assert_eq!(m.value(), &Value::String("AB".into()));
+        assert_eq!(
+            RawMessage::parse(Bytes::from_static(b"<plist>\xff</plist>")),
+            Err(RawError::NotUtf8)
+        );
+        assert_eq!(
+            RawMessage::parse(date_bits(-0.0)),
+            Err(RawError::NonCanonicalDate {
+                bits: (-0.0f64).to_bits()
+            })
+        );
+    }
+
+    #[test]
+    fn binary_strings_are_strict() {
+        assert!(matches!(
+            RawReply::parse(one_object(0x52, b"\xffA")),
+            Err(RawError::Plist(_))
+        ));
+        // A lone UTF-16 surrogate.
+        assert!(matches!(
+            RawReply::parse(one_object(0x61, &[0xd8, 0x3d])),
+            Err(RawError::Plist(_))
+        ));
+        let ok = RawReply::parse(one_object(0x52, b"AB")).unwrap();
+        assert_eq!(ok.value(), &Value::String("AB".into()));
+    }
+
+    #[test]
+    fn two_encodings_of_one_date_are_refused() {
+        assert!(RawReply::parse(date_bits(0.0)).is_ok());
+        assert_eq!(
+            RawReply::parse(date_bits(-0.0)),
+            Err(RawError::NonCanonicalDate {
+                bits: (-0.0f64).to_bits()
+            })
+        );
+        // Under 1 ns apart: both would read as 2001-01-01T00:00:00Z.
+        assert!(RawReply::parse(date_bits(1e-12)).is_err());
+        let near = 1000.0f64;
+        let next = f64::from_bits(near.to_bits() + 1);
+        let accepted = [near, next]
+            .iter()
+            .filter(|s| RawReply::parse(date_bits(**s)).is_ok())
+            .count();
+        assert_eq!(accepted, 1, "one of two dates 0.1 ps apart");
+        assert!(RawReply::parse(date_bits(f64::NAN)).is_err());
+    }
+
+    /// Our back-conversion is the one `plist` writes, so every date it writes reads back.
+    #[test]
+    fn canonical_dates_agree_with_the_plist_writer() {
+        let epoch = UNIX_EPOCH + PLIST_EPOCH;
+        let mut checked = 0;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..4000u64 {
+            let secs = match i % 4 {
+                0 => 600_000_000 + next() % 300_000_000,
+                1 => next() % 4_000_000_000,
+                2 => next() % 1000,
+                _ => next() % 100_000,
+            };
+            let nanos = u32::try_from(next() % 1_000_000_000).unwrap();
+            let d = Duration::new(secs, if i % 8 == 0 { 0 } else { nanos });
+            // `SystemTime` on Windows cannot hold dates before 1601: skip those.
+            for t in [epoch.checked_add(d), epoch.checked_sub(d)]
+                .into_iter()
+                .flatten()
+            {
+                let mut out = Vec::new();
+                Value::Date(t.into()).to_writer_binary(&mut out).unwrap();
+                let at = out.iter().position(|&b| b == 0x33).unwrap();
+                let written = f64::from_be_bytes(out[at + 1..at + 9].try_into().unwrap());
+                assert_eq!(written.to_bits(), plist_seconds(t).to_bits());
+                let back = RawReply::parse(Bytes::from(out.clone())).unwrap();
+                // Read and written again: the same bytes.
+                let mut again = Vec::new();
+                back.value().to_writer_binary(&mut again).unwrap();
+                assert_eq!(again, out);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4000);
+        // A real-phone-like `iconModDate` with a fraction.
+        assert!(RawReply::parse(date_bits(752_000_000.123_456_7)).is_ok());
     }
 }

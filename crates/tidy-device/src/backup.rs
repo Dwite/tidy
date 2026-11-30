@@ -153,11 +153,15 @@ mod tests {
         Udid::parse("00000000-0000000000000000").unwrap()
     }
 
+    /// A phone reply is a binary plist: `body` is written as one.
     fn reply(body: &str) -> RawReply {
         let doc = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
         );
-        RawReply::parse(Bytes::from(doc)).unwrap()
+        let value: plist::Value = plist::from_bytes(doc.as_bytes()).unwrap();
+        let mut bin = Vec::new();
+        value.to_writer_binary(&mut bin).unwrap();
+        RawReply::parse(Bytes::from(bin)).unwrap()
     }
 
     fn store(name: &str) -> (BackupStore, PathBuf) {

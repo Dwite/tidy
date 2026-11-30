@@ -44,7 +44,7 @@ fn reply_of(lists: &Lists) -> RawReply {
             .collect(),
     );
     let mut out = Vec::new();
-    value.to_writer_xml(&mut out).unwrap();
+    value.to_writer_binary(&mut out).unwrap();
     RawReply::parse(Bytes::from(out)).unwrap()
 }
 
