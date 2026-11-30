@@ -5,6 +5,9 @@
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
 
+#[path = "common/dates.rs"]
+mod dates;
+
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -400,6 +403,13 @@ proptest! {
             Ok(reply) => {
                 prop_assert!(in_range, "{secs}");
                 reply
+            }
+            // Where `SystemTime` steps more than 1 ns (Windows), a fraction it cannot hold is
+            // refused before the range check (see `common/dates.rs`). With 1 ns steps, never.
+            Err(RawError::NonCanonicalDate { bits }) => {
+                let tick = dates::system_time_tick();
+                prop_assert!(tick != 1 && !dates::date_round_trips(f64::from_bits(bits), tick), "{secs}");
+                return Ok(());
             }
             Err(e) => {
                 prop_assert_eq!(e, RawError::DateOutOfRange);

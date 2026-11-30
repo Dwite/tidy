@@ -428,13 +428,22 @@ fn binary_round_trip(d: &Value) -> Value {
 /// (K9): here it is refused.
 #[test]
 fn r4_f4c_a_date_off_the_write_grid_is_refused() {
-    let date = UNIX_EPOCH + Duration::new(978_307_201, 99);
     let tick = dates::system_time_tick();
-    // Read back where `SystemTime` keeps 1 ns (macOS, Linux); refused at the read on Windows.
-    let Some(src) = opaque_dated(date) else {
-        assert_ne!(tick, 1, "the date reads back where SystemTime steps 1 ns");
+    if tick != 1 {
+        // Windows: `SystemTime` cannot hold 99 ns, so the date cannot be built here. Its binary
+        // form, 1.000000099 s after 2001, is refused at the read.
+        let secs = 1.000_000_099;
+        assert!(!dates::date_round_trips(secs, tick));
+        assert_eq!(
+            RawReply::parse(binary_dated(secs)).err(),
+            Some(RawError::NonCanonicalDate {
+                bits: f64::to_bits(secs)
+            })
+        );
         return;
-    };
+    }
+    let date = UNIX_EPOCH + Duration::new(978_307_201, 99);
+    let src = opaque_dated(date).expect("the date reads back where SystemTime steps 1 ns");
     let dev = phone_with(&["x.one"], Quirks::ios27_2());
     let v = violations(&src, &inventory(&dev));
     assert!(not_kept(&v, KeepRule::Date), "{v:?}");
