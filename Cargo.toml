@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = ["crates/tidy-app"]
+exclude = ["spikes/*"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Dwite/tidy"
+publish = false
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
+serde_json = "1"
+
+# Rune's own `[patch.crates-io]` table at the same rev. Cargo does not inherit patches from a
+# dependency, and every line must name the same URL and rev as the `rune` dependency above.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "c4b588caee87f17bd53f52ec8dea42adfd208078" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false

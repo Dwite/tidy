@@ -1,0 +1,43 @@
+[graph]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+
+# Version 2 denies every license not listed here, so GPL, AGPL and LGPL fail the check.
+# Each entry is one the resolved graph needs on the targets above.
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    # ar_archive_writer
+    "Apache-2.0 WITH LLVM-exception",
+    # arrayref
+    "BSD-2-Clause",
+    # tiny-skia, tiny-skia-path, encoding_rs
+    "BSD-3-Clause",
+    # clipboard-win, error-code
+    "BSL-1.0",
+    # libloading
+    "ISC",
+    "MIT",
+    # symphonia and opuscule, behind Rune's default `ogg-audio` feature
+    "MPL-2.0",
+    # icu_*, unicode-ident
+    "Unicode-3.0",
+    # foldhash, slotmap, zlib-rs
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/anomalyco/rune"]
