@@ -7,6 +7,8 @@
 //! First-fit means a later small icon can fill a hole an earlier widget skipped. That is how
 //! the phone lays out a page `[inf]`. Nothing in this crate checks it against a real device yet.
 
+use std::borrow::Cow;
+
 use crate::id::{Cell, ItemId};
 use crate::item::{Shape, Tile};
 use crate::layout::{Grid, Pins};
@@ -100,6 +102,16 @@ impl Grid {
     }
 }
 
+/// The footprint table of `grid`. The default grid borrows [`FOOTPRINT`], so `Layout::new`
+/// does not rebuild the table for every page it checks.
+fn table_for(grid: &Grid) -> Cow<'static, Footprints> {
+    if (grid.cols, grid.rows) == (FOOTPRINT.cols, FOOTPRINT.rows) {
+        Cow::Borrowed(&FOOTPRINT)
+    } else {
+        Cow::Owned(grid.footprints())
+    }
+}
+
 /// Why a page cannot be placed. `tile` is an index into the tile list.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PlaceError {
@@ -132,7 +144,7 @@ pub enum PlaceError {
 ///    or name an item not on the page are an error.
 /// 2. Every other tile, in order, goes to the lowest cell where its whole footprint is free.
 pub fn place_page(grid: &Grid, tiles: &[Tile], pins: &Pins) -> Result<Vec<Cell>, PlaceError> {
-    let fp = grid.footprints();
+    let fp = table_for(grid);
     let total = fp.cells();
     if total == 0 {
         return Err(PlaceError::BadGrid {
@@ -282,6 +294,20 @@ mod tests {
     #[test]
     fn static_table_equals_a_fresh_one() {
         assert_eq!(FOOTPRINT, Grid::default().footprints());
+    }
+
+    #[test]
+    fn placement_on_the_default_grid_borrows_the_static_table() {
+        let Cow::Borrowed(table) = table_for(&Grid::default()) else {
+            panic!("the default grid builds its own table");
+        };
+        assert!(std::ptr::eq(table, &raw const FOOTPRINT));
+        let wide = Grid {
+            cols: 8,
+            rows: 4,
+            ..Grid::default()
+        };
+        assert_eq!(*table_for(&wide), wide.footprints());
     }
 }
 

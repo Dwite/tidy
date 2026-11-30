@@ -1,6 +1,7 @@
 //! O§13 invariant 4: every `Layout` reachable by edits satisfies the `Layout::new` limits, and
 //! edits on locked pages never change them. States are synthetic and go through `decode`, so
-//! locked pages and view-only layouts come up too.
+//! locked pages and view-only layouts come up too: items with no footprint, bare strings,
+//! folders without pages. Full pages and layouts at the page limit come up as well.
 
 mod common;
 
@@ -11,7 +12,7 @@ use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use tidy_core::{
     Cell, Container, DockTile, EditError, Folder, History, Icon, ItemId, KeyAlloc, Layout, Page,
-    Place, Tile,
+    PageKey, Place, Tile,
 };
 
 use common::synth::{Shape, state};
@@ -38,45 +39,126 @@ fn arb_dock_shape() -> impl Strategy<Value = Shape> {
     prop_oneof![
         16 => Just(Shape::App),
         4 => prop::collection::vec(1usize..5, 1..3).prop_map(Shape::Folder),
-        // Rare: a widget in the dock makes the layout view-only.
+        // Rare: a widget or a folder without pages in the dock makes the layout view-only.
         1 => Just(Shape::Widget("small")),
+        1 => Just(Shape::Folder(vec![])),
     ]
 }
 
-/// A page of shapes. One page in seven also holds an item with no known footprint, which locks it.
+/// A page of shapes. About one page in five also holds an item that locks it: an item with no
+/// known footprint, a bare string, or a folder without pages.
 fn arb_page(len: impl Strategy<Value = usize>) -> impl Strategy<Value = Vec<Shape>> {
     (
         len.prop_flat_map(|n| prop::collection::vec(arb_shape(), n)),
-        0u8..7,
+        0u8..15,
+        any::<prop::sample::Index>(),
     )
-        .prop_map(|(mut p, k)| {
-            if k == 0 {
-                p.push(Shape::OpaqueUnsized);
-            }
+        .prop_map(|(mut p, k, at)| {
+            let breaker = match k {
+                0 | 1 => Shape::OpaqueUnsized,
+                2 => Shape::Bare,
+                3 => Shape::Folder(vec![]),
+                _ => return p,
+            };
+            p.insert(at.index(p.len() + 1), breaker);
             p
         })
 }
 
-fn arb_state() -> impl Strategy<Value = (Vec<Shape>, Vec<Vec<Shape>>)> {
+/// A page that fills all 24 cells and still places: widgets first, then 1x1 tiles.
+fn arb_full_page() -> impl Strategy<Value = Vec<Shape>> {
+    let widgets = prop_oneof![
+        Just(vec![]),
+        Just(vec![Shape::Widget("small")]),
+        Just(vec![Shape::Widget("small"), Shape::Widget("small")]),
+        Just(vec![Shape::Widget("medium")]),
+        Just(vec![Shape::Stack, Shape::Widget("small")]),
+        Just(vec![Shape::Widget("large")]),
+        Just(vec![Shape::Widget("large"), Shape::Widget("medium")]),
+    ];
+    widgets.prop_flat_map(|w| {
+        let cells: usize = w
+            .iter()
+            .map(|s| match s {
+                Shape::Widget("large") => 16,
+                Shape::Widget("medium") | Shape::Stack => 8,
+                _ => 4,
+            })
+            .sum();
+        let one = prop_oneof![
+            6 => Just(Shape::App),
+            1 => Just(Shape::WebClip),
+            1 => prop::collection::vec(1usize..10, 1..3).prop_map(Shape::Folder),
+        ];
+        prop::collection::vec(one, 24 - cells).prop_map(move |rest| {
+            let mut p = w.clone();
+            p.extend(rest);
+            p
+        })
+    })
+}
+
+fn arb_any_page() -> impl Strategy<Value = Vec<Shape>> {
     let page_len = prop_oneof![8 => 0usize..14, 1 => 14usize..40];
+    prop_oneof![
+        8 => arb_page(page_len),
+        2 => arb_full_page(),
+        1 => Just(vec![Shape::Bare]),
+    ]
+}
+
+fn arb_state() -> impl Strategy<Value = (Vec<Shape>, Vec<Vec<Shape>>)> {
+    // 14 to 16 pages: at the page limit, one under, and one over (view-only).
+    let pages = prop_oneof![6 => 0usize..8, 1 => 14usize..17];
     (
         prop::collection::vec(arb_dock_shape(), 0..5),
-        prop::collection::vec(arb_page(page_len), 0..8),
+        pages.prop_flat_map(|n| prop::collection::vec(arb_any_page(), n)),
     )
 }
 
 #[derive(Clone, Debug)]
 enum Op {
-    Move { item: usize, cont: usize, index: u8 },
-    NewPage { item: usize, index: u8 },
-    ToLibrary { item: usize },
-    FromLibrary { slot: usize, cont: usize, index: u8 },
-    FromLibraryNewPage { slot: usize, index: u8 },
-    CreateFolder { dragged: usize, onto: usize },
-    Rename { folder: usize },
-    Dissolve { folder: usize },
-    Pin { item: usize, cell: u8 },
-    Unpin { item: usize },
+    Move {
+        item: usize,
+        cont: usize,
+        index: u8,
+    },
+    /// `fresh`: a new `KeyAlloc`, as from a caller that lost the session allocator.
+    NewPage {
+        item: usize,
+        index: u8,
+        fresh: bool,
+    },
+    ToLibrary {
+        item: usize,
+    },
+    FromLibrary {
+        slot: usize,
+        cont: usize,
+        index: u8,
+    },
+    FromLibraryNewPage {
+        slot: usize,
+        index: u8,
+        fresh: bool,
+    },
+    CreateFolder {
+        dragged: usize,
+        onto: usize,
+    },
+    Rename {
+        folder: usize,
+    },
+    Dissolve {
+        folder: usize,
+    },
+    Pin {
+        item: usize,
+        cell: u8,
+    },
+    Unpin {
+        item: usize,
+    },
 }
 
 fn arb_index() -> impl Strategy<Value = u8> {
@@ -87,10 +169,10 @@ fn arb_op() -> impl Strategy<Value = Op> {
     let n = 0usize..200;
     prop_oneof![
         6 => (n.clone(), n.clone(), arb_index()).prop_map(|(item, cont, index)| Op::Move { item, cont, index }),
-        2 => (n.clone(), arb_index()).prop_map(|(item, index)| Op::NewPage { item, index }),
+        2 => (n.clone(), arb_index(), any::<bool>()).prop_map(|(item, index, fresh)| Op::NewPage { item, index, fresh }),
         2 => n.clone().prop_map(|item| Op::ToLibrary { item }),
         2 => (n.clone(), n.clone(), arb_index()).prop_map(|(slot, cont, index)| Op::FromLibrary { slot, cont, index }),
-        1 => (n.clone(), arb_index()).prop_map(|(slot, index)| Op::FromLibraryNewPage { slot, index }),
+        1 => (n.clone(), arb_index(), any::<bool>()).prop_map(|(slot, index, fresh)| Op::FromLibraryNewPage { slot, index, fresh }),
         2 => (n.clone(), n.clone()).prop_map(|(dragged, onto)| Op::CreateFolder { dragged, onto }),
         1 => n.clone().prop_map(|folder| Op::Rename { folder }),
         1 => n.clone().prop_map(|folder| Op::Dissolve { folder }),
@@ -151,6 +233,10 @@ fn locked(p: Option<&Page>) -> bool {
     p.is_some_and(|p| p.lock().is_some())
 }
 
+fn page_keys(l: &Layout) -> BTreeSet<PageKey> {
+    l.pages().iter().map(|p| p.key()).collect()
+}
+
 fn leaves(l: &Layout) -> BTreeSet<ItemId> {
     let folder_ids: BTreeSet<ItemId> = folders(l).iter().map(|f| f.id()).collect();
     all_ids(l)
@@ -179,6 +265,11 @@ struct Run {
     h: History,
     keys: KeyAlloc,
     library: Vec<Icon>,
+    /// Every page key any layout of this run has held.
+    seen_keys: BTreeSet<PageKey>,
+    /// A fresh `KeyAlloc` made a page. The session allocator does not know its key, so from then
+    /// on only keys of the source layout are safe from reuse.
+    stale_keys_used: bool,
 }
 
 /// What an op touched, for the checks after it.
@@ -186,6 +277,8 @@ struct Meta {
     touches_locked: bool,
     leaf_rule: Leaves,
     pin_op: bool,
+    /// `Some(fresh)` for an op that adds a page.
+    new_page: Option<bool>,
 }
 
 impl Run {
@@ -196,6 +289,7 @@ impl Run {
         let conts = containers(before);
         let fs = folders(before);
         let (mut touches_locked, mut leaf_rule, mut pin_op) = (false, Leaves::Same, false);
+        let mut new_page = None;
 
         let res: Result<(), EditError> = match op {
             Op::Move { item, cont, index } => {
@@ -209,10 +303,12 @@ impl Run {
                 };
                 self.h.apply(|l| l.move_item(&id, to)).map(|_| ())
             }
-            Op::NewPage { item, index } => {
+            Op::NewPage { item, index, fresh } => {
                 let id = pick(&ids, *item)?;
                 touches_locked = locked(page_of(before, &id));
-                let keys = &mut self.keys;
+                new_page = Some(*fresh);
+                let mut stale = KeyAlloc::new();
+                let keys = if *fresh { &mut stale } else { &mut self.keys };
                 self.h
                     .apply(|l| l.move_to_new_page(&id, *index, keys))
                     .map(|_| ())
@@ -244,10 +340,12 @@ impl Run {
                 }
                 r
             }
-            Op::FromLibraryNewPage { slot, index } => {
+            Op::FromLibraryNewPage { slot, index, fresh } => {
                 let icon = pick(&self.library, *slot)?;
                 leaf_rule = Leaves::Plus;
-                let keys = &mut self.keys;
+                new_page = Some(*fresh);
+                let mut stale = KeyAlloc::new();
+                let keys = if *fresh { &mut stale } else { &mut self.keys };
                 let r = self
                     .h
                     .apply(|l| l.from_library_to_new_page(icon.clone(), *index, keys))
@@ -301,6 +399,7 @@ impl Run {
                 touches_locked,
                 leaf_rule,
                 pin_op,
+                new_page,
             },
         ))
     }
@@ -314,6 +413,7 @@ impl Run {
             touches_locked,
             leaf_rule,
             pin_op,
+            new_page,
         } = meta;
         if before.read_only().is_some() {
             assert!(res.is_err(), "a view-only layout accepted {op:?}");
@@ -346,7 +446,33 @@ impl Run {
             Ok(&after),
             "{op:?} left a layout that breaks a limit"
         );
-        assert!(after.pages().iter().all(|p| !p.tiles().is_empty()));
+        assert!(
+            after
+                .pages()
+                .iter()
+                .all(|p| p.lock().is_some() || !p.tiles().is_empty()),
+            "{op:?} left an empty page"
+        );
+        // A new page gets a key no page of the source holds. While only the session allocator
+        // made pages, a key no page of the run has held. Other ops add no key.
+        let added: Vec<PageKey> = page_keys(&after)
+            .difference(&page_keys(&before))
+            .copied()
+            .collect();
+        match new_page {
+            None => assert!(added.is_empty(), "{op:?} added page keys {added:?}"),
+            Some(fresh) => {
+                assert_eq!(added.len(), 1, "{op:?} reused a page key");
+                self.stale_keys_used |= fresh;
+                if !self.stale_keys_used {
+                    assert!(
+                        !self.seen_keys.contains(&added[0]),
+                        "{op:?} reused page key {added:?} of an earlier page"
+                    );
+                }
+            }
+        }
+        self.seen_keys.extend(page_keys(&after));
         for p in before.pages().iter().filter(|p| p.lock().is_some()) {
             let same = after
                 .pages()
@@ -391,7 +517,8 @@ proptest! {
         ops in prop::collection::vec(arb_op(), 1..40),
     ) {
         let (layout, keys) = state(&dock, &pages);
-        let mut run = Run { h: History::new(layout), keys, library: Vec::new() };
+        let seen_keys = page_keys(&layout);
+        let mut run = Run { h: History::new(layout), keys, library: Vec::new(), seen_keys, stale_keys_used: false };
         for op in &ops {
             run.step(op);
         }

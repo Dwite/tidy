@@ -267,6 +267,11 @@ impl Cx<'_> {
             non_model = true;
             self.notes.push(DecodeNote::FolderWithoutPages(site));
         }
+        // `iconLists: []`. `Layout::new` refuses a folder with no page, so it is outside the model.
+        if pages.is_empty() && !non_model {
+            non_model = true;
+            self.notes.push(DecodeNote::FolderWithoutPages(site));
+        }
 
         let custom = match raw.get("displayName") {
             Some(Value::String(s)) => Some(Arc::<str>::from(s.as_str())),

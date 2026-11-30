@@ -12,13 +12,12 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use synth::{Shape, state};
 use tidy_core::{Cell, Container, Grid, ItemId, Layout, Pins, Place, Tile, place_page};
 
-/// A page with pins and mixed widgets: the worst case for first-fit.
+/// A page with pins and mixed widgets: the worst case for first-fit. 18 of 24 cells.
 fn mixed_page() -> (Vec<Tile>, Pins) {
     let page = vec![
         Shape::App,
         Shape::Widget("medium"),
         Shape::App,
-        Shape::Widget("medium"),
         Shape::Widget("small"),
         Shape::App,
         Shape::App,
@@ -27,18 +26,21 @@ fn mixed_page() -> (Vec<Tile>, Pins) {
     ];
     let (layout, _) = state(&[], &[page]);
     let tiles = layout.pages()[0].tiles().to_vec();
-    // Pin three apps so that placement has to route around them.
-    let pins: Vec<(ItemId, Cell)> = [(0, 1), (2, 9), (5, 17)]
+    // Pin three apps so that placement has to route around them: the medium widget cannot
+    // take row 0, and the small one cannot take columns 1 and 2 of rows 0 and 1.
+    let pins: Vec<(ItemId, Cell)> = [(0, 1), (2, 2), (5, 22)]
         .iter()
         .map(|&(i, c)| (tiles[i].id(), Cell::new(c).unwrap()))
         .collect();
     (tiles, Pins::new(pins))
 }
 
+/// 15 editable pages. A page with a medium widget holds 12 apps, so every page fits.
 fn fifteen_pages() -> Layout {
     let pages: Vec<Vec<Shape>> = (0..15)
         .map(|p| {
-            let mut v: Vec<Shape> = (0..20).map(|_| Shape::App).collect();
+            let apps = if p % 3 == 0 { 12 } else { 20 };
+            let mut v: Vec<Shape> = (0..apps).map(|_| Shape::App).collect();
             if p % 3 == 0 {
                 v.push(Shape::Widget("medium"));
             }
@@ -48,12 +50,17 @@ fn fifteen_pages() -> Layout {
             v
         })
         .collect();
-    state(&[Shape::App, Shape::App, Shape::App], &pages).0
+    let layout = state(&[Shape::App, Shape::App, Shape::App], &pages).0;
+    assert_eq!(layout.pages().len(), 15);
+    assert!(layout.read_only().is_none());
+    assert!(layout.pages().iter().all(|p| p.lock().is_none()));
+    layout
 }
 
 fn bench(c: &mut Criterion) {
     let grid = Grid::default();
     let (tiles, pins) = mixed_page();
+    place_page(&grid, &tiles, &pins).expect("the mixed page places");
     c.bench_function("place_page/mixed_widgets_and_pins", |b| {
         b.iter(|| place_page(black_box(&grid), black_box(&tiles), black_box(&pins)));
     });
@@ -62,6 +69,7 @@ fn bench(c: &mut Criterion) {
         .pages()[0]
         .tiles()
         .to_vec();
+    place_page(&grid, &full, &Pins::default()).expect("24 icons place");
     c.bench_function("place_page/24_icons", |b| {
         b.iter(|| {
             place_page(
@@ -73,12 +81,12 @@ fn bench(c: &mut Criterion) {
     });
 
     let layout = fifteen_pages();
-    assert_eq!(layout.pages().len(), 15);
     let item = layout.pages()[0].tiles()[0].id();
     let to = Place {
         container: Container::Page(layout.pages()[14].key()),
         index: 0,
     };
+    layout.move_item(&item, to).expect("the move succeeds");
     c.bench_function("edit/move_between_pages_15_pages", |b| {
         b.iter(|| black_box(&layout).move_item(black_box(&item), black_box(to)));
     });
@@ -87,13 +95,18 @@ fn bench(c: &mut Criterion) {
         index: 0,
     };
     let in_page = layout.pages()[7].tiles()[3].id();
+    layout
+        .move_item(&in_page, to_dock)
+        .expect("the move to the dock succeeds");
     c.bench_function("edit/move_to_dock_15_pages", |b| {
         b.iter(|| black_box(&layout).move_item(black_box(&in_page), black_box(to_dock)));
     });
+    let pinned = layout.pages()[2].tiles()[0].id();
+    let cell = Cell::new(23).unwrap();
+    layout.pin(&pinned, cell).expect("the pin succeeds");
     c.bench_function("edit/pin_15_pages", |b| {
-        let id = layout.pages()[2].tiles()[0].id();
-        let cell = Cell::new(23).unwrap();
-        b.iter(|| black_box(&layout).pin(black_box(&id), black_box(cell)));
+        let id = &pinned;
+        b.iter(|| black_box(&layout).pin(black_box(id), black_box(cell)));
     });
 }
 

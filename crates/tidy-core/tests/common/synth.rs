@@ -23,8 +23,10 @@ pub enum Shape {
     OpaqueSized,
     /// Unknown `elementType`, no `gridSize`: the page locks.
     OpaqueUnsized,
-    /// Folder pages, each a count of icons.
+    /// Folder pages, each a count of icons. No pages writes `iconLists: []`.
     Folder(Vec<usize>),
+    /// A bare string, not a dictionary: decode keeps no tile for it, and the page locks.
+    Bare,
 }
 
 fn dict(pairs: Vec<(&str, Value)>) -> Value {
@@ -103,6 +105,7 @@ fn item(shape: &Shape, n: &mut u32) -> Value {
             }
             dict(pairs)
         }
+        Shape::Bare => s("bare"),
         Shape::Folder(pages) => {
             *n += 1;
             let lists: Vec<Value> = pages

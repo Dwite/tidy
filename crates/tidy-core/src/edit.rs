@@ -11,15 +11,19 @@
 //! - A read-only layout refuses every edit ([`EditError::ReadOnly`]).
 //! - A locked page refuses every edit that reads from it or writes to it
 //!   ([`EditError::Locked`]). Pages added or removed around it do not change it.
-//! - A page, a folder page or a folder that loses its last tile is removed. A page exists only
-//!   while it holds a tile, so a new page comes only from a drop (`move_to_new_page`).
+//! - A page, a folder page or a folder that loses its last tile is removed. An unlocked page
+//!   exists only while it holds a tile, so a new page comes only from a drop
+//!   (`move_to_new_page`). A locked page stays even with no tile: it holds raw items.
+//! - Every op returns through [`Layout::new`], an op that changes nothing included.
 //! - Moving a tile clears its pin. A pin fixes a cell, so a pinned tile cannot move by order.
 //! - Index arguments are positions in the container after the moved tile has left its old place
 //!   and any folder it emptied is gone. They are not positions in the layout before the edit.
 //! - The App Library is not part of the layout. `to_library` hands the removed icon to the
 //!   caller, and `from_library` takes an icon from the caller. Whether an app is installed is a
 //!   later check (O§4).
-//! - Fresh page and folder keys come from the caller's [`KeyAlloc`], the one `decode` uses.
+//! - Fresh page and folder keys come from the caller's [`KeyAlloc`], the one `decode` uses. An op
+//!   first reserves every key of the source layout, so a new page never takes the key of a
+//!   page the same op removed.
 
 use std::sync::Arc;
 
@@ -341,7 +345,7 @@ impl Work {
     }
 
     fn drop_empty_pages(&mut self) {
-        self.pages.retain(|p| !p.tiles().is_empty());
+        self.pages.retain(|p| !p.is_empty());
     }
 
     /// Put `tile` at `to`. Refuses what the container cannot hold. `Layout::new` checks the rest.
@@ -404,7 +408,8 @@ impl Work {
         Ok(())
     }
 
-    /// Insert a one-tile page at `index` (counted after empty pages are gone).
+    /// Insert a one-tile page at `index` (counted after empty pages are gone). Call
+    /// [`Work::reserve`] before anything leaves the layout, so no key of the source is reused.
     fn insert_page(&mut self, tile: Tile, index: u8, keys: &mut KeyAlloc) -> Result<(), EditError> {
         self.drop_empty_pages();
         let index = usize::from(index);
@@ -414,7 +419,6 @@ impl Work {
                 max: self.pages.len(),
             });
         }
-        self.reserve(keys);
         let page = Page::new(keys.page(), vec![tile], Pins::default());
         self.pages.insert(index, Arc::new(page));
         Ok(())
@@ -424,19 +428,29 @@ impl Work {
 impl Layout {
     /// Move an item to `to`: within a container, or between dock, pages and folders.
     ///
-    /// Moving a folder's only icon inside its own folder changes nothing.
+    /// Moving a folder's only icon inside its own folder changes nothing. Its only place there
+    /// is page 0, index 0: once the icon has left, the folder has no page.
     pub fn move_item(&self, item: &ItemId, to: Place) -> Result<Layout, EditError> {
         let mut w = Work::open(self)?;
         let loc = w
             .find(item)
             .ok_or_else(|| EditError::NoSuchItem(item.clone()))?;
         w.check_unlocked(loc.page())?;
-        if let (Loc::InFolder { top, folder, .. }, Container::Folder { key, .. }) =
+        if let (Loc::InFolder { top, folder, .. }, Container::Folder { key, page }) =
             (loc, to.container)
             && w.find_folder(key) == Some((top, folder))
             && w.folder_icon_count(top, folder) == Some(1)
         {
-            return Ok(self.clone());
+            if page != 0 {
+                return Err(EditError::NoSuchFolderPage { folder: key, page });
+            }
+            if to.index != 0 {
+                return Err(EditError::IndexOutOfRange {
+                    index: usize::from(to.index),
+                    max: 0,
+                });
+            }
+            return w.finish();
         }
         let tile = w
             .take(loc, item)
@@ -460,6 +474,7 @@ impl Layout {
             .find(item)
             .ok_or_else(|| EditError::NoSuchItem(item.clone()))?;
         w.check_unlocked(loc.page())?;
+        w.reserve(keys);
         let tile = w
             .take(loc, item)
             .ok_or_else(|| EditError::NoSuchItem(item.clone()))?;
@@ -507,6 +522,7 @@ impl Layout {
         if !icon.is_library_app() {
             return Err(EditError::NotAnApp(icon.id));
         }
+        w.reserve(keys);
         w.insert_page(Tile::Icon(icon), index, keys)?;
         w.finish()
     }
@@ -935,6 +951,50 @@ mod tests {
     }
 
     #[test]
+    fn moving_the_only_icon_of_a_folder_checks_the_destination() {
+        let mut k = KeyAlloc::new();
+        let f = folder(&mut k, &[&[10]]);
+        let key = f.key();
+        let l = layout(vec![], vec![page(&mut k, vec![Tile::Folder(f)])]);
+        let to = |page, index| at(Container::Folder { key, page }, index);
+        assert_eq!(
+            l.move_item(&id(10), to(255, 255)),
+            Err(EditError::NoSuchFolderPage {
+                folder: key,
+                page: 255
+            })
+        );
+        assert_eq!(
+            l.move_item(&id(10), to(0, 3)),
+            Err(EditError::IndexOutOfRange { index: 3, max: 0 })
+        );
+    }
+
+    #[test]
+    fn a_move_that_changes_nothing_still_goes_through_the_checked_constructor() {
+        let mut k = KeyAlloc::new();
+        let f = folder(&mut k, &[&[10]]);
+        let key = f.key();
+        let mut empty = folder(&mut k, &[&[11]]);
+        let empty_key = empty.key();
+        empty.pages.clear();
+        // Only decode can build a layout that breaks a limit on an unlocked page.
+        let l = Layout::from_decoded(
+            Arc::new(Grid::default()),
+            Arc::new(vec![]),
+            vec![
+                page(&mut k, vec![Tile::Folder(f)]),
+                page(&mut k, vec![icon(1), Tile::Folder(empty)]),
+            ],
+            None,
+        );
+        assert_eq!(
+            l.move_item(&id(10), at(Container::Folder { key, page: 0 }, 0)),
+            Err(EditError::Invalid(LayoutError::EmptyFolder(empty_key)))
+        );
+    }
+
+    #[test]
     fn folders_and_widgets_cannot_go_in_a_folder() {
         let mut k = KeyAlloc::new();
         let f = folder(&mut k, &[&[10]]);
@@ -1128,6 +1188,19 @@ mod tests {
         let keys: Vec<u32> = out.pages().iter().map(|p| p.key().get()).collect();
         assert_eq!(keys.len(), 3);
         assert!(keys[2] > keys[0] && keys[2] > keys[1]);
+    }
+
+    #[test]
+    fn a_new_page_never_takes_the_key_of_the_page_its_tile_left() {
+        let mut k = KeyAlloc::new();
+        let l = layout(
+            vec![],
+            vec![apps_page(&mut k, 1, 2), apps_page(&mut k, 3, 1)],
+        );
+        let old: Vec<PageKey> = l.pages().iter().map(|p| p.key()).collect();
+        let out = l.move_to_new_page(&id(3), 0, &mut KeyAlloc::new()).unwrap();
+        assert_eq!(show(&out), "dock[] p[3] p[1 2]");
+        assert!(!old.contains(&out.pages()[0].key()));
     }
 
     #[test]

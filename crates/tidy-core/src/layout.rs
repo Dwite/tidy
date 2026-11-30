@@ -148,6 +148,12 @@ impl Page {
     pub fn lock(&self) -> Option<&PageLock> {
         self.lock.as_ref()
     }
+
+    /// No items at all. A locked page is never empty: it holds the item that locked it, even
+    /// when that item has no tile (a bare string, say).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock.is_none() && self.tiles.is_empty()
+    }
 }
 
 /// Why the whole layout is view-only. Validation refuses every write while this is set.
@@ -205,7 +211,8 @@ pub struct Layout {
 impl Layout {
     /// The checked constructor, and the only one outside `decode`. Every edit returns through it.
     ///
-    /// Empty pages are dropped (P17). Then it checks:
+    /// Empty pages are dropped (P17). A locked page is never empty (see [`Page::lock`]). Then it
+    /// checks:
     ///
     /// - the grid is usable (1 to 32 cells, a folder page holds at least 1 icon);
     /// - the dock has at most `dock_slots` items, the layout at most `max_pages` pages (P15, P16);
@@ -228,7 +235,7 @@ impl Layout {
                 max: grid.dock_slots,
             });
         }
-        let pages: Vec<Arc<Page>> = pages.into_iter().filter(|p| !p.tiles.is_empty()).collect();
+        let pages: Vec<Arc<Page>> = pages.into_iter().filter(|p| !p.is_empty()).collect();
         if pages.len() > usize::from(grid.max_pages) {
             return Err(LayoutError::TooManyPages {
                 found: pages.len(),
@@ -671,6 +678,15 @@ mod tests {
             new(vec![], vec![l, dup]),
             Err(LayoutError::DuplicateId(id(29)))
         );
+    }
+
+    #[test]
+    fn a_locked_page_without_tiles_is_kept() {
+        let mut k = KeyAlloc::new();
+        let bare = locked(&page(&mut k, vec![]), PageLock::DoesNotFitModel);
+        let out = new(vec![], vec![apps_page(&mut k, 1, 2), bare.clone()]).unwrap();
+        assert_eq!(out.pages().len(), 2);
+        assert!(Arc::ptr_eq(&out.pages()[1], &bare));
     }
 
     #[test]
