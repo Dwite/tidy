@@ -103,7 +103,7 @@ fn scratch_inside_the_workspace_is_refused_and_removed() {
 #[ignore = "needs an unlocked, trusted iPhone on USB"]
 async fn read_and_back_up_one_phone() {
     let phone = IdeviceDevice::open(None).await.expect("one phone on USB");
-    println!("phone: {}", phone.info().udid);
+    println!("phone: found");
 
     let dir = Scratch::new();
     let store = BackupStore::new(&dir.0);
