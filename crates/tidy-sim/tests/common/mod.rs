@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plist::{Dictionary, Value};
 use tidy_sim::{LookupOptions, SetNote, SetOutcome, SetResult, SimDevice};
@@ -306,4 +307,32 @@ pub fn ignored_mut(payload: &mut Dictionary) -> &mut Vec<Value> {
         .get_mut("ignored")
         .and_then(Value::as_array_mut)
         .expect("ignored exists")
+}
+
+/// Apply `f` to every date in `v`.
+pub fn map_dates(v: &mut Value, f: &impl Fn(SystemTime) -> SystemTime) {
+    match v {
+        Value::Date(d) => *d = plist::Date::from(f(SystemTime::from(*d))),
+        Value::Array(a) => a.iter_mut().for_each(|x| map_dates(x, f)),
+        Value::Dictionary(m) => m.values_mut().for_each(|x| map_dates(x, f)),
+        _ => {}
+    }
+}
+
+fn floor_to(t: SystemTime, nanos: u128) -> SystemTime {
+    let since = t
+        .duration_since(UNIX_EPOCH)
+        .expect("icon dates are after 1970");
+    let n = since.as_nanos() - since.as_nanos() % nanos;
+    UNIX_EPOCH + Duration::from_nanos(u64::try_from(n).expect("fits"))
+}
+
+/// tidy's default write policy (`wire.date_precision = "seconds"`): every date to a whole second.
+pub fn whole_seconds(v: &mut Value) {
+    map_dates(v, &|t| floor_to(t, 1_000_000_000));
+}
+
+/// What a client on Windows holds after it parses a read: `SystemTime` keeps 100 ns ticks there.
+pub fn windows_ticks(v: &mut Value) {
+    map_dates(v, &|t| floor_to(t, 100));
 }

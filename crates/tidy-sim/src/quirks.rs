@@ -3,6 +3,10 @@
 //! Every field names the pitfall (`Pn`) or write hazard (`Wn`) from `icon-state.md` it models. A flag set
 //! to `true` means "SpringBoard does the hazardous thing". `Quirks::ideal()` turns every hazard off so a
 //! correct client and a wrong client can be compared on a well-behaved phone.
+//!
+//! Tags on profile values: `[inf]` means the sim infers the value for that iOS version from evidence on
+//! another version or from a source that names no version. `[sim]` means no source states the behaviour;
+//! the sim picks one so a wrong payload shows. Neither is a fact about a real phone.
 
 /// Where SpringBoard puts a web clip or web app that a write left out (P10 / W8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +40,13 @@ pub struct Quirks {
     pub list_form_readds_apps: bool,
     /// P2-P4 / W2-W4, W12: an installed app that is on neither a page nor in `ignored` is put on a page.
     pub short_ignored_readds: bool,
+    /// C1 / OQ5 `[sim]`: a hidden app is held to the same rule. One left out of both the pages and `ignored`
+    /// is put on a page. IS keeps hidden apps in `ignored`, HM leaves them out, and no phone test settles
+    /// it. On, the sim enforces tidy's default (C1: include), so a client that drops one is seen.
+    pub hidden_apps_need_ignored: bool,
+    /// `[sim]`: an app both on a page and in `ignored` leaves the screen. The spec states no behaviour; this
+    /// one makes the bad partition show in a read.
+    pub ignored_beats_screen: bool,
     /// P5 / W5: a folder carrying `iconType: "folder"` is dropped without an error.
     pub icontype_folder_vanishes: bool,
     /// P15 / W6: pages past this count are dropped.
@@ -55,7 +66,7 @@ pub struct Quirks {
     pub stack_selection_dropped: bool,
     /// P21 / C5: the reply to `setIconState`.
     pub reply: ReplyMode,
-    /// P25: on a nearly full page SpringBoard moves widgets.
+    /// P25: on a nearly full page SpringBoard moves widgets. When and how is `[sim]` (see `apply::reflow`).
     pub widget_reflow_when_full: bool,
     /// P25: after a write SpringBoard puts an unreported web clip into a free slot of an existing page.
     pub stray_webclip_after_write: bool,
@@ -64,18 +75,22 @@ pub struct Quirks {
     /// P37: the device exposes an `appPredictions` item. Read by `fixture` and `arb`, not by the wire
     /// code: the item itself lives in `SbState`.
     pub app_predictions_item: bool,
-    /// OQ3 experiment: a payload with a fractional-second date is ignored whole.
+    /// OQ3: a payload with a fractional-second date is ignored whole. Off in every named profile: what a
+    /// real phone does is unverified. On, it is the strict oracle for tidy's whole-second write default.
     pub reject_fractional_dates: bool,
     /// P24: after a write, this many `getIconState` reads still return the old state.
     pub apply_delay_reads: u8,
 }
 
 impl Quirks {
-    /// iOS 26.6.x iPhone: web clips return to the first free spot, no stack reset, no widget reflow.
+    /// iOS 26.6.x iPhone: web clips return to the first free spot (HM, 26.6.2). The sources name no
+    /// version for the stack reset or the P25 behaviours, so their split between 26.6 and 27.0 is `[inf]`.
     pub fn ios26_6() -> Self {
         Self {
             list_form_readds_apps: true,
             short_ignored_readds: true,
+            hidden_apps_need_ignored: true,
+            ignored_beats_screen: true,
             // [inf] on 26.x: the evidence is iOS 27.0 and 27.x.
             icontype_folder_vanishes: true,
             // [inf] on 26.x: the evidence is iOS 27.2 (C9).
@@ -85,9 +100,12 @@ impl Quirks {
             helpers_dropped: true,
             widget_without_unique_gets_new_id: true,
             gaps_close_without_pins: true,
+            // [inf]: P14 names no iOS version.
             stack_selection_dropped: false,
             reply: ReplyMode::None,
+            // [inf]: P25 names no iOS version.
             widget_reflow_when_full: false,
+            // [inf]: P25 names no iOS version.
             stray_webclip_after_write: false,
             widgets_carry_empty_iconlists: true,
             app_predictions_item: true,
@@ -96,7 +114,8 @@ impl Quirks {
         }
     }
 
-    /// iOS 27.0.x iPhone: web clips return on a new last page, stack selection dropped, widgets reflow.
+    /// iOS 27.0.x iPhone: web clips return on a new last page (IS, iOS 27). The stack reset, the widget
+    /// reflow and the stray web clip are `[inf]` for 27.0: their sources name no version.
     pub fn ios27_0() -> Self {
         Self {
             web_item_returns: WebReturn::NewLastPage,
@@ -117,6 +136,8 @@ impl Quirks {
         Self {
             list_form_readds_apps: false,
             short_ignored_readds: false,
+            hidden_apps_need_ignored: false,
+            ignored_beats_screen: false,
             icontype_folder_vanishes: false,
             max_pages: None,
             overflow_spills: true,

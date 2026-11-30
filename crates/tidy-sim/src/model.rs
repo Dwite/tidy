@@ -7,14 +7,23 @@ use plist::Dictionary;
 /// The fixed fake UDID of the Demo phone and of every synthetic fixture (P40).
 pub const FAKE_UDID: &str = "00000000-0000000000000000";
 
-/// Grid limits the phone reports through `getHomeScreenIconMetrics`.
+/// Grid limits the phone reports through `getHomeScreenIconMetrics`. Built with `Grid::new`, which refuses
+/// a grid the cell arithmetic cannot hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grid {
-    pub cols: u8,
-    pub rows: u8,
-    pub dock: u8,
-    pub folder_cols: u8,
-    pub folder_rows: u8,
+    cols: u8,
+    rows: u8,
+    dock: u8,
+    folder_cols: u8,
+    folder_rows: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridError {
+    /// A page or folder dimension is zero.
+    Empty,
+    /// More page cells than a `u8` cell index can name.
+    TooManyCells(u16),
 }
 
 impl Default for Grid {
@@ -31,8 +40,54 @@ impl Default for Grid {
 }
 
 impl Grid {
-    pub fn cells(&self) -> u8 {
-        self.cols * self.rows
+    /// Cells are `u8` indexes, so a page holds at most 256 of them.
+    pub const MAX_CELLS: u16 = 256;
+
+    pub fn new(
+        cols: u8,
+        rows: u8,
+        dock: u8,
+        folder_cols: u8,
+        folder_rows: u8,
+    ) -> Result<Self, GridError> {
+        if cols == 0 || rows == 0 || folder_cols == 0 || folder_rows == 0 {
+            return Err(GridError::Empty);
+        }
+        let cells = u16::from(cols) * u16::from(rows);
+        if cells > Self::MAX_CELLS {
+            return Err(GridError::TooManyCells(cells));
+        }
+        Ok(Self {
+            cols,
+            rows,
+            dock,
+            folder_cols,
+            folder_rows,
+        })
+    }
+
+    pub fn cols(&self) -> u8 {
+        self.cols
+    }
+
+    pub fn rows(&self) -> u8 {
+        self.rows
+    }
+
+    pub fn dock(&self) -> u8 {
+        self.dock
+    }
+
+    pub fn folder_cols(&self) -> u8 {
+        self.folder_cols
+    }
+
+    pub fn folder_rows(&self) -> u8 {
+        self.folder_rows
+    }
+
+    pub fn cells(&self) -> usize {
+        usize::from(self.cols) * usize::from(self.rows)
     }
 
     pub fn folder_cells(&self) -> usize {
@@ -71,7 +126,8 @@ pub struct App {
     pub bundle: String,
     pub name: String,
     pub kind: AppKind,
-    /// `SBAppTags` contains `hidden`. SpringBoard never shows the app and never re-adds it.
+    /// `SBAppTags` contains `hidden`. SpringBoard does not show the app on its own; a write that leaves it
+    /// out of `ignored` is covered by `Quirks::hidden_apps_need_ignored`.
     pub hidden: bool,
     /// `IsDemotedApp`: the binary is gone, the icon stays.
     pub offloaded: bool,
@@ -132,7 +188,7 @@ impl App {
         self.placeholder || self.offloaded
     }
 
-    /// The device would put this app on a page (so a short `ignored` can re-add it).
+    /// The App Library lists this app when it is on no page: Home Screen eligible and not hidden.
     pub fn is_re_addable(&self) -> bool {
         self.kind.is_home_eligible() && !self.hidden
     }
@@ -266,16 +322,18 @@ impl Page {
 
     /// True if some cell below the last used cell is free (a gap). `cols` is the grid width.
     pub fn has_gap(&self, cols: u8) -> bool {
+        let cols = usize::from(cols);
         let mut used = BTreeSet::new();
         let mut last = 0;
         for s in &self.slots {
             let f = s.icon.footprint();
-            for dy in 0..f.h {
-                for dx in 0..f.w {
-                    used.insert(s.cell + dy * cols + dx);
+            let cell = usize::from(s.cell);
+            for dy in 0..usize::from(f.h) {
+                for dx in 0..usize::from(f.w) {
+                    used.insert(cell + dy * cols + dx);
                 }
             }
-            last = last.max(s.cell);
+            last = last.max(cell);
         }
         (0..=last).any(|c| !used.contains(&c))
     }

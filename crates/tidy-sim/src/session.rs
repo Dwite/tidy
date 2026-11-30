@@ -2,6 +2,10 @@
 //!
 //! No real time. One step is one command or one `wait_reply` step. The session is sync; the async
 //! `Device` adapter comes with the engine PR.
+//!
+//! Faults are a type parameter. `SimSession<NoFaults>` (the Demo, G15) has no fault by type. A
+//! `SimSession<Faults>` runs a test's fault script; `Faults` exists only with the `faults` cargo feature,
+//! which only dev-dependencies turn on.
 
 use std::collections::BTreeMap;
 
@@ -17,12 +21,53 @@ pub const SWAPPED_UDID: &str = "00000001-0000000000000000";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ConnId(pub u32);
 
-/// Index of an effectful command in the session, from 0. `crash_after: Some(WireStep(n))` crashes the
-/// client right after command `n` took effect.
+/// Index of a crash point in the session, from 0. Every command is one, `wait_reply` included; `close` is
+/// not, because a restart drops every connection anyway. `crash_after: Some(WireStep(n))` crashes the
+/// client right after crash point `n` took effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireStep(pub u32);
 
-/// Scripted faults. Each fault fires once, except `fail_reads`, which counts down.
+/// Where a session's faults come from. Sealed: `NoFaults` and, with the `faults` feature, `Faults`.
+pub trait FaultScript: sealed::Sealed + std::fmt::Debug {
+    /// C7: an app to install as the next send arrives.
+    fn take_install(&mut self) -> Option<String> {
+        None
+    }
+    /// P23: whether this send drops the tunnel.
+    fn take_tunnel_drop(&mut self) -> bool {
+        false
+    }
+    /// P28: whether this reopen reports another phone.
+    fn take_udid_swap(&mut self) -> bool {
+        false
+    }
+    /// Whether this read fails.
+    fn take_read_failure(&mut self) -> bool {
+        false
+    }
+    /// Whether the client dies right after crash point `step`.
+    fn take_crash(&mut self, _step: WireStep) -> bool {
+        false
+    }
+    /// A restarted client has no crash script.
+    fn forget_crash(&mut self) {}
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::NoFaults {}
+    #[cfg(feature = "faults")]
+    impl Sealed for super::Faults {}
+}
+
+/// No faults, by type: the Demo (G15).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoFaults;
+
+impl FaultScript for NoFaults {}
+
+/// Scripted faults. Each fault fires once, except `fail_reads`, which counts down. Test support only.
+#[cfg(feature = "faults")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Faults {
     /// P23: the next send applies, then the tunnel dies. Every later command fails until `reopen`.
@@ -38,9 +83,45 @@ pub struct Faults {
     pub crash_after: Option<WireStep>,
 }
 
+#[cfg(feature = "faults")]
 impl Faults {
     pub fn none() -> Self {
         Self::default()
+    }
+}
+
+#[cfg(feature = "faults")]
+impl FaultScript for Faults {
+    fn take_install(&mut self) -> Option<String> {
+        self.install_app_during_write.take()
+    }
+
+    fn take_tunnel_drop(&mut self) -> bool {
+        std::mem::take(&mut self.drop_tunnel_on_send)
+    }
+
+    fn take_udid_swap(&mut self) -> bool {
+        std::mem::take(&mut self.swap_udid_on_reopen)
+    }
+
+    fn take_read_failure(&mut self) -> bool {
+        if self.fail_reads == 0 {
+            return false;
+        }
+        self.fail_reads -= 1;
+        true
+    }
+
+    fn take_crash(&mut self, step: WireStep) -> bool {
+        if self.crash_after != Some(step) {
+            return false;
+        }
+        self.crash_after = None;
+        true
+    }
+
+    fn forget_crash(&mut self) {
+        self.crash_after = None;
     }
 }
 
@@ -132,9 +213,9 @@ struct Conn {
 
 /// The fake phone as a client sees it.
 #[derive(Debug)]
-pub struct SimSession {
+pub struct SimSession<F = NoFaults> {
     dev: SimDevice,
-    faults: Faults,
+    faults: F,
     events: Vec<WireEvent>,
     conns: BTreeMap<ConnId, Conn>,
     next_conn: u32,
@@ -145,8 +226,26 @@ pub struct SimSession {
     claimed_udid: Option<String>,
 }
 
-impl SimSession {
+impl SimSession<NoFaults> {
+    /// A session that cannot have faults: the Demo shape (G15).
+    pub fn clean(dev: SimDevice) -> Self {
+        Self::with_faults(dev, NoFaults)
+    }
+}
+
+#[cfg(feature = "faults")]
+impl SimSession<Faults> {
     pub fn new(dev: SimDevice, faults: Faults) -> Self {
+        Self::with_faults(dev, faults)
+    }
+
+    pub fn faults_mut(&mut self) -> &mut Faults {
+        &mut self.faults
+    }
+}
+
+impl<F: FaultScript> SimSession<F> {
+    fn with_faults(dev: SimDevice, faults: F) -> Self {
         Self {
             dev,
             faults,
@@ -161,21 +260,12 @@ impl SimSession {
         }
     }
 
-    /// A session with no faults: the Demo shape (G15).
-    pub fn clean(dev: SimDevice) -> Self {
-        Self::new(dev, Faults::none())
-    }
-
     pub fn device(&self) -> &SimDevice {
         &self.dev
     }
 
     pub fn device_mut(&mut self) -> &mut SimDevice {
         &mut self.dev
-    }
-
-    pub fn faults_mut(&mut self) -> &mut Faults {
-        &mut self.faults
     }
 
     pub fn into_device(self) -> SimDevice {
@@ -210,7 +300,7 @@ impl SimSession {
     pub fn restart(&mut self) {
         self.crashed = false;
         self.conns.clear();
-        self.faults.crash_after = None;
+        self.faults.forget_crash();
         self.tunnel_up = true;
     }
 
@@ -289,7 +379,7 @@ impl SimSession {
         payload: &[u8],
     ) -> Result<SetResult, SessionError> {
         self.begin(conn)?;
-        if let Some(bundle) = self.faults.install_app_during_write.take() {
+        if let Some(bundle) = self.faults.take_install() {
             self.dev.state_mut().install(App::user(&bundle, &bundle));
             self.events
                 .push(WireEvent::Fault(FaultKind::AppInstalled(bundle)));
@@ -304,7 +394,7 @@ impl SimSession {
                 ReplyMode::Late(n) => Some(self.step + u64::from(n)),
             };
         }
-        let drop = std::mem::take(&mut self.faults.drop_tunnel_on_send);
+        let drop = self.faults.take_tunnel_drop();
         if drop {
             self.tunnel_up = false;
             self.conns.clear();
@@ -322,7 +412,7 @@ impl SimSession {
     }
 
     /// Wait up to `steps` virtual steps for the reply to a send. `None` means silence: the outcome is
-    /// unknown and only a fresh-connection read can tell (P21).
+    /// unknown and only a fresh-connection read can tell (P21). A crash point: it can consume the reply.
     pub fn wait_reply(
         &mut self,
         conn: ConnId,
@@ -330,19 +420,20 @@ impl SimSession {
     ) -> Result<Option<Vec<u8>>, SessionError> {
         self.alive()?;
         let c = self.conns.get_mut(&conn).ok_or(SessionError::ConnClosed)?;
-        self.step += u64::from(steps);
+        let until = self.step + u64::from(steps);
         let got = match c.pending_reply {
-            Some(due) if due <= self.step => {
+            Some(due) if due <= until => {
                 c.pending_reply = None;
                 Some(vec![0; 4])
             }
             _ => None,
         };
-        self.events.push(WireEvent::WaitReply {
+        let event = WireEvent::WaitReply {
             conn,
             steps,
             got: got.as_ref().map_or(0, Vec::len),
-        });
+        };
+        self.record(event, u64::from(steps))?;
         Ok(got)
     }
 
@@ -352,7 +443,7 @@ impl SimSession {
             return Err(SessionError::Crashed);
         }
         self.tunnel_up = true;
-        self.claimed_udid = if std::mem::take(&mut self.faults.swap_udid_on_reopen) {
+        self.claimed_udid = if self.faults.take_udid_swap() {
             self.events.push(WireEvent::Fault(FaultKind::UdidSwapped));
             Some(SWAPPED_UDID.to_owned())
         } else {
@@ -381,43 +472,53 @@ impl SimSession {
         }
     }
 
+    /// Start a command on `conn`. P22: a command on a connection that already sent is logged as reuse,
+    /// a second send included.
     fn begin(&mut self, conn: ConnId) -> Result<(), SessionError> {
         self.alive()?;
-        if !self.conns.contains_key(&conn) {
-            return Err(SessionError::ConnClosed);
+        let c = self.conns.get(&conn).ok_or(SessionError::ConnClosed)?;
+        if c.sent {
+            self.events.push(WireEvent::ReusedAfterSend { conn });
         }
         Ok(())
     }
 
     fn read_fails(&mut self) -> bool {
-        if self.faults.fail_reads == 0 {
+        if !self.faults.take_read_failure() {
             return false;
         }
-        self.faults.fail_reads -= 1;
         self.events.push(WireEvent::Fault(FaultKind::ReadFailed));
         true
     }
 
-    /// P22: a command on a connection that already sent. If a reply to the send is still in the socket,
-    /// the client reads its four bytes as the answer to this command, and the real answer is lost.
+    /// P22: if the reply to an earlier send is in the socket by the time this command's answer is read
+    /// (the end of its step), the client reads those four bytes instead, and the real answer is lost. A
+    /// reply that is not due yet stays in the socket.
     fn stale_reply(&mut self, conn: ConnId) -> Option<Vec<u8>> {
+        let done = self.step + 1;
         let c = self.conns.get_mut(&conn)?;
-        if !c.sent {
-            return None;
+        match c.pending_reply {
+            Some(due) if due <= done => {
+                c.pending_reply = None;
+                Some(vec![0; 4])
+            }
+            _ => None,
         }
-        self.events.push(WireEvent::ReusedAfterSend { conn });
-        c.pending_reply.take().map(|_| vec![0; 4])
     }
 
-    /// Log a finished command, tick the clock and fire `crash_after`.
+    /// A finished command: one step.
     fn finish(&mut self, event: WireEvent) -> Result<(), SessionError> {
-        self.step += 1;
+        self.record(event, 1)
+    }
+
+    /// Log a finished crash point, move the clock and fire `crash_after`.
+    fn record(&mut self, event: WireEvent, steps: u64) -> Result<(), SessionError> {
+        self.step += steps;
         self.events.push(event);
         let index = self.ops;
         self.ops += 1;
-        if self.faults.crash_after == Some(WireStep(index)) {
+        if self.faults.take_crash(WireStep(index)) {
             self.crashed = true;
-            self.faults.crash_after = None;
             self.events.push(WireEvent::Fault(FaultKind::Crashed));
             return Err(SessionError::Crashed);
         }

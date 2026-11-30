@@ -12,12 +12,12 @@ use tidy_sim::{
     SimSession, WireEvent, WireStep,
 };
 
-fn session(q: Quirks, faults: Faults) -> SimSession {
+fn session(q: Quirks, faults: Faults) -> SimSession<Faults> {
     SimSession::new(SimDevice::new(demo(), q), faults)
 }
 
 /// A payload that visibly changes the layout: the first two icons of page 3 swap places.
-fn swapped(s: &mut SimSession) -> Dictionary {
+fn swapped(s: &mut SimSession<Faults>) -> Dictionary {
     let mut p = correct_payload(s.device_mut());
     page_mut(&mut p, 2).swap(0, 1);
     p
@@ -27,7 +27,7 @@ fn bytes_of(p: &Dictionary) -> Vec<u8> {
     xml(&Value::Dictionary(p.clone()))
 }
 
-fn fresh_read(s: &mut SimSession) -> Lists {
+fn fresh_read(s: &mut SimSession<Faults>) -> Lists {
     let c = s.connect().unwrap();
     let r = s.get_icon_state(c).unwrap();
     s.close(c);
@@ -270,11 +270,66 @@ fn metrics_report_the_grid() {
     );
 }
 
-/// The client dies right after each command in turn. The phone is either as before or as written, never
-/// in between, and the log shows what the dead client had sent.
+#[test]
+fn p22_a_reply_that_is_not_due_does_not_answer_a_read() {
+    let mut q = Quirks::ios27_2();
+    q.reply = ReplyMode::Late(100);
+    let mut s = session(q, Faults::none());
+    let p = swapped(&mut s);
+    let c = s.connect().unwrap();
+    s.set_icon_state(c, &bytes_of(&p)).unwrap();
+
+    let got = s.get_icon_state(c).unwrap();
+    assert_ne!(got, vec![0; 4], "the reply is 100 steps away");
+    assert_eq!(first_page3_id(&lists_of(&got)), "app.tidy.demo.books");
+    assert!(s.reused_after_send(), "the reuse is logged all the same");
+
+    assert_eq!(s.wait_reply(c, 50), Ok(None), "still not due");
+    assert_eq!(s.wait_reply(c, 50), Ok(Some(vec![0; 4])), "due now");
+}
+
+#[test]
+fn p22_a_second_send_on_the_same_connection_is_logged() {
+    let mut s = session(Quirks::ios27_2(), Faults::none());
+    let p = swapped(&mut s);
+    let c = s.connect().unwrap();
+    s.set_icon_state(c, &bytes_of(&p)).unwrap();
+    assert!(!s.reused_after_send());
+    s.set_icon_state(c, &bytes_of(&p)).unwrap();
+    assert!(s.reused_after_send());
+    assert_eq!(
+        s.events()
+            .iter()
+            .filter(|e| matches!(e, WireEvent::ReusedAfterSend { conn } if *conn == c))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn every_command_after_a_send_is_logged_as_reuse() {
+    let mut s = session(Quirks::ios27_2(), Faults::none());
+    let p = swapped(&mut s);
+    let c = s.connect().unwrap();
+    s.set_icon_state(c, &bytes_of(&p)).unwrap();
+    s.get_icon_state(c).unwrap();
+    s.lookup(c, &LookupOptions::for_write()).unwrap();
+    s.metrics(c).unwrap();
+    s.set_icon_state(c, &bytes_of(&p)).unwrap();
+    let reuses = s
+        .events()
+        .iter()
+        .filter(|e| matches!(e, WireEvent::ReusedAfterSend { .. }))
+        .count();
+    assert_eq!(reuses, 4);
+}
+
+/// The client dies right after each crash point in turn, `wait_reply` included. The whole phone state is
+/// either as before the send or as written, never in between, and the log shows what the dead client had
+/// sent.
 #[test]
 fn crash_after_each_step_leaves_before_or_after() {
-    fn flow(s: &mut SimSession) -> Result<(), SessionError> {
+    fn flow(s: &mut SimSession<Faults>) -> Result<(), SessionError> {
         let c = s.connect()?;
         let before = s.get_icon_state(c)?;
         s.close(c);
@@ -286,33 +341,43 @@ fn crash_after_each_step_leaves_before_or_after() {
         let c: ConnId = s.connect()?;
         s.lookup(c, &LookupOptions::for_write())?;
         s.set_icon_state(c, &bytes_of(&p))?;
+        assert_eq!(s.wait_reply(c, 1)?, Some(vec![0; 4]), "the reply came");
         s.close(c);
         let c = s.connect()?;
         let after = s.get_icon_state(c)?;
         assert_ne!(before, after);
         Ok(())
     }
+    let mut q = Quirks::ios27_2();
+    q.reply = ReplyMode::FourBytes;
 
-    let mut clean = session(Quirks::ios27_2(), Faults::none());
+    let before_state = session(q.clone(), Faults::none()).device().state().clone();
+    let mut clean = session(q.clone(), Faults::none());
     flow(&mut clean).unwrap();
-    let steps = clean
+    let after_state = clean.device().state().clone();
+    assert_ne!(before_state, after_state);
+    let points: Vec<&WireEvent> = clean
         .events()
         .iter()
         .filter(|e| !matches!(e, WireEvent::Close { .. } | WireEvent::Fault(_)))
-        .count();
-    let send_index = clean
-        .events()
+        .collect();
+    assert!(
+        points
+            .iter()
+            .any(|e| matches!(e, WireEvent::WaitReply { got: 4, .. })),
+        "the flow consumes a reply"
+    );
+    let send_index = points
         .iter()
-        .filter(|e| !matches!(e, WireEvent::Close { .. } | WireEvent::Fault(_)))
         .position(|e| matches!(e, WireEvent::SetIconState { .. }))
         .unwrap();
 
-    for k in 0..steps {
+    for k in 0..points.len() {
         let faults = Faults {
             crash_after: Some(WireStep(u32::try_from(k).unwrap())),
             ..Faults::none()
         };
-        let mut s = session(Quirks::ios27_2(), faults);
+        let mut s = session(q.clone(), faults);
         assert_eq!(flow(&mut s), Err(SessionError::Crashed), "step {k}");
         assert_eq!(
             s.connect().unwrap_err(),
@@ -320,13 +385,18 @@ fn crash_after_each_step_leaves_before_or_after() {
             "a dead client stays dead"
         );
         s.restart();
-        let first = first_page3_id(&fresh_read(&mut s));
         let expect = if k < send_index {
-            "app.tidy.demo.podcasts"
+            &before_state
         } else {
-            "app.tidy.demo.books"
+            &after_state
         };
-        assert_eq!(first, expect, "crash after step {k}");
+        assert_eq!(s.device().state(), expect, "crash after step {k}");
+        let mut model = SimDevice::new(expect.clone(), q.clone());
+        assert_eq!(
+            fresh_read(&mut s),
+            lists_of(&model.get_icon_state()),
+            "crash after step {k}: the whole read"
+        );
         assert_eq!(
             s.sends(),
             usize::from(k >= send_index),

@@ -5,13 +5,14 @@
 mod common;
 
 use common::{
-    Lists, all_ids, binary, correct_payload, is_stack, is_widget, lists_of, parse, read, send,
-    without_stack_selection, xml,
+    Lists, all_ids, binary, correct_payload, find, is_stack, is_widget, lists_of, parse, read,
+    send, whole_seconds, windows_ticks, without_stack_selection, xml,
 };
-use plist::Value;
+use plist::{Date, Value};
 use proptest::prelude::*;
+use proptest::test_runner::Config as ProptestConfig;
 use tidy_sim::fixture::{self, demo, demo_device, demo_session, synth};
-use tidy_sim::{Faults, Quirks, SetOutcome, SimDevice};
+use tidy_sim::{NoFaults, Quirks, Reject, SetOutcome, SimDevice, SimSession};
 
 /// Same as `a` once the one thing iOS 27 resets (the chosen stack element, P14) is ignored.
 fn same_read(quirks: &Quirks, a: &Lists, b: &Lists) -> bool {
@@ -100,19 +101,116 @@ fn garbage_and_wrong_shapes_are_rejected_and_change_nothing() {
     assert_eq!(d.state(), &before);
 }
 
+/// tidy writes whole-second dates by default (`wire.date_precision`, O§2.2). Whether a real phone rejects
+/// fractional ones is unverified (OQ3), so every named profile accepts them. The strict oracle
+/// (`reject_fractional_dates`) holds a client to the default: a normalized write applies, an unnormalized
+/// one is refused whole.
 #[test]
-fn fractional_dates_can_be_rejected_as_an_experiment() {
-    let mut q = Quirks::ios27_2();
-    q.reject_fractional_dates = true;
-    let mut d = SimDevice::new(demo(), q);
-    let before = d.state().clone();
-    let p = correct_payload(&mut d); // the dates in a read carry fractions
-    let r = send(&mut d, &p);
-    assert!(matches!(
-        r.outcome,
-        SetOutcome::Rejected(tidy_sim::Reject::FractionalDate)
-    ));
-    assert_eq!(d.state(), &before);
+fn the_strict_oracle_takes_whole_second_dates_and_refuses_fractions() {
+    for (name, q) in Quirks::profiles() {
+        assert!(
+            !q.reject_fractional_dates,
+            "{name}: real behaviour unverified"
+        );
+        let mut strict = q.clone();
+        strict.reject_fractional_dates = true;
+
+        let mut d = SimDevice::new(demo(), strict.clone());
+        let before = d.state().clone();
+        let p = correct_payload(&mut d);
+        let r = send(&mut d, &p);
+        assert_eq!(
+            r.outcome,
+            SetOutcome::Rejected(Reject::FractionalDate),
+            "{name}: dates as read carry fractions"
+        );
+        assert_eq!(d.state(), &before, "{name}");
+
+        let mut expected = Value::Array(
+            read(&mut d)
+                .into_iter()
+                .map(|l| Value::Array(l.into_iter().map(Value::Dictionary).collect()))
+                .collect(),
+        );
+        whole_seconds(&mut expected);
+        let mut normalized = Value::Dictionary(correct_payload(&mut d));
+        whole_seconds(&mut normalized);
+        let r = send(&mut d, normalized.as_dictionary().unwrap());
+        assert!(matches!(r.outcome, SetOutcome::Applied(_)), "{name}");
+        let expected = lists_of(&binary(&expected));
+        assert!(
+            same_read(&strict, &expected, &read(&mut d)),
+            "{name}: the write applied with whole-second dates"
+        );
+
+        let mut lenient = SimDevice::new(demo(), q.clone());
+        let p = correct_payload(&mut lenient);
+        assert!(
+            matches!(send(&mut lenient, &p).outcome, SetOutcome::Applied(_)),
+            "{name}: the profile itself accepts fractions"
+        );
+    }
+}
+
+// ---- dates are the same on every platform ---------------------------------------------------
+
+/// Windows CI: a client there holds dates in 100 ns ticks. Its XML write of a read must read back the
+/// same, or every round-trip test fails on Windows only.
+#[test]
+fn a_client_with_100ns_dates_round_trips_on_every_profile() {
+    for (name, q) in Quirks::profiles() {
+        let mut d = SimDevice::new(demo(), q.clone());
+        fixture::add_app_predictions_if(d.state_mut(), &q);
+        let before = read(&mut d);
+        let mut p = Value::Dictionary(correct_payload(&mut d));
+        windows_ticks(&mut p);
+        send(&mut d, p.as_dictionary().unwrap());
+        assert!(same_read(&q, &before, &read(&mut d)), "{name}");
+    }
+}
+
+/// The sim stores a date on the 100 ns grid whatever precision the payload carries, so macOS and Windows
+/// store the same value.
+#[test]
+fn an_incoming_date_is_stored_on_the_100ns_grid() {
+    let mut d = SimDevice::new(demo(), Quirks::ios26_6());
+    let mut p = correct_payload(&mut d);
+    common::map_items(&mut p, |i| {
+        if common::item_id(i) == "app.tidy.demo.maps" {
+            i.insert(
+                "iconModDate".into(),
+                Value::Date(Date::from_xml_format("2026-09-01T10:00:01.136999965Z").unwrap()),
+            );
+        }
+    });
+    send(&mut d, &p);
+    let stored = d
+        .state()
+        .all_icons()
+        .into_iter()
+        .find(|i| i.id == "app.tidy.demo.maps")
+        .and_then(|i| i.raw.get("iconModDate"))
+        .and_then(Value::as_date)
+        .unwrap();
+    assert_eq!(
+        stored,
+        Date::from_xml_format("2026-09-01T10:00:01.1369999Z").unwrap()
+    );
+    assert!(find(&read(&mut d), "app.tidy.demo.maps").is_some());
+}
+
+#[test]
+fn fixture_dates_are_exact_in_every_representation() {
+    let mut d = SimDevice::new(synth(3, 4, 2, 2), Quirks::ios27_2());
+    let mut v = parse(&d.get_icon_state());
+    let as_read = v.clone();
+    windows_ticks(&mut v);
+    assert_eq!(v, as_read, "no date moves on a 100 ns grid");
+    assert_eq!(
+        binary(&v),
+        d.get_icon_state(),
+        "and the f64 wire value is the same"
+    );
 }
 
 #[test]
@@ -146,8 +244,8 @@ fn demo_is_deterministic_and_has_no_faults() {
         "same bytes, run after run"
     );
 
-    let mut s = demo_session();
-    assert_eq!(*s.faults_mut(), Faults::none());
+    // The Demo session's type has no faults (a doc test proves `faults_mut` does not exist on it).
+    let s: SimSession<NoFaults> = demo_session();
     assert_eq!(s.events().len(), 0);
 }
 
@@ -225,7 +323,10 @@ fn equal_up_to_reflow(a: &Lists, b: &Lists) -> bool {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(64)
+    })]
 
     /// O§13 invariant 8, on the sim's side: a correct write of any generated phone reads back the same, up
     /// to the widget reflow and the stack reset that the profile is allowed to do.

@@ -5,7 +5,8 @@
 //! Screen. It imports nothing from `tidy-core`, so a codec bug in core cannot hide itself here.
 //!
 //! - `SimDevice` is the wire level: `get_icon_state`, `set_icon_state`, `lookup`, `metrics`. Sync.
-//! - `SimSession` adds connections, a virtual step counter, `Faults` and a `WireEvent` log.
+//! - `SimSession` adds connections, a virtual step counter and a `WireEvent` log. Fault scripts
+//!   (`Faults`) need the `faults` feature, which only tests turn on (G15).
 //! - `Quirks` picks the iOS profile. `fixture` builds synthetic phones. `arb` holds proptest strategies.
 //!
 //! The async `Device` trait arrives with the engine PR. Synthetic data only (P40).
@@ -31,7 +32,12 @@ pub mod session;
 pub use apply::{Reject, SetNote, SetOutcome, SetResult};
 pub use device::{LookupOptions, SimDevice};
 pub use model::{
-    App, AppKind, FAKE_UDID, Footprint, Grid, Icon, IconKind, Page, SbState, Slot, Where, Widget,
+    App, AppKind, FAKE_UDID, Footprint, Grid, GridError, Icon, IconKind, Page, SbState, Slot,
+    Where, Widget,
 };
 pub use quirks::{Quirks, ReplyMode, WebReturn};
-pub use session::{ConnId, FaultKind, Faults, SessionError, SimSession, WireEvent, WireStep};
+#[cfg(feature = "faults")]
+pub use session::Faults;
+pub use session::{
+    ConnId, FaultKind, FaultScript, NoFaults, SessionError, SimSession, WireEvent, WireStep,
+};

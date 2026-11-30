@@ -199,6 +199,48 @@ fn p03_sim_catches_lookup_without_show_placeholders() {
     }
 }
 
+/// W4 for an offloaded app that sits in the App Library, not on a page: the placeholder-blind lookup
+/// leaves it out of `ignored`, and SpringBoard puts its icon on a page.
+#[test]
+fn p03_sim_catches_an_offloaded_library_app_left_out_of_ignored() {
+    const OLD_MAP: &str = "app.tidy.demo.oldmap";
+    for (name, q) in real() {
+        let mut d = dev(q);
+        d.state_mut()
+            .install(tidy_sim::App::user(OLD_MAP, "Old Map").offloaded());
+        let lists = read(&mut d);
+        assert!(!all_ids(&lists).contains(OLD_MAP), "{name}: not on screen");
+        assert!(
+            d.state().library().contains(OLD_MAP),
+            "{name}: in the Library"
+        );
+
+        let full = ignored_for(&d, &lists, &LookupOptions::for_write());
+        assert!(full.contains(&OLD_MAP.to_owned()), "{name}");
+        let blind = ignored_for(&d, &lists, &LookupOptions::without_placeholders());
+        assert!(
+            !blind.contains(&OLD_MAP.to_owned()),
+            "{name}: the blind lookup misses it"
+        );
+
+        let r = send(&mut d, &payload_from(&lists, blind));
+        assert!(
+            has_note(
+                &r,
+                |n| matches!(n, SetNote::UnaccountedReadded(ids) if ids.contains(&OLD_MAP.to_owned()))
+            ),
+            "{name}"
+        );
+        let after = read(&mut d);
+        let item = find(&after, OLD_MAP).unwrap_or_else(|| panic!("{name}: put on a page"));
+        assert!(
+            !item.contains_key("bundleIdentifier"),
+            "{name}: an offloaded icon carries `displayIdentifier` only"
+        );
+        assert!(!d.state().library().contains(OLD_MAP), "{name}");
+    }
+}
+
 // ---- P4: `ignored` goes stale between read and write (C7) -----------------------------------
 
 #[test]

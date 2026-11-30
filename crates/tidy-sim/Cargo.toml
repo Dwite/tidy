@@ -11,5 +11,12 @@ description = "tidy sim: a fake SpringBoard with quirk profiles and fault inject
 plist.workspace = true
 proptest.workspace = true
 
+[features]
+# Fault injection (`Faults`). Test support only: the Demo never builds with it (G15).
+faults = []
+
+[dev-dependencies]
+tidy-sim = { path = ".", features = ["faults"] }
+
 [lints]
 workspace = true

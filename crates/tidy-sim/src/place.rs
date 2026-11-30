@@ -1,6 +1,6 @@
 //! Cell placement on a page: footprint-aware, order-preserving first fit with pinned cells.
 
-use crate::model::Footprint;
+use crate::model::{Footprint, Grid};
 
 /// The result of placing one page.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -15,61 +15,58 @@ pub struct Fit {
 }
 
 struct Occupancy {
-    cols: u8,
-    rows: u8,
+    cols: usize,
+    rows: usize,
     used: Vec<bool>,
 }
 
 impl Occupancy {
-    fn new(cols: u8, rows: u8) -> Self {
+    fn new(grid: Grid) -> Self {
         Self {
-            cols,
-            rows,
-            used: vec![false; usize::from(cols) * usize::from(rows)],
+            cols: usize::from(grid.cols()),
+            rows: usize::from(grid.rows()),
+            used: vec![false; grid.cells()],
         }
     }
 
-    fn fits(&self, cell: u8, f: Footprint) -> bool {
-        if cell >= self.cols * self.rows {
-            return false;
-        }
+    fn fits(&self, cell: usize, f: Footprint) -> bool {
+        let (w, h) = (usize::from(f.w), usize::from(f.h));
         let (col, row) = (cell % self.cols, cell / self.cols);
-        if col + f.w > self.cols || row + f.h > self.rows {
+        if row >= self.rows || col + w > self.cols || row + h > self.rows {
             return false;
         }
-        (0..f.h).all(|dy| (0..f.w).all(|dx| !self.used[usize::from(cell + dy * self.cols + dx)]))
+        (0..h).all(|dy| (0..w).all(|dx| !self.used[cell + dy * self.cols + dx]))
     }
 
-    fn mark(&mut self, cell: u8, f: Footprint) {
-        for dy in 0..f.h {
-            for dx in 0..f.w {
-                let i = usize::from(cell + dy * self.cols + dx);
-                self.used[i] = true;
+    fn mark(&mut self, cell: usize, f: Footprint) {
+        for dy in 0..usize::from(f.h) {
+            for dx in 0..usize::from(f.w) {
+                self.used[cell + dy * self.cols + dx] = true;
             }
         }
     }
 }
 
-/// Place `items` (footprint, optional pinned cell) on a `cols` x `rows` page.
+/// Place `items` (footprint, optional pinned cell) on a page of `grid`.
 ///
 /// Pinned items go to their cell first. The others fill the page in list order: each takes the first free
 /// spot at or after the previous one. The first item that does not fit sends itself and every later
 /// unpinned item to `overflow`, so order is never reshuffled by the spill.
-pub fn place(cols: u8, rows: u8, items: &[(Footprint, Option<u8>)]) -> Fit {
-    let mut occ = Occupancy::new(cols, rows);
-    let mut cells: Vec<Option<u8>> = vec![None; items.len()];
+pub fn place(grid: Grid, items: &[(Footprint, Option<u8>)]) -> Fit {
+    let mut occ = Occupancy::new(grid);
+    let mut cells: Vec<Option<usize>> = vec![None; items.len()];
     let mut fit = Fit::default();
     for (i, (f, pin)) in items.iter().enumerate() {
-        if let Some(c) = pin {
-            if occ.fits(*c, *f) {
-                occ.mark(*c, *f);
-                cells[i] = Some(*c);
+        if let Some(c) = pin.map(usize::from) {
+            if occ.fits(c, *f) {
+                occ.mark(c, *f);
+                cells[i] = Some(c);
             } else {
                 fit.bad_pins.push(i);
             }
         }
     }
-    let mut cursor = 0u8;
+    let mut cursor = 0;
     let mut full = false;
     for (i, (f, _)) in items.iter().enumerate() {
         if let Some(c) = cells[i] {
@@ -82,7 +79,7 @@ pub fn place(cols: u8, rows: u8, items: &[(Footprint, Option<u8>)]) -> Fit {
             fit.overflow.push(i);
             continue;
         }
-        if let Some(c) = (cursor..cols * rows).find(|c| occ.fits(*c, *f)) {
+        if let Some(c) = (cursor..grid.cells()).find(|c| occ.fits(*c, *f)) {
             occ.mark(c, *f);
             cells[i] = Some(c);
             cursor = c;
@@ -93,7 +90,8 @@ pub fn place(cols: u8, rows: u8, items: &[(Footprint, Option<u8>)]) -> Fit {
     }
     for (i, c) in cells.iter().enumerate() {
         if let Some(c) = c {
-            fit.placed.push((*c, i));
+            let cell = u8::try_from(*c).expect("a Grid has at most 256 cells");
+            fit.placed.push((cell, i));
         }
     }
     fit.placed.sort_unstable();
@@ -110,7 +108,7 @@ mod tests {
     #[test]
     fn packs_in_order() {
         let items = vec![(ONE, None); 5];
-        let fit = place(4, 6, &items);
+        let fit = place(Grid::default(), &items);
         assert_eq!(
             fit.placed.iter().map(|p| p.0).collect::<Vec<_>>(),
             [0, 1, 2, 3, 4]
@@ -121,21 +119,21 @@ mod tests {
     #[test]
     fn pin_keeps_gap() {
         let items = vec![(ONE, None), (ONE, None), (ONE, Some(5))];
-        let fit = place(4, 6, &items);
+        let fit = place(Grid::default(), &items);
         assert_eq!(fit.placed, vec![(0, 0), (1, 1), (5, 2)]);
     }
 
     #[test]
     fn widget_leaves_gap_and_order_holds() {
         let items = vec![(ONE, None), (MEDIUM, None), (ONE, None)];
-        let fit = place(4, 6, &items);
+        let fit = place(Grid::default(), &items);
         assert_eq!(fit.placed, vec![(0, 0), (4, 1), (12, 2)]);
     }
 
     #[test]
     fn unpinned_after_a_pin_flow_after_it() {
         let items = vec![(ONE, None), (ONE, None), (ONE, Some(3)), (ONE, None)];
-        let fit = place(4, 6, &items);
+        let fit = place(Grid::default(), &items);
         assert_eq!(fit.placed, vec![(0, 0), (1, 1), (3, 2), (4, 3)]);
     }
 
@@ -143,21 +141,21 @@ mod tests {
     fn list_out_of_screen_order_reads_back_reordered() {
         // The pinned icon is listed last but pinned to cell 1: it reads back second.
         let items = vec![(ONE, None), (ONE, None), (ONE, Some(1))];
-        let fit = place(4, 6, &items);
+        let fit = place(Grid::default(), &items);
         assert_eq!(fit.placed, vec![(0, 0), (1, 2), (2, 1)]);
     }
 
     #[test]
     fn overflow_is_order_preserving() {
         let items = vec![(ONE, None); 26];
-        let fit = place(4, 6, &items);
+        let fit = place(Grid::default(), &items);
         assert_eq!(fit.overflow, vec![24, 25]);
     }
 
     #[test]
     fn bad_pin_is_placed_as_unpinned() {
         let items = vec![(MEDIUM, Some(2))];
-        let fit = place(4, 6, &items);
+        let fit = place(Grid::default(), &items);
         assert_eq!(fit.bad_pins, vec![0]);
         assert_eq!(fit.placed, vec![(0, 0)]);
     }

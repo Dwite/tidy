@@ -11,7 +11,7 @@ use crate::device::SimDevice;
 use crate::model::{App, Footprint, Icon, IconKind, Page, SbState, Slot, Widget};
 use crate::place::place;
 use crate::quirks::Quirks;
-use crate::session::{Faults, SimSession};
+use crate::session::{NoFaults, SimSession};
 
 /// A small deterministic generator (`SplitMix64`). No `rand` dependency, so a seed reproduces everywhere.
 #[derive(Clone, Debug)]
@@ -40,13 +40,17 @@ impl Rng {
     }
 }
 
-/// An icon date with fractional seconds, like the ones a read carries.
+/// An icon date with fractional seconds, like the ones a read carries. The fraction is a multiple of 1/8 s,
+/// so the value is exact as an f64 (the binary wire), in nanoseconds (macOS `SystemTime`) and in 100 ns
+/// ticks (Windows `SystemTime`). A read, a client's XML write of it and the next read then agree on every
+/// platform.
 pub fn frac_date(n: u64) -> Value {
+    let eighths = 1 + (n * 3) % 7;
     let text = format!(
         "2026-09-01T10:{:02}:{:02}.{:03}Z",
         (n / 60) % 60,
         n % 60,
-        (n * 137) % 1000
+        eighths * 125
     );
     Value::Date(Date::from_xml_format(&text).expect("a valid RFC 3339 date"))
 }
@@ -225,7 +229,7 @@ pub fn folder(name: &str, pages: Vec<Vec<Icon>>) -> Icon {
 /// Build a page from icons, packed from cell 0.
 pub fn packed_page(state: &mut SbState, icons: Vec<Icon>) -> Page {
     let items: Vec<_> = icons.iter().map(|i| (i.footprint(), None)).collect();
-    let fit = place(state.grid.cols, state.grid.rows, &items);
+    let fit = place(state.grid, &items);
     let mut pool: Vec<Option<Icon>> = icons.into_iter().map(Some).collect();
     let slots = fit
         .placed
@@ -425,9 +429,14 @@ pub fn demo_device() -> SimDevice {
     SimDevice::new(state, quirks)
 }
 
-/// A session over the Demo device. It never has faults: fault scripts exist only in tests (G15).
-pub fn demo_session() -> SimSession {
-    SimSession::new(demo_device(), Faults::none())
+/// A session over the Demo device. Its type has no faults, with or without the `faults` feature (G15):
+///
+/// ```compile_fail
+/// let mut s = tidy_sim::fixture::demo_session();
+/// s.faults_mut().fail_reads = 1;
+/// ```
+pub fn demo_session() -> SimSession<NoFaults> {
+    SimSession::clean(demo_device())
 }
 
 /// Put a Siri Suggestions item on page 1 when the profile has one (P37).
@@ -435,14 +444,19 @@ pub fn add_app_predictions_if(state: &mut SbState, quirks: &Quirks) {
     if !quirks.app_predictions_item {
         return;
     }
-    let (cols, rows) = (state.grid.cols, state.grid.rows);
+    let grid = state.grid;
     let Some(first) = state.pages.first_mut() else {
         return;
     };
     let mut icons: Vec<Icon> = first.slots.iter().map(|s| s.icon.clone()).collect();
-    icons.insert(0, app_predictions("6F1C0000-0000-4000-8000-0000000000B1"));
+    let mut item = app_predictions("6F1C0000-0000-4000-8000-0000000000B1");
+    if quirks.widgets_carry_empty_iconlists {
+        item.raw
+            .insert("iconLists".into(), Value::Array(Vec::new()));
+    }
+    icons.insert(0, item);
     let items: Vec<_> = icons.iter().map(|i| (i.footprint(), None)).collect();
-    let fit = place(cols, rows, &items);
+    let fit = place(grid, &items);
     if !fit.overflow.is_empty() {
         return;
     }

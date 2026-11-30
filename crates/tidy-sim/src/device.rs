@@ -58,7 +58,13 @@ pub struct SimDevice {
 }
 
 impl SimDevice {
-    pub fn new(state: SbState, quirks: Quirks) -> Self {
+    /// When the profile says widgets carry an empty `iconLists` (P38), the phone's own widgets get one here.
+    /// After that the sim stores each widget as a write sends it, so a write that strips the key reads back
+    /// without it (C4).
+    pub fn new(mut state: SbState, quirks: Quirks) -> Self {
+        if quirks.widgets_carry_empty_iconlists {
+            carry_empty_iconlists(&mut state);
+        }
         Self {
             state,
             quirks,
@@ -138,32 +144,31 @@ impl SimDevice {
     pub fn metrics(&self) -> Vec<u8> {
         let g = self.state.grid;
         let mut d = Dictionary::new();
-        d.insert("homeScreenIconColumns".into(), i64::from(g.cols).into());
-        d.insert("homeScreenIconRows".into(), i64::from(g.rows).into());
+        d.insert("homeScreenIconColumns".into(), i64::from(g.cols()).into());
+        d.insert("homeScreenIconRows".into(), i64::from(g.rows()).into());
         d.insert(
             "homeScreenIconDockMaxCount".into(),
-            i64::from(g.dock).into(),
+            i64::from(g.dock()).into(),
         );
         d.insert(
             "homeScreenIconFolderColumns".into(),
-            i64::from(g.folder_cols).into(),
+            i64::from(g.folder_cols()).into(),
         );
         d.insert(
             "homeScreenIconFolderRows".into(),
-            i64::from(g.folder_rows).into(),
+            i64::from(g.folder_rows()).into(),
         );
         to_binary(&Value::Dictionary(d))
     }
 
     fn render_icon_state(&self) -> Vec<u8> {
-        let q = &self.quirks;
         let mut lists = Vec::with_capacity(self.state.pages.len() + 1);
         lists.push(Value::Array(
-            self.state.dock.iter().map(|i| icon_value(i, q)).collect(),
+            self.state.dock.iter().map(icon_value).collect(),
         ));
         for page in &self.state.pages {
             lists.push(Value::Array(
-                page.slots.iter().map(|s| icon_value(&s.icon, q)).collect(),
+                page.slots.iter().map(|s| icon_value(&s.icon)).collect(),
             ));
         }
         to_binary(&Value::Array(lists))
@@ -195,22 +200,34 @@ fn lookup_entry(app: &App, opts: &LookupOptions) -> Dictionary {
     }
 }
 
+fn carry_empty_iconlists(state: &mut SbState) {
+    let icons = state.dock.iter_mut().chain(
+        state
+            .pages
+            .iter_mut()
+            .flat_map(|p| p.slots.iter_mut().map(|s| &mut s.icon)),
+    );
+    for icon in icons {
+        if icon.is_widget() && !icon.raw.contains_key("iconLists") {
+            icon.raw
+                .insert("iconLists".into(), Value::Array(Vec::new()));
+        }
+    }
+}
+
 /// The dictionary a read shows for one icon.
-pub(crate) fn icon_value(icon: &Icon, q: &Quirks) -> Value {
+pub(crate) fn icon_value(icon: &Icon) -> Value {
     let mut d = icon.raw.clone();
     match &icon.kind {
         IconKind::Folder(pages) => {
             d.insert("listType".into(), "folder".into());
             let lists = pages
                 .iter()
-                .map(|p| Value::Array(p.iter().map(|c| icon_value(c, q)).collect()))
+                .map(|p| Value::Array(p.iter().map(icon_value).collect()))
                 .collect();
             d.insert("iconLists".into(), Value::Array(lists));
         }
         IconKind::Widget(w) => {
-            if q.widgets_carry_empty_iconlists && !d.contains_key("iconLists") {
-                d.insert("iconLists".into(), Value::Array(Vec::new()));
-            }
             // A single widget exports its settings id only as `userSelectedElementIdentifier`; a stack
             // exports the element on show.
             let selected = if w.stack {
