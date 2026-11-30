@@ -28,6 +28,15 @@
 //!    a read equal only through this transform is [`Outcome::Moved`] (`Inconclusive`), never a
 //!    match.
 //!
+//! Before any transform, [`Cx::reconcile`] places every page of the untransformed read and of
+//! the target with tidy's placement model ([`place_shapes`], first fit). Every widget-like entry
+//! (a widget, a stack or an opaque tile) of the read must sit at the cell of the target's
+//! widget-like entry with the same rank on that page. If one does not, or a cell cannot be
+//! established (an entry that cannot be sized, a page that does not place, another count of
+//! widget-like entries), a read that the transforms make equal is [`Outcome::Moved`]. So no
+//! transform, in any order, can hide a widget that moved: a removed stray before a widget moves
+//! that widget on the phone, even when the lists then compare equal.
+//!
 //! A widget that needs 3 or 4 but whose display id occurs more than once in either tree is
 //! ambiguous: the pairing would be a guess. If the trees are equal once the two id fields of
 //! those widgets are left out and their order on a page is ignored, the result is
@@ -38,8 +47,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use plist::Value;
 
 use crate::compare::{AddedApps, ReadbackPolicy, Tolerance, WriteFacts};
-use crate::id::{BundleId, DisplayId};
-use crate::item::{Class, IconKind, WidgetBody, classify};
+use crate::id::{BundleId, Cell, DisplayId};
+use crate::item::{Class, IconKind, Shape, WidgetBody, classify, widget_display_id};
+use crate::layout::Grid;
+use crate::place::place_shapes;
 use crate::raw::{RawDict, same_content, value_hash};
 
 /// The fields `SingleWidgetIdMissing` may fill.
@@ -179,6 +190,24 @@ struct Found {
 }
 
 impl Found {
+    /// The pages whose widgets sit at other cells in the read than in the target, as
+    /// `WidgetsReflowed`. A page that the reflow transform already lists keeps its entry.
+    fn add_displaced(&mut self, displaced: Vec<(usize, Vec<DisplayId>)>) {
+        for (page, ids) in displaced {
+            let listed = self
+                .reflowed
+                .iter()
+                .any(|t| matches!(t, Tolerance::WidgetsReflowed { page: p, .. } if *p == page));
+            if !listed {
+                self.reflowed.push(Tolerance::WidgetsReflowed { page, ids });
+            }
+        }
+        self.reflowed.sort_by_key(|t| match t {
+            Tolerance::WidgetsReflowed { page, .. } => *page,
+            _ => usize::MAX,
+        });
+    }
+
     fn into_tolerances(mut self) -> Vec<Tolerance> {
         self.widget_ids.sort();
         self.selections.sort();
@@ -289,6 +318,8 @@ fn take_fields(read: &Value, target: &Value, fields: &[&str]) -> Value {
 /// The shared inputs of one comparison.
 pub(crate) struct Cx<'a> {
     pub(crate) target: &'a Split,
+    /// The grid the target was laid out on. Widget cells are placed on it.
+    pub(crate) grid: &'a Grid,
     pub(crate) target_census: Census<'a>,
     pub(crate) before_census: Census<'a>,
     pub(crate) used: &'a WriteFacts,
@@ -300,6 +331,8 @@ impl Cx<'_> {
     /// target. `census` counts the strings of the whole read.
     pub(crate) fn reconcile(&self, read: &Split, census: &Census<'_>) -> Outcome {
         let t = self.target;
+        // On the read as the phone sent it, before any transform can hide a move.
+        let displaced = self.displaced_widgets(read);
         let mut r = read.clone();
         let mut found = Found::default();
 
@@ -329,6 +362,7 @@ impl Cx<'_> {
         }
 
         if r.same(t) {
+            found.add_displaced(displaced);
             let moved = !found.reflowed.is_empty();
             let tolerated = found.into_tolerances();
             return if moved {
@@ -341,6 +375,34 @@ impl Cx<'_> {
             return Outcome::Ambiguous(found.into_tolerances());
         }
         Outcome::Differs(r)
+    }
+
+    /// P25, before any transform: the pages (0-based among non-empty pages) whose widget-like
+    /// entries sit at other cells in `read` than in the target, or whose cells cannot be
+    /// established, with the display ids of those entries. Empty when every widget-like entry
+    /// keeps its cell, or when the read has another count of non-empty pages (such a read is
+    /// never equal to the target). See the module docs.
+    fn displaced_widgets(&self, read: &Split) -> Vec<(usize, Vec<DisplayId>)> {
+        let full = |p: &&Vec<Value>| !p.is_empty();
+        let rp: Vec<&Vec<Value>> = read.pages.iter().filter(full).collect();
+        let tp: Vec<&Vec<Value>> = self.target.pages.iter().filter(full).collect();
+        if rp.len() != tp.len() {
+            return Vec::new();
+        }
+        rp.into_iter()
+            .zip(tp)
+            .enumerate()
+            .filter_map(|(i, (r, t))| {
+                let moved = displaced_on_page(r, t, self.grid)?;
+                Some((
+                    i,
+                    moved
+                        .iter()
+                        .filter_map(|&j| entry_display_id(&r[j]))
+                        .collect(),
+                ))
+            })
+            .collect()
     }
 
     /// G8, C7: `e` is a stray the target may lack. See the module docs.
@@ -514,6 +576,63 @@ impl Cx<'_> {
                 .zip(&t.pages)
                 .all(|(a, b)| same_list(a, b) || loose_page(a, b, ambiguous))
     }
+}
+
+/// The read page's widget-like entries (by position) that do not sit at the cell of the target's
+/// widget-like entry of the same rank. `None` when every one does. When a cell cannot be
+/// established, every widget-like entry of the read page.
+fn displaced_on_page(r: &[Value], t: &[Value], grid: &Grid) -> Option<Vec<usize>> {
+    match (widget_cells(r, grid), widget_cells(t, grid)) {
+        (Some(rc), Some(tc)) if rc.len() == tc.len() => {
+            let moved: Vec<usize> = rc
+                .iter()
+                .zip(&tc)
+                .filter(|(a, b)| a.1 != b.1)
+                .map(|(a, _)| a.0)
+                .collect();
+            (!moved.is_empty()).then_some(moved)
+        }
+        _ => Some((0..r.len()).filter(|&j| entry_size(&r[j]).0).collect()),
+    }
+}
+
+/// Where tidy's placement model ([`place_shapes`]) puts each widget-like entry of a page:
+/// `(position, cell)`, in page order. Empty for a page without one. `None` when the page holds
+/// one and an entry cannot be sized, or the page does not place on `grid`.
+fn widget_cells(page: &[Value], grid: &Grid) -> Option<Vec<(usize, Cell)>> {
+    let sized: Vec<(bool, Option<Shape>)> = page.iter().map(entry_size).collect();
+    if !sized.iter().any(|(widget, _)| *widget) {
+        return Some(Vec::new());
+    }
+    let shapes: Vec<Shape> = sized.iter().map(|(_, s)| *s).collect::<Option<_>>()?;
+    let cells = place_shapes(grid, &shapes).ok()?;
+    Some(
+        sized
+            .iter()
+            .zip(cells)
+            .enumerate()
+            .filter(|(_, ((widget, _), _))| *widget)
+            .map(|(j, (_, c))| (j, c))
+            .collect(),
+    )
+}
+
+/// Whether a page entry is widget-like (a widget, a stack or an opaque tile), and its footprint
+/// as decode sizes it. No footprint for an entry that is not a dictionary (decode leaves it out)
+/// and for a widget-like entry with no known size.
+fn entry_size(v: &Value) -> (bool, Option<Shape>) {
+    let Some(d) = v.as_dictionary() else {
+        return (false, None);
+    };
+    match classify(&RawDict::new(d.clone())) {
+        Class::Folder | Class::Icon(_) => (false, Some(Shape::S1x1)),
+        Class::Widget { size, .. } => (true, Some(size.shape())),
+        Class::Opaque { footprint } => (true, footprint),
+    }
+}
+
+fn entry_display_id(v: &Value) -> Option<DisplayId> {
+    widget_display_id(&RawDict::new(v.as_dictionary()?.clone()))
 }
 
 /// The widget kind of each entry of a page, `None` for an entry that is not a widget.

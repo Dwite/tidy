@@ -16,9 +16,10 @@
 //! 1. `read` equals the target: [`Verdict::Match`] with no tolerance.
 //! 2. `read` equals `before`: [`Verdict::Unchanged`] (G9). This comes before every tolerance.
 //! 3. The named transforms (see `transform`) rewrite the read where each one's precondition
-//!    holds exactly, and the trees are compared again. If they are equal, no widget had to move,
-//!    and `before` is not equal to the target under the same transforms: [`Verdict::Match`] with
-//!    the transforms listed as [`Tolerance`]s.
+//!    holds exactly, and the trees are compared again. If they are equal, no widget had to move
+//!    (also not by a removed stray: every widget of the read as sent sits at the target's cell
+//!    for it, under tidy's placement model), and `before` is not equal to the target under the
+//!    same transforms: [`Verdict::Match`] with the transforms listed as [`Tolerance`]s.
 //! 4. If `before` is also equal under them (G9), the read is equal only once widgets move on
 //!    their page, or only when a widget pairing is guessed: [`Verdict::Inconclusive`] with an
 //!    [`Unproven`] reason. The tolerance is no evidence the write landed.
@@ -161,8 +162,10 @@ impl Verdict {
 pub enum Unproven {
     /// G9: `before` is within the same tolerances of the target.
     BeforeToo,
-    /// P25: the read is equal only once widgets take other places on their page. Where
-    /// SpringBoard puts a widget is inferred, not measured, so the move is no evidence.
+    /// P25: the read is equal only once widgets take other places on their page, or a widget
+    /// of the read as sent is not at the target's cell for it (a stray before it moved it), or
+    /// that cell cannot be established. Where SpringBoard puts a widget is inferred, not
+    /// measured, so the move is no evidence.
     WidgetsMoved,
     /// Two widgets with one display id can pair up more than one way.
     AmbiguousWidgets,
@@ -222,8 +225,9 @@ impl TargetHeld {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tolerance {
     /// P25. `page` is the 0-based position among non-empty pages. `ids` are the widgets that sit
-    /// at another position in the read. Only ever in [`Verdict::Inconclusive`], never in a
-    /// `Match`: see [`Unproven::WidgetsMoved`].
+    /// at another position or cell in the read (empty when no cell could be established for an
+    /// entry with a display id). Only ever in [`Verdict::Inconclusive`], never in a `Match`:
+    /// see [`Unproven::WidgetsMoved`].
     WidgetsReflowed { page: usize, ids: Vec<DisplayId> },
     /// P25, G8. Not in `expect`, not in `before`, nowhere else in the read.
     WebClipsAdded(Vec<DisplayId>),
@@ -325,6 +329,7 @@ pub fn compare(
     };
     let cx = Cx {
         target: &ts,
+        grid: expect.grid(),
         target_census: Census::of(&target),
         before_census: Census::of(b),
         used,

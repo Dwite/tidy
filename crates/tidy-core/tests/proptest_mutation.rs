@@ -8,10 +8,18 @@
 //! written here, apart from the crate, decides that. A widget moved on its page is never
 //! `Match` (it is `Inconclusive`). A read that differs from the target only in `iconModDate` is
 //! `Match`. Compound mutations add, on top of one or two mutations no transform may absorb, a
-//! change a transform does absorb: still never `Match`.
+//! change a transform does absorb: still never `Match`, unless the oracle finds that the
+//! changes net out to ones a transform absorbs (an empty page, a fresh entry that ends up on a
+//! page).
 //!
-//! Run more cases with `PROPTEST_CASES=20000`. Failing seeds are saved next to this file.
-//! Synthetic ids only.
+//! The oracle places every page itself (first fit on the 4 x 6 grid, spec §4). A read that a
+//! transform makes equal is `Match` only when every widget-like entry of the read, before any
+//! transform, sits at the target's cell for it; else it is `Inconclusive`. A stray inserted
+//! before or among the widgets of a page, or of a folder page, is generated on purpose.
+//!
+//! Run more cases with `PROPTEST_CASES=20000`. The RNG seed is fixed, so every OS explores the
+//! same cases; set `PROPTEST_RNG_SEED` to explore others. Failing seeds are saved next to this
+//! file. Synthetic ids only.
 #![allow(clippy::many_single_char_names, clippy::too_many_lines)]
 
 use std::collections::BTreeMap;
@@ -22,8 +30,8 @@ use bytes::Bytes;
 use plist::{Dictionary, Value};
 use proptest::prelude::*;
 use proptest::sample::Index;
-use proptest::test_runner::FileFailurePersistence;
-use tidy_core::{Grid, RawReply, ReadbackPolicy, Session, Verdict, WriteFacts, compare};
+use proptest::test_runner::{FileFailurePersistence, RngSeed};
+use tidy_core::{Grid, RawReply, ReadbackPolicy, Session, Unproven, Verdict, WriteFacts, compare};
 
 // ---- the target -------------------------------------------------------------------------------
 
@@ -113,6 +121,31 @@ fn arb_target() -> impl Strategy<Value = Target> {
         .prop_map(|(form, dock, pages, clock)| Target {
             form,
             dock,
+            pages,
+            clock,
+        })
+}
+
+/// Targets whose pages hold many widget-like entries, and folders that hold a widget.
+fn arb_widget_target() -> impl Strategy<Value = Target> {
+    let k = prop_oneof![
+        4 => any::<bool>().prop_map(|extra_date| K::App { extra_date }),
+        3 => (0u8..4, prop::sample::select(vec!["small", "medium"]), prop::bool::weighted(0.2))
+            .prop_map(|(ids, size, dup)| K::Single { ids, size, dup }),
+        1 => any::<bool>().prop_map(|selected| K::Stack { selected }),
+        1 => any::<bool>().prop_map(|ids_inside| K::Opaque { ids_inside }),
+        1 => Just(K::Folder { pages: vec![vec![false, true]], custom: true }),
+        1 => Just(K::BadFolder(5)),
+        1 => Just(K::Clip),
+    ];
+    (
+        prop::sample::select(vec![Form::List, Form::Dict, Form::DictIgnored]),
+        prop::collection::vec(prop::collection::vec(k, 1..8), 1..3),
+        1_000_000u64..2_000_000_000,
+    )
+        .prop_map(|(form, pages, clock)| Target {
+            form,
+            dock: vec![K::App { extra_date: false }],
             pages,
             clock,
         })
@@ -946,6 +979,202 @@ fn tolerable(target: &Value, read: &Value, did: &Did) -> bool {
     }
 }
 
+// ---- the oracle's own placement model --------------------------------------------------------
+
+const COLS: usize = 4;
+const ROWS: usize = 6;
+
+/// A widget, a stack or an opaque tile, by the classification rules of spec §3.1: a dictionary
+/// that is not a folder and has `elementType`, `gridSize` or `elements`, or an `iconType` of
+/// `custom` or `widget`.
+fn widget_like(v: &Value) -> bool {
+    let Some(d) = v.as_dictionary() else {
+        return false;
+    };
+    let folder = text(v, "listType") == Some("folder") || text(v, "iconType") == Some("folder");
+    !folder
+        && (d.contains_key("elementType")
+            || d.contains_key("gridSize")
+            || d.contains_key("elements")
+            || matches!(text(v, "iconType"), Some("custom" | "widget")))
+}
+
+/// Columns and rows of a page entry: 1 x 1 for an icon or a folder, the size of its
+/// `gridSize` for a widget-like entry (spec §4). `None` when it has none: an entry that is not
+/// a dictionary, or a widget-like entry without a known size.
+fn footprint(v: &Value) -> Option<(usize, usize)> {
+    v.as_dictionary()?;
+    if !widget_like(v) {
+        return Some((1, 1));
+    }
+    match text(v, "gridSize")? {
+        "small" => Some((2, 2)),
+        "medium" => Some((4, 2)),
+        "large" | "extraLarge" => Some((4, 4)),
+        _ => None,
+    }
+}
+
+/// The cell of every widget-like entry of a page, in order: each entry goes to the first cell,
+/// in reading order, where its whole footprint is free. Empty for a page without a widget-like
+/// entry. `None` when a cell cannot be established.
+fn widget_cells(page: &Value) -> Option<Vec<usize>> {
+    let entries = page.as_array()?;
+    if !entries.iter().any(widget_like) {
+        return Some(Vec::new());
+    }
+    let mut used = [[false; COLS]; ROWS];
+    let mut out = Vec::new();
+    for e in entries {
+        let (w, h) = footprint(e)?;
+        let free = |c: usize| {
+            let (x, y) = (c % COLS, c / COLS);
+            x + w <= COLS
+                && y + h <= ROWS
+                && (y..y + h).all(|yy| (x..x + w).all(|xx| !used[yy][xx]))
+        };
+        let c = (0..COLS * ROWS).find(|&c| free(c))?;
+        for row in used.iter_mut().skip(c / COLS).take(h) {
+            for cell in row.iter_mut().skip(c % COLS).take(w) {
+                *cell = true;
+            }
+        }
+        if widget_like(e) {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// The rest of the top level (`None` in the list form), the dock and the pages. `None` when the
+/// top level is in no form a phone sends.
+fn parts(v: &Value) -> Option<(Option<Norm>, &Value, Vec<&Value>)> {
+    match v {
+        Value::Array(a) => {
+            let (dock, pages) = a.split_first()?;
+            Some((None, dock, pages.iter().collect()))
+        }
+        Value::Dictionary(d) => {
+            let dock = d.get("buttonBar")?;
+            let pages = d.get("iconLists")?.as_array()?;
+            let mut rest = Dictionary::new();
+            for (k, x) in d {
+                if k != "buttonBar" && k != "iconLists" {
+                    rest.insert(k.clone(), x.clone());
+                }
+            }
+            Some((
+                Some(norm(&Value::Dictionary(rest))),
+                dock,
+                pages.iter().collect(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The pages that are not `[]`.
+fn full_pages(pages: Vec<&Value>) -> Vec<&Value> {
+    pages
+        .into_iter()
+        .filter(|p| **p != Value::Array(vec![]))
+        .collect()
+}
+
+/// Before any transform, every widget-like entry of the read sits at the target's cell for it.
+/// Pages pair in order once `[]` pages are left out.
+fn widgets_stay(target: &Value, read: &Value) -> bool {
+    let (Some((_, _, tp)), Some((_, _, rp))) = (parts(target), parts(read)) else {
+        return false;
+    };
+    let (tp, rp) = (full_pages(tp), full_pages(rp));
+    tp.len() == rp.len()
+        && tp.iter().zip(&rp).all(
+            |(t, r)| matches!((widget_cells(t), widget_cells(r)), (Some(a), Some(b)) if a == b),
+        )
+}
+
+/// The fresh entries the generator makes: a web clip and an app from the insert pool, and the
+/// ones `absorb` adds.
+fn fresh_template(id: &str) -> Option<Value> {
+    let clip =
+        |id: &str, url: String| dict(vec![("displayIdentifier", s(id)), ("webClipURL", s(&url))]);
+    let app = |id: &str| {
+        dict(vec![
+            ("bundleIdentifier", s(id)),
+            ("displayIdentifier", s(id)),
+        ])
+    };
+    if id == "clip.fresh" {
+        return Some(clip(id, "https://example.test/fresh".into()));
+    }
+    if id == "com.example.fresh" {
+        return Some(app(id));
+    }
+    if let Some(n) = id.strip_prefix("clip.absorbed") {
+        return Some(clip(id, format!("https://example.test/absorbed{n}")));
+    }
+    id.starts_with("com.example.absorbed").then(|| app(id))
+}
+
+/// G8, C7: a fresh web clip or app whose id occurs nowhere else in the read and nowhere in the
+/// target (the inventory is empty, `ignored` too, and `before` adds only `com.example.prev`).
+fn fresh_stray(target: &Value, read: &Value, e: &Value) -> bool {
+    let Some(id) = text(e, "displayIdentifier") else {
+        return false;
+    };
+    fresh_template(id).is_some_and(|t| norm(&t) == norm(e))
+        && occurrences(read, id) == occurrences(e, id)
+        && occurrences(target, id) == 0
+}
+
+/// `read` equals `target` once its `[]` pages (P17) and, on pages, its fresh strays (G8, C7)
+/// are left out. Strays go only when the page counts are then equal.
+fn absorbable(target: &Value, read: &Value) -> bool {
+    let (Some((tr, td, tp)), Some((rr, rd, rp))) = (parts(target), parts(read)) else {
+        return false;
+    };
+    let rp = full_pages(rp);
+    tr == rr
+        && norm(td) == norm(rd)
+        && rp.len() == tp.len()
+        && rp.iter().zip(&tp).all(|(r, t)| {
+            let Some(r) = r.as_array() else {
+                return false;
+            };
+            let kept: Vec<Value> = r
+                .iter()
+                .filter(|e| !fresh_stray(target, read, e))
+                .cloned()
+                .collect();
+            norm(&Value::Array(kept)) == norm(t)
+        })
+}
+
+/// What a read that the transforms make equal must give: `Match` with a tolerance when no
+/// widget-like entry moved, else `Inconclusive` (P25).
+fn expected_absorbed(target: &Value, read: &Value, v: &Verdict) -> Result<(), String> {
+    let ok = if widgets_stay(target, read) {
+        matches!(v, Verdict::Match { tolerated, .. } if !tolerated.is_empty())
+    } else {
+        matches!(
+            v,
+            Verdict::Inconclusive {
+                reason: Unproven::WidgetsMoved,
+                ..
+            }
+        )
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "widgets stay: {}, gave {v:?}",
+            widgets_stay(target, read)
+        ))
+    }
+}
+
 /// Every `iconModDate` changed (sometimes to another type), some dropped, some added.
 fn shift_volatile(v: &Value, seed: u64) -> Value {
     fn walk(v: &Value, seed: &mut u64) -> Value {
@@ -986,6 +1215,10 @@ proptest! {
     #![proptest_config(ProptestConfig {
         cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(2048),
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
+        // The default ChaCha RNG with a fixed seed: Windows and macOS explore the same cases.
+        rng_seed: RngSeed::Fixed(
+            std::env::var("PROPTEST_RNG_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x7d1d_5eed),
+        ),
         ..ProptestConfig::default()
     })]
 
@@ -1014,10 +1247,9 @@ proptest! {
         prop_assume!(norm(&read) != norm(&target));
         let v = verdict(&read, &target);
         if tolerable(&target, &read, &did) {
-            prop_assert!(
-                matches!(&v, Verdict::Match { tolerated, .. } if !tolerated.is_empty()),
-                "{:?} ({:?}) gave {:?}", m, did, v
-            );
+            // A fresh entry inserted before a widget moves it: then `Inconclusive`.
+            let r = expected_absorbed(&target, &read, &v);
+            prop_assert!(r.is_ok(), "{:?} ({:?}): {:?}", m, did, r);
         } else if widgets_moved(&target, &read, &did) {
             prop_assert!(matches!(&v, Verdict::Inconclusive { .. }), "{:?} ({:?}) gave {:?}", m, did, v);
         } else {
@@ -1036,13 +1268,12 @@ proptest! {
     ) {
         let target = tree(&t);
 
-        // The absorbed changes alone.
+        // The absorbed changes alone: `Match`, or `Inconclusive` when one moved a widget.
         let only = absorb(&target, &absorbed);
+        prop_assert!(absorbable(&target, &only), "the oracle must absorb {:?}", absorbed);
         let v = verdict(&only, &target);
-        prop_assert!(
-            matches!(&v, Verdict::Match { tolerated, .. } if !tolerated.is_empty()),
-            "{:?} gave {:?}", absorbed, v
-        );
+        let r = expected_absorbed(&target, &only, &v);
+        prop_assert!(r.is_ok(), "{:?}: {:?}", absorbed, r);
 
         // On top of changes that no transform may absorb.
         let Some((r1, d1)) = mutate(&target, &m1) else { return Ok(()); };
@@ -1060,7 +1291,112 @@ proptest! {
         prop_assume!(norm(&read) != norm(&target));
         let read = absorb(&read, &absorbed);
         let v = verdict(&read, &target);
-        prop_assert!(!v.holds_target(), "{:?} {:?} + {:?} gave {:?}", m1, m2, absorbed, v);
+        if absorbable(&target, &read) {
+            // The two mutations net out to changes a transform absorbs: an insert and a delete
+            // that leave an empty page, or a fresh entry moved onto a page.
+            let r = expected_absorbed(&target, &read, &v);
+            prop_assert!(r.is_ok(), "{:?} {:?} + {:?}: {:?}", m1, m2, absorbed, r);
+        } else {
+            prop_assert!(!v.holds_target(), "{:?} {:?} + {:?} gave {:?}", m1, m2, absorbed, v);
+        }
+    }
+
+    /// A fresh clip or app inserted before or among the widget-like entries of a page. The
+    /// lists are equal once it is removed, but the oracle's placement decides: `Match` only
+    /// when every widget-like entry keeps its cell.
+    #[test]
+    fn a_stray_before_a_widget_never_hides_its_move(
+        mut t in arb_widget_target(),
+        widget in prop_oneof![
+            Just(K::Single { ids: 1, size: "small", dup: false }),
+            Just(K::Single { ids: 0, size: "medium", dup: false }),
+            Just(K::Stack { selected: true }),
+            Just(K::Opaque { ids_inside: false }),
+        ],
+        place in any::<Index>(),
+        app in any::<bool>(),
+        page in any::<Index>(),
+        at in any::<Index>(),
+    ) {
+        // Every target holds a widget-like entry, so no case is rejected for lack of one.
+        let first_page = &mut t.pages[0];
+        first_page.insert(place.index(first_page.len() + 1), widget);
+        let target = tree(&t);
+        let pl = page_list(&target);
+        let first = usize::from(pl.is_empty());
+        let pages = get(&target, &pl).as_array().unwrap();
+        let with_widgets: Vec<usize> = (first..pages.len())
+            .filter(|&i| pages[i].as_array().unwrap().iter().any(widget_like))
+            .collect();
+        let i = with_widgets[page.index(with_widgets.len())];
+        let entries = pages[i].as_array().unwrap();
+        let last = entries.iter().rposition(widget_like).unwrap();
+        let j = at.index(last + 1);
+        let stray = fresh_template(if app { "com.example.fresh" } else { "clip.fresh" }).unwrap();
+        let mut read = target.clone();
+        let mut path = pl.clone();
+        path.push(Step::At(i));
+        let Value::Array(p) = get_mut(&mut read, &path) else { unreachable!() };
+        p.insert(j, stray);
+        prop_assert!(absorbable(&target, &read));
+        let v = verdict(&read, &target);
+        let r = expected_absorbed(&target, &read, &v);
+        prop_assert!(r.is_ok(), "page {} at {}: {:?}", i, j, r);
+    }
+
+    /// The same stray in a folder page, also one that holds a widget: no transform touches a
+    /// folder, so it is never `Match`.
+    #[test]
+    fn a_stray_in_a_folder_page_is_never_a_match(
+        mut t in arb_widget_target(),
+        widget_folder in any::<bool>(),
+        place in any::<Index>(),
+        app in any::<bool>(),
+        pick in any::<Index>(),
+        at in any::<Index>(),
+    ) {
+        // Every target holds a folder: one with a widget in its page, or one of apps.
+        let folder = if widget_folder {
+            K::BadFolder(5)
+        } else {
+            K::Folder { pages: vec![vec![false, true], vec![false]], custom: false }
+        };
+        let page = &mut t.pages[0];
+        page.insert(place.index(page.len() + 1), folder);
+        let target = tree(&t);
+        let pl = page_list(&target);
+        let first = usize::from(pl.is_empty());
+        let mut folder_pages: Vec<Path> = Vec::new();
+        let pages = get(&target, &pl).as_array().unwrap();
+        for (i, page) in pages.iter().enumerate().skip(first) {
+            for (j, e) in page.as_array().unwrap().iter().enumerate() {
+                if let Some(Value::Array(fp)) = e.as_dictionary().and_then(|d| d.get("iconLists")) {
+                    for (k, x) in fp.iter().enumerate() {
+                        if x.as_array().is_some() && text(e, "listType") == Some("folder") {
+                            let mut path = pl.clone();
+                            path.extend([
+                                Step::At(i),
+                                Step::At(j),
+                                Step::Key("iconLists".into()),
+                                Step::At(k),
+                            ]);
+                            folder_pages.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        prop_assume!(!folder_pages.is_empty());
+        let path = folder_pages[pick.index(folder_pages.len())].clone();
+        let stray = fresh_template(if app { "com.example.fresh" } else { "clip.fresh" }).unwrap();
+        let mut read = target.clone();
+        let Value::Array(p) = get_mut(&mut read, &path) else { unreachable!() };
+        // Before or among the widgets, when the folder page holds one.
+        let last = p.iter().rposition(widget_like).unwrap_or(p.len());
+        p.insert(at.index(last + 1), stray);
+        prop_assert!(!absorbable(&target, &read));
+        let v = verdict(&read, &target);
+        prop_assert!(matches!(v, Verdict::Mismatch(_)), "{:?} gave {:?}", path, v);
     }
 }
 

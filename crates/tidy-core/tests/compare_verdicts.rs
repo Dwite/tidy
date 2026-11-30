@@ -1478,3 +1478,140 @@ fn a_degenerate_grid_is_rejected() {
         assert!(!v.holds_target(), "{v:?}");
     }
 }
+
+// ---- review round 5: a removed stray moves the widgets after it -----------------------------
+
+/// `before` holds the target's items in another order, so a read of the target is not `before`.
+fn cell_before(target_page: Vec<It>) -> Spec {
+    let mut p = target_page;
+    p.reverse();
+    spec(vec![p, vec![app("p1")]])
+}
+
+fn moved_by_a_stray(read_page: Vec<It>, target_page: Vec<It>, f: &WriteFacts) -> Verdict {
+    let e = spec(vec![target_page.clone()]);
+    run(&spec(vec![read_page]), &e, &cell_before(target_page), f)
+}
+
+fn assert_widgets_moved(v: &Verdict, page: usize, ids: &[&str]) {
+    let Verdict::Inconclusive {
+        tolerated,
+        reason: Unproven::WidgetsMoved,
+    } = v
+    else {
+        panic!("expected widgets moved, got {v:?}");
+    };
+    let want = Tolerance::WidgetsReflowed {
+        page,
+        ids: ids.iter().map(|d| did(d)).collect(),
+    };
+    assert!(tolerated.contains(&want), "{v:?}");
+}
+
+#[test]
+fn a_stray_clip_before_a_widget_moves_it_and_is_never_a_match() {
+    // 4 x 6 grid. Target: the small widget at cell 0, `a1` at cell 2. Read: the fresh clip at
+    // cell 0 pushes the widget to cell 1. Removing the clip makes the lists equal, but the
+    // widget is not where the target puts it.
+    let v = moved_by_a_stray(
+        vec![clip("c9"), widget("w1", "small"), app("a1")],
+        vec![widget("w1", "small"), app("a1")],
+        &none(),
+    );
+    assert_widgets_moved(&v, 0, &["widget.w1"]);
+    assert!(tolerated(&v).contains(&Tolerance::WebClipsAdded(vec![did("clip.c9")])));
+}
+
+#[test]
+fn a_stray_app_before_a_widget_moves_it_and_is_never_a_match() {
+    let v = moved_by_a_stray(
+        vec![app("new1"), widget("w1", "small"), app("a1")],
+        vec![widget("w1", "small"), app("a1")],
+        &none(),
+    );
+    assert_widgets_moved(&v, 0, &["widget.w1"]);
+    assert!(tolerated(&v).contains(&Tolerance::AppInstalledDuringWrite(vec![bid("new1")])));
+}
+
+#[test]
+fn a_stray_before_a_stack_or_an_opaque_tile_moves_it() {
+    // A medium stack needs a free row pair: after the clip it starts at row 1.
+    let v = moved_by_a_stray(
+        vec![clip("c9"), stack("s1", &["x", "y"], None), app("a1")],
+        vec![stack("s1", &["x", "y"], None), app("a1")],
+        &none(),
+    );
+    assert_widgets_moved(&v, 0, &["stack.s1"]);
+    let tile = || {
+        raw(dict(vec![
+            ("elementType", s("appPredictions")),
+            ("displayIdentifier", s("opaque.p1")),
+            ("gridSize", s("small")),
+        ]))
+    };
+    let v = moved_by_a_stray(
+        vec![clip("c9"), tile(), app("a1")],
+        vec![tile(), app("a1")],
+        &none(),
+    );
+    assert_widgets_moved(&v, 0, &["opaque.p1"]);
+}
+
+#[test]
+fn a_moved_widget_is_caught_with_a_filled_widget_id_too() {
+    // The stray moves the widget, and the read fills the widget id (P12). Neither transform may
+    // hide the move.
+    let v = moved_by_a_stray(
+        vec![
+            clip("c9"),
+            widget_with("w1", "small", Some("U1"), None),
+            app("a1"),
+        ],
+        vec![widget("w1", "small"), app("a1")],
+        &none(),
+    );
+    assert_widgets_moved(&v, 0, &["widget.w1"]);
+}
+
+#[test]
+fn a_stray_that_leaves_every_widget_in_place_still_matches() {
+    // Target: widget at 0 (cells 0, 1, 4, 5), `a1` at 2, `a2` at 3. Read: the clip lands at 2 and
+    // the apps move to 3 and 6. The widget keeps cell 0, so the clip is tolerated.
+    let v = moved_by_a_stray(
+        vec![widget("w1", "small"), clip("c9"), app("a1"), app("a2")],
+        vec![widget("w1", "small"), app("a1"), app("a2")],
+        &none(),
+    );
+    let (t, _) = matched(&v);
+    assert_eq!(t, vec![Tolerance::WebClipsAdded(vec![did("clip.c9")])]);
+    // A stray on a page with no widget moves no widget.
+    let v = run(
+        &spec(vec![
+            vec![widget("w1", "small"), app("a1")],
+            vec![clip("c9"), app("a2")],
+        ]),
+        &spec(vec![
+            vec![widget("w1", "small"), app("a1")],
+            vec![app("a2")],
+        ]),
+        &spec(vec![vec![app("a1"), widget("w1", "small"), app("a2")]]),
+        &none(),
+    );
+    assert_eq!(
+        matched(&v).0,
+        vec![Tolerance::WebClipsAdded(vec![did("clip.c9")])]
+    );
+}
+
+#[test]
+fn widget_cells_that_cannot_be_established_are_never_a_match() {
+    // A bare string has no footprint in tidy's model, so the widget's cell on this page is
+    // unknown. With a stray removed, the read is equal to the target only as lists.
+    let bare = || raw(s("com.example.bare1"));
+    let v = moved_by_a_stray(
+        vec![bare(), clip("c9"), widget("w1", "small"), app("a1")],
+        vec![bare(), widget("w1", "small"), app("a1")],
+        &none(),
+    );
+    assert_widgets_moved(&v, 0, &["widget.w1"]);
+}
