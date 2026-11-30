@@ -2,3 +2,6 @@ target/
 .DS_Store
 /artifacts/
 spikes/device-probe/out/
+
+# Raw icon-state backups hold app and folder names. Never commit one.
+icon-state-*.plist

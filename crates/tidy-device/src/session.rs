@@ -1,0 +1,241 @@
+//! `Session`: the [`Device`] implementation over any [`Connector`].
+//!
+//! Each call opens a new connection, sends one request, reads one reply and drops the connection. Nothing
+//! is reused (P22). Every call has a timeout. Every reply is checked for a SpringBoard error envelope
+//! before anything else sees it (G4).
+
+use std::fmt;
+use std::time::Duration;
+
+use bytes::Bytes;
+use plist::Value;
+use tidy_core::{
+    BundleId, Device, DeviceError, DeviceInfo, Op, RawInventory, RawMetrics, RawReply, Udid,
+    error_envelope,
+};
+
+use crate::command::Command;
+use crate::frame::{read_frame, write_frame};
+use crate::inventory::Lookup;
+use crate::scrub::detail;
+use crate::wire::Connector;
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Caps and timeouts. The frame caps are checked before any allocation (G2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest state, inventory or metrics reply, in bytes. Real replies are well under 1 MiB `[inf]`.
+    pub max_reply: u32,
+    /// Largest icon or wallpaper reply, in bytes.
+    pub max_image: u32,
+    /// Time for one call: connect, request and reply.
+    pub timeout: Duration,
+    /// Time for the wallpaper call (G18). The phone may drop the request, and then nothing answers.
+    pub wallpaper_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_reply: 16 * 1024 * 1024,
+            max_image: 32 * 1024 * 1024,
+            timeout: Duration::from_secs(20),
+            wallpaper_timeout: Duration::from_secs(3),
+        }
+    }
+}
+
+/// A phone reached through `C`.
+pub struct Session<C> {
+    connector: C,
+    info: DeviceInfo,
+    limits: Limits,
+}
+
+impl<C> fmt::Debug for Session<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `DeviceInfo` prints the UDID redacted. The connector is left out: it may hold transport detail.
+        f.debug_struct("Session")
+            .field("info", &self.info)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How the reply messages of one request are read and when they end.
+pub(crate) trait Replies {
+    type Out;
+
+    /// Takes one checked reply. `Some` ends the exchange; `None` asks for the next message.
+    fn push(&mut self, reply: RawReply) -> Result<Option<Self::Out>, DeviceError>;
+
+    /// The most messages one request may get.
+    fn max_messages(&self) -> usize;
+}
+
+/// One request, one reply.
+struct Single;
+
+impl Replies for Single {
+    type Out = RawReply;
+
+    fn push(&mut self, reply: RawReply) -> Result<Option<RawReply>, DeviceError> {
+        Ok(Some(reply))
+    }
+
+    fn max_messages(&self) -> usize {
+        1
+    }
+}
+
+impl<C: Connector> Session<C> {
+    pub fn new(connector: C, info: DeviceInfo) -> Self {
+        Self {
+            connector,
+            info,
+            limits: Limits::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// One request on a fresh connection, and its reply messages until `replies` says the reply is whole.
+    async fn exchange<R: Replies + Send>(
+        &self,
+        command: &Command,
+        op: Op,
+        max: u32,
+        timeout: Duration,
+        mut replies: R,
+    ) -> Result<R::Out, DeviceError> {
+        let run = async {
+            let mut wire = self.connector.connect(command.service()).await?;
+            write_frame(&mut wire, &command.xml()).await?;
+            for _ in 0..replies.max_messages() {
+                if let Some(out) = replies.push(Self::parse(read_frame(&mut wire, max).await?)?)? {
+                    return Ok(out);
+                }
+            }
+            Err(DeviceError::Protocol("too many reply messages"))
+        };
+        tokio::time::timeout(timeout, run)
+            .await
+            .map_err(|_| DeviceError::Timeout(op))?
+    }
+
+    /// Parse a reply within core's limits and turn an error envelope into `DeviceSaid` (G4).
+    fn parse(bytes: Vec<u8>) -> Result<RawReply, DeviceError> {
+        let reply = RawReply::parse(Bytes::from(bytes))
+            .map_err(|_| DeviceError::Protocol("reply is not a usable plist"))?;
+        if let Some(msg) = error_envelope(&reply) {
+            return Err(DeviceError::DeviceSaid(detail(&msg)));
+        }
+        Ok(reply)
+    }
+
+    /// The `pngData` of an image reply. `None` when the reply is a dictionary without it.
+    fn png(reply: &RawReply) -> Result<Option<Bytes>, DeviceError> {
+        let Value::Dictionary(d) = reply.value() else {
+            return Err(DeviceError::Protocol("image reply is not a dictionary"));
+        };
+        match d.get("pngData") {
+            None => Ok(None),
+            Some(Value::Data(data)) if data.is_empty() => Ok(None),
+            Some(Value::Data(data)) if data.starts_with(PNG_SIGNATURE) => {
+                Ok(Some(Bytes::copy_from_slice(data)))
+            }
+            Some(Value::Data(_)) => Err(DeviceError::Protocol("pngData is not a PNG")),
+            Some(_) => Err(DeviceError::Protocol("pngData is not data")),
+        }
+    }
+}
+
+impl<C: Connector> Device for Session<C> {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    async fn identify(&self) -> Result<Udid, DeviceError> {
+        tokio::time::timeout(self.limits.timeout, self.connector.udid())
+            .await
+            .map_err(|_| DeviceError::Timeout(Op::Identify))?
+    }
+
+    async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
+        let l = &self.limits;
+        self.exchange(
+            &Command::GetIconState,
+            Op::IconState,
+            l.max_reply,
+            l.timeout,
+            Single,
+        )
+        .await
+    }
+
+    async fn read_inventory(&self) -> Result<RawInventory, DeviceError> {
+        let l = &self.limits;
+        self.exchange(
+            &Command::LookupApps,
+            Op::Inventory,
+            l.max_reply,
+            l.timeout,
+            Lookup::default(),
+        )
+        .await
+    }
+
+    async fn read_metrics(&self) -> Result<RawMetrics, DeviceError> {
+        let l = &self.limits;
+        let reply = self
+            .exchange(
+                &Command::GetMetrics,
+                Op::Metrics,
+                l.max_reply,
+                l.timeout,
+                Single,
+            )
+            .await?;
+        if !matches!(reply.value(), Value::Dictionary(_)) {
+            return Err(DeviceError::Protocol("metrics reply is not a dictionary"));
+        }
+        Ok(RawMetrics::new(reply))
+    }
+
+    async fn icon_png(&self, id: &BundleId) -> Result<Option<Bytes>, DeviceError> {
+        let l = &self.limits;
+        let reply = self
+            .exchange(
+                &Command::GetIconPng(id.clone()),
+                Op::IconPng,
+                l.max_image,
+                l.timeout,
+                Single,
+            )
+            .await?;
+        Self::png(&reply)
+    }
+
+    async fn wallpaper_png(&self) -> Result<Option<Bytes>, DeviceError> {
+        let l = &self.limits;
+        let reply = self
+            .exchange(
+                &Command::GetWallpaper,
+                Op::Wallpaper,
+                l.max_image,
+                l.wallpaper_timeout,
+                Single,
+            )
+            .await?;
+        Self::png(&reply)
+    }
+}

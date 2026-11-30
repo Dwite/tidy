@@ -3,6 +3,8 @@
 //! [`RawReply::parse`] is the only way to make a reply. It reads plist events and builds the
 //! value on a heap stack, so hostile nesting never grows the call stack. It stops at
 //! [`DecodeLimits`] (G2). Every later walk over the value is bounded by those limits.
+//!
+//! A dictionary with a repeated key is an error. Keeping either value would hide the other one.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -173,7 +175,9 @@ fn build_value(bytes: &[u8], limits: &DecodeLimits) -> Result<Value, RawError> {
             Some(Frame::Array(items)) => items.push(value),
             Some(Frame::Dict { map, key }) => match key.take() {
                 Some(k) => {
-                    map.insert(k, value);
+                    if map.insert(k, value).is_some() {
+                        return Err(shape_err("dictionary key appears twice"));
+                    }
                 }
                 None => match value {
                     Value::String(k) => *key = Some(k),
@@ -496,6 +500,20 @@ mod tests {
         assert!(matches!(
             RawReply::parse_with(xml("<true/>"), &limits),
             Err(RawError::TooLarge { max: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn a_repeated_key_is_an_error() {
+        let twice = "<dict><key>a</key><integer>1</integer><key>a</key><integer>2</integer></dict>";
+        assert!(matches!(
+            RawReply::parse(xml(twice)),
+            Err(RawError::Plist(_))
+        ));
+        let nested = format!("<array><dict><key>x</key><true/></dict>{twice}</array>");
+        assert!(matches!(
+            RawReply::parse(xml(&nested)),
+            Err(RawError::Plist(_))
         ));
     }
 
