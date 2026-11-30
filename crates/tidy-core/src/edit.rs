@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use crate::id::{Cell, FolderKey, ItemId, KeyAlloc, PageKey};
+use crate::id::{Cell, FolderKey, ItemId, KeyAlloc, KeysExhausted, PageKey};
 use crate::item::{DockTile, Folder, FolderName, FolderPage, Icon, Tile};
 use crate::layout::{Grid, Layout, LayoutError, Page, Pins, ReadOnly};
 use crate::nonempty::NonEmptyVec;
@@ -96,6 +96,9 @@ pub enum EditError {
     /// The edit would break a limit (see [`Layout::new`]).
     #[error("the edit breaks a limit: {0}")]
     Invalid(#[from] LayoutError),
+    /// The edit needs a new page or folder key, and the session has none left.
+    #[error(transparent)]
+    KeysExhausted(#[from] KeysExhausted),
 }
 
 /// Container of a tile list: the dock, or the page at this index.
@@ -402,7 +405,7 @@ impl Work {
                 max: self.pages.len(),
             });
         }
-        let page = Page::new(keys.page(), vec![tile], Pins::default());
+        let page = Page::new(keys.page()?, vec![tile], Pins::default());
         self.pages.insert(index, Arc::new(page));
         Ok(())
     }
@@ -547,7 +550,7 @@ impl Layout {
         let Some(Tile::Icon(onto_icon)) = w.take(b, onto) else {
             return Err(EditError::CannotMakeFolder(onto.clone()));
         };
-        let folder = Folder::created(keys.folder(), name, onto_icon, dragged_icon);
+        let folder = Folder::created(keys.folder()?, name, onto_icon, dragged_icon);
         match b {
             Loc::Dock(i) => Arc::make_mut(&mut w.dock).insert(i, DockTile::Folder(folder)),
             Loc::Tile { page, tile } => w.page_mut(page).tiles.insert(tile, Tile::Folder(folder)),
@@ -825,14 +828,14 @@ mod tests {
             Err(EditError::NoSuchItem(id(77)))
         );
         let mut k = KeyAlloc::new();
-        let _ = (k.page(), k.page());
-        let ghost = Container::Page(k.page());
+        let _ = (k.page().unwrap(), k.page().unwrap());
+        let ghost = Container::Page(k.page().unwrap());
         assert!(matches!(
             l.move_item(&id(1), at(ghost, 0)),
             Err(EditError::NoSuchPage(_))
         ));
-        let _ = (k.folder(), k.folder());
-        let fk = k.folder();
+        let _ = (k.folder().unwrap(), k.folder().unwrap());
+        let fk = k.folder().unwrap();
         assert_eq!(
             l.move_item(&id(1), at(Container::Folder { key: fk, page: 0 }, 0)),
             Err(EditError::NoSuchFolder(fk))
@@ -1360,8 +1363,8 @@ mod tests {
         assert_eq!(f.key(), key);
         let mut k = KeyAlloc::new();
         let ghost = {
-            k.folder();
-            k.folder()
+            k.folder().unwrap();
+            k.folder().unwrap()
         };
         assert_eq!(
             l.rename_folder(ghost, "x"),

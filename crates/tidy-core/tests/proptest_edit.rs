@@ -5,7 +5,9 @@
 //!
 //! Every op goes through one `Session`: edits, undo, redo and re-reads. Across the whole run no
 //! page or folder key is handed out twice (G5): a key that appears is either in the layout just
-//! before or one no layout of the run has held. Undo and redo only bring back earlier layouts.
+//! before or one no layout of the run has held. Undo and redo only bring back earlier layouts,
+//! and a re-read only brings back keys of the base (the last read). A re-read of the same reply
+//! as the base keeps exactly the keys a re-read with no edits keeps: the draft takes no part.
 
 mod common;
 
@@ -260,6 +262,24 @@ fn leaves(l: &Layout) -> BTreeSet<ItemId> {
         .collect()
 }
 
+/// For each page and each folder of `after`, in reading order, the position in `base` of the
+/// page or folder whose key it took, if any.
+fn kept(base: &Layout, after: &Layout) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let base_pages: Vec<PageKey> = base.pages().iter().map(|p| p.key()).collect();
+    let base_folders: Vec<FolderKey> = folders(base).iter().map(|f| f.key()).collect();
+    (
+        after
+            .pages()
+            .iter()
+            .map(|p| base_pages.iter().position(|k| *k == p.key()))
+            .collect(),
+        folders(after)
+            .iter()
+            .map(|f| base_folders.iter().position(|k| *k == f.key()))
+            .collect(),
+    )
+}
+
 /// Whether the layout rebuilds to itself through `Layout::new`.
 fn rebuilt(l: &Layout) -> Result<Layout, tidy_core::LayoutError> {
     Layout::new(
@@ -280,6 +300,8 @@ struct Run {
     session: Session,
     /// The first state and a second one, for re-reads.
     replies: [RawReply; 2],
+    /// The index in `replies` of the last read.
+    base_reply: usize,
     library: Vec<Icon>,
     /// What undo and redo must bring back, kept apart from the session.
     undo: Vec<Layout>,
@@ -418,6 +440,7 @@ impl Run {
 
     fn step(&mut self, op: &Op) {
         let before = self.session.layout().clone();
+        let base = self.session.base().clone();
         match op {
             Op::Undo => self.undo_or_redo(true),
             Op::Redo => self.undo_or_redo(false),
@@ -426,20 +449,35 @@ impl Run {
         }
         let after = self.session.layout().clone();
         let restored = matches!(op, Op::Undo | Op::Redo);
-        self.check_keys(&before, &after, restored, op);
+        let from_base = matches!(op, Op::Reread { .. }).then_some(&base);
+        self.check_keys(&before, from_base, &after, restored, op);
     }
 
     /// No key is handed out twice in the run. Only undo and redo may bring back a key the
-    /// layout just before did not hold: it belongs to the layout they restore.
-    fn check_keys(&mut self, before: &Layout, after: &Layout, restored: bool, op: &Op) {
+    /// layout just before did not hold: it belongs to the layout they restore. A re-read may
+    /// bring back a key of `base`: the phone still has that page or folder.
+    fn check_keys(
+        &mut self,
+        before: &Layout,
+        base: Option<&Layout>,
+        after: &Layout,
+        restored: bool,
+        op: &Op,
+    ) {
         if !restored {
-            for k in page_keys(after).difference(&page_keys(before)) {
+            let mut held_pages = page_keys(before);
+            let mut held_folders = folder_keys(before);
+            if let Some(b) = base {
+                held_pages.extend(page_keys(b));
+                held_folders.extend(folder_keys(b));
+            }
+            for k in page_keys(after).difference(&held_pages) {
                 assert!(
                     !self.seen_pages.contains(k),
                     "{op:?} handed out page key {k:?} again"
                 );
             }
-            for k in folder_keys(after).difference(&folder_keys(before)) {
+            for k in folder_keys(after).difference(&held_folders) {
                 assert!(
                     !self.seen_folders.contains(k),
                     "{op:?} handed out folder key {k:?} again"
@@ -473,10 +511,24 @@ impl Run {
 
     fn reread(&mut self, alt: bool) {
         let r = &self.replies[usize::from(alt)];
+        let base = self.session.base().clone();
         self.session
             .reread(r, Arc::new(Grid::default()))
             .expect("a synthetic state decodes");
+        if usize::from(alt) == self.base_reply {
+            // Same reply as the base: keep what a session with no edits keeps.
+            let mut fresh = Session::read(r, Arc::new(Grid::default())).unwrap().0;
+            let fresh_base = fresh.layout().clone();
+            fresh.reread(r, Arc::new(Grid::default())).unwrap();
+            assert_eq!(
+                kept(&base, self.session.layout()),
+                kept(&fresh_base, fresh.layout()),
+                "the draft changed which keys a re-read of the same reply keeps"
+            );
+        }
+        self.base_reply = usize::from(alt);
         let l = self.session.layout();
+        assert_eq!(self.session.base(), l);
         if l.read_only().is_none() {
             assert_eq!(rebuilt(l).as_ref(), Ok(l), "a re-read breaks a limit");
         }
@@ -603,6 +655,7 @@ proptest! {
             seen_folders: folder_keys(layout),
             session,
             replies: [reply(&dock, &pages), reply(&alt_dock, &alt_pages)],
+            base_reply: 0,
             library: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),

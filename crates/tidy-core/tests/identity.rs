@@ -397,3 +397,37 @@ fn stack_element_key_order_change_is_not_reused() {
         ["uniqueIdentifier", "widgetIdentifier"]
     );
 }
+
+/// A page whose only item is a bare string: decode keeps no tile for it, and the page locks.
+fn bare(text: &str) -> String {
+    format!(
+        "<array><array/><array><string>{text}</string></array><array>{}</array></array>",
+        app("z")
+    )
+}
+
+#[test]
+fn a_page_with_no_modeled_item_gets_a_fresh_key_when_its_content_changes() {
+    let mut session = None;
+    let first = read(&bare("one"), &mut session);
+    let second = read(&bare("two"), &mut session);
+    assert!(first.pages()[0].lock().is_some());
+    assert_ne!(page_keys(&first)[0], page_keys(&second)[0]);
+    assert_eq!(page_keys(&first)[1], page_keys(&second)[1]);
+}
+
+#[test]
+fn a_page_with_no_modeled_item_keeps_its_key_when_its_content_is_the_same() {
+    let mut session = None;
+    let first = read(&bare("one"), &mut session);
+    let second = read(&bare("one"), &mut session);
+    assert_eq!(page_keys(&first), page_keys(&second));
+}
+
+#[test]
+fn empty_folders_with_different_names_do_not_share_a_key() {
+    let mut session = None;
+    let first = read(&state(&[vec![empty_folder("A")]]), &mut session);
+    let second = read(&state(&[vec![empty_folder("B")]]), &mut session);
+    assert_ne!(folder_keys(&first), folder_keys(&second));
+}

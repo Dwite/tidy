@@ -118,6 +118,10 @@ pub struct Page {
     pub(crate) tiles: Vec<Tile>,
     pub(crate) pins: Pins,
     pub(crate) lock: Option<PageLock>,
+    /// The raw items of a decoded page that holds no modeled item (only entries decode drops,
+    /// such as bare strings). A re-read reuses the key of such a page only when these match
+    /// (G5): with no members there is nothing else to match on.
+    pub(crate) unmodeled: Option<RawDict>,
 }
 
 impl Page {
@@ -128,6 +132,7 @@ impl Page {
             tiles,
             pins,
             lock: None,
+            unmodeled: None,
         }
     }
 
@@ -481,7 +486,7 @@ mod tests {
     fn page_that_fits_by_count_but_not_in_2d_is_refused() {
         let mut k = KeyAlloc::new();
         let mut p = Page::new(
-            k.page(),
+            k.page().unwrap(),
             vec![wid(Medium, 9), icon(1), icon(2), icon(3)],
             Pins::new(vec![
                 (id(1), Cell::new(1).unwrap()),
@@ -593,7 +598,7 @@ mod tests {
             wid(Medium, 4),
             Tile::Folder(f),
         ];
-        let key = k.page();
+        let key = k.page().unwrap();
         let with = |item: ItemId| {
             let pins = Pins::new(vec![(item, Cell::new(20).unwrap())]);
             new(vec![], vec![Arc::new(Page::new(key, tiles.clone(), pins))])
@@ -623,7 +628,7 @@ mod tests {
         let mut k = KeyAlloc::new();
         let c = Cell::new(3).unwrap();
         let pins = Pins::new(vec![(id(1), c), (id(2), c)]);
-        let p = Arc::new(Page::new(k.page(), vec![icon(1), icon(2)], pins));
+        let p = Arc::new(Page::new(k.page().unwrap(), vec![icon(1), icon(2)], pins));
         assert!(matches!(
             new(vec![], vec![p]),
             Err(LayoutError::PageDoesNotFit {

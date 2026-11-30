@@ -29,7 +29,9 @@ mod testkit;
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope};
 pub use edit::{Container, ContainerKind, EditError, Place};
 pub use history::UNDO_DEPTH;
-pub use id::{AnonId, BundleId, Cell, DisplayId, EmptyId, FolderKey, ItemId, PageKey};
+pub use id::{
+    AnonId, BundleId, Cell, DisplayId, EmptyId, FolderKey, ItemId, KeyKind, KeysExhausted, PageKey,
+};
 pub use item::{
     DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Shape, Tile, Widget,
     WidgetBody, WidgetSize,

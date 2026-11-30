@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::Arc;
 
-use tidy_core::{DisplayId, FolderKey, Grid, ItemId, PageKey, Session};
+use tidy_core::{Container, DisplayId, FolderKey, Grid, ItemId, PageKey, Place, Session};
 
 use common::{folders, xml_reply};
 
@@ -140,4 +140,75 @@ fn a_failed_reread_changes_nothing() {
     );
     assert_eq!(s.layout(), &before);
     assert!(s.can_undo());
+}
+
+fn to(container: Container) -> Place {
+    Place {
+        container,
+        index: 0,
+    }
+}
+
+/// Swap the contents of the first two pages in the draft, one icon at a time, so neither page
+/// ever empties.
+fn swap_first_two_pages(s: &mut Session, p0: &[&str], p1: &[&str]) {
+    let [k0, k1] = [page_keys(s)[0], page_keys(s)[1]];
+    for (a, b) in p0.iter().zip(p1) {
+        s.move_item(&id(a), to(Container::Page(k1))).unwrap();
+        s.move_item(&id(b), to(Container::Page(k0))).unwrap();
+    }
+}
+
+#[test]
+fn a_reread_after_draft_edits_matches_pages_against_the_phone_not_the_draft() {
+    let (p0, p1): (&[&str], &[&str]) = (&["a", "b", "c", "d"], &["e", "f", "g", "h"]);
+    let mut s = open(&[p0, p1]);
+    let base = page_keys(&s);
+    swap_first_two_pages(&mut s, p0, p1);
+    // The draft page with key 0 now holds e..h, and key 1 holds a..d.
+    assert_eq!(page_keys(&s), base);
+    // The phone never took the draft: the reply is byte-identical to the first read.
+    reread(&mut s, &[p0, p1]);
+    assert_eq!(page_keys(&s), base);
+    let first: Vec<&ItemId> = s.layout().pages()[0]
+        .tiles()
+        .iter()
+        .map(|t| match t {
+            tidy_core::Tile::Icon(i) => i.id(),
+            other => panic!("expected an icon, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(first, [&id("a"), &id("b"), &id("c"), &id("d")]);
+}
+
+fn folder(name: &str, members: &[&str]) -> String {
+    let apps: String = members.iter().map(|m| app(m)).collect();
+    format!(
+        "<dict><key>listType</key><string>folder</string><key>displayName</key><string>{name}</string>\
+         <key>iconLists</key><array><array>{apps}</array></array></dict>"
+    )
+}
+
+#[test]
+fn a_reread_after_draft_edits_matches_folders_against_the_phone_not_the_draft() {
+    let body = format!(
+        "<array><array/><array>{}{}</array></array>",
+        folder("X", &["a", "b", "c"]),
+        folder("Y", &["d", "e", "f"])
+    );
+    let grid = || Arc::new(Grid::default());
+    let mut s = Session::read(&xml_reply(&body), grid()).unwrap().0;
+    let base = folder_keys(&s);
+    let [x, y] = [base[0], base[1]];
+    // In the draft, X takes Y's name and members, and Y takes X's.
+    for (a, b) in [("a", "d"), ("b", "e"), ("c", "f")] {
+        s.move_item(&id(a), to(Container::Folder { key: y, page: 0 }))
+            .unwrap();
+        s.move_item(&id(b), to(Container::Folder { key: x, page: 0 }))
+            .unwrap();
+    }
+    s.rename_folder(x, "Y").unwrap();
+    s.rename_folder(y, "X").unwrap();
+    s.reread(&xml_reply(&body), grid()).unwrap();
+    assert_eq!(folder_keys(&s), base);
 }

@@ -102,7 +102,7 @@ pub fn wid(size: WidgetSize, n: u32) -> Tile {
 /// A folder with the given pages of app numbers.
 pub fn folder(keys: &mut KeyAlloc, pages: &[&[u32]]) -> Folder {
     Folder {
-        key: keys.folder(),
+        key: keys.folder().unwrap(),
         name: FolderName::Custom(Arc::from("Folder")),
         pages: pages
             .iter()
@@ -114,7 +114,7 @@ pub fn folder(keys: &mut KeyAlloc, pages: &[&[u32]]) -> Folder {
 }
 
 pub fn page(keys: &mut KeyAlloc, tiles: Vec<Tile>) -> Arc<Page> {
-    Arc::new(Page::new(keys.page(), tiles, Pins::default()))
+    Arc::new(Page::new(keys.page().unwrap(), tiles, Pins::default()))
 }
 
 /// A page of apps `first..first + n`.

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use plist::{Dictionary, Value};
 
-use crate::id::{AnonId, DisplayId, FolderKey, ItemId, KeyAlloc, PageKey};
+use crate::id::{AnonId, DisplayId, FolderKey, ItemId, KeyAlloc, KeysExhausted, PageKey};
 use crate::item::{
     Class, DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Tile, Widget, anon_id,
     classify, icon_display_id, widget_display_id,
@@ -33,6 +33,9 @@ pub enum DecodeError {
     /// `DeviceError::DeviceSaid`.
     #[error("SpringBoard replied with an error: {0}")]
     DeviceSaid(Arc<str>),
+    /// The reply has a page or folder that needs a new key, and the session has none left.
+    #[error(transparent)]
+    KeysExhausted(#[from] KeysExhausted),
 }
 
 /// Where a note applies. `Page` is the 0-based index among the pages of the reply.
@@ -177,8 +180,10 @@ fn split_legacy_dictionary<'a>(
 }
 
 /// A page before it has a key and a lock.
-struct DraftPage {
+struct DraftPage<'a> {
     source_index: usize,
+    /// The raw items, for key matching of a page with no tiles.
+    items: &'a [Value],
     tiles: Vec<Tile>,
     /// An item inside broke our model.
     non_model: bool,
@@ -247,7 +252,7 @@ impl Cx<'_> {
     }
 
     /// Returns the folder and whether something inside broke our model.
-    fn folder(&mut self, raw: &RawDict, site: NoteSite) -> (Folder, bool) {
+    fn folder(&mut self, raw: &RawDict, site: NoteSite) -> Result<(Folder, bool), KeysExhausted> {
         let mut non_model = false;
         let mut pages = Vec::new();
         if let Some(Value::Array(lists)) = raw.get("iconLists") {
@@ -288,19 +293,19 @@ impl Cx<'_> {
             drop.push("displayName");
         }
         let folder = Folder {
-            key: self.tmp.folder(),
+            key: self.tmp.folder()?,
             name,
             pages,
             rest: raw.without_keys(&drop),
             key_order: raw.keys().map(str::to_owned).collect(),
         };
-        (folder, non_model)
+        Ok((folder, non_model))
     }
 
-    fn tile(&mut self, raw: RawDict, site: NoteSite) -> (Tile, bool) {
-        match classify(&raw) {
+    fn tile(&mut self, raw: RawDict, site: NoteSite) -> Result<(Tile, bool), KeysExhausted> {
+        Ok(match classify(&raw) {
             Class::Folder => {
-                let (f, nm) = self.folder(&raw, site);
+                let (f, nm) = self.folder(&raw, site)?;
                 (Tile::Folder(f), nm)
             }
             Class::Widget {
@@ -325,14 +330,14 @@ impl Cx<'_> {
                 (Tile::Opaque(Opaque { id, footprint, raw }), false)
             }
             Class::Icon(kind) => (Tile::Icon(icon_of(raw, kind)), false),
-        }
+        })
     }
 
     /// The dock cannot hold widgets or opaque items. Returns the tile and whether it broke the model.
-    fn dock_tile(&mut self, raw: RawDict) -> (DockTile, bool) {
-        match classify(&raw) {
+    fn dock_tile(&mut self, raw: RawDict) -> Result<(DockTile, bool), KeysExhausted> {
+        Ok(match classify(&raw) {
             Class::Folder => {
-                let (f, nm) = self.folder(&raw, NoteSite::Dock);
+                let (f, nm) = self.folder(&raw, NoteSite::Dock)?;
                 (DockTile::Folder(f), nm)
             }
             Class::Icon(kind) => (DockTile::Icon(icon_of(raw, kind)), false),
@@ -340,7 +345,7 @@ impl Cx<'_> {
                 self.notes.push(DecodeNote::UnsupportedDockItem);
                 (DockTile::Icon(unknown_icon(raw)), true)
             }
-        }
+        })
     }
 }
 
@@ -348,7 +353,7 @@ impl Cx<'_> {
 /// A folder's own id comes from its key, so it is not visited.
 fn visit_ids(
     dock: &mut [DockTile],
-    pages: &mut [DraftPage],
+    pages: &mut [DraftPage<'_>],
     f: &mut dyn FnMut(&mut ItemId, &RawDict),
 ) {
     fn folder(fo: &mut Folder, f: &mut dyn FnMut(&mut ItemId, &RawDict)) {
@@ -380,7 +385,7 @@ fn visit_ids(
 ///
 /// A display id seen twice becomes `Anon` on both items. Identical `Anon` items get distinct
 /// occurrence indexes in reading order.
-fn dedupe_ids(dock: &mut [DockTile], pages: &mut [DraftPage], notes: &mut Vec<DecodeNote>) {
+fn dedupe_ids(dock: &mut [DockTile], pages: &mut [DraftPage<'_>], notes: &mut Vec<DecodeNote>) {
     let mut counts: HashMap<DisplayId, usize> = HashMap::new();
     visit_ids(dock, pages, &mut |id, _| {
         if let ItemId::Display(d) = id {
@@ -408,7 +413,7 @@ fn dedupe_ids(dock: &mut [DockTile], pages: &mut [DraftPage], notes: &mut Vec<De
 
 fn for_each_folder_mut(
     dock: &mut [DockTile],
-    pages: &mut [DraftPage],
+    pages: &mut [DraftPage<'_>],
     f: &mut dyn FnMut(&mut Folder),
 ) {
     for t in dock {
@@ -463,10 +468,10 @@ fn folders_of<'a>(
 /// G5: map each placeholder folder key to a reused key or a fresh one.
 fn assign_folder_keys(
     dock: &mut [DockTile],
-    pages: &mut [DraftPage],
+    pages: &mut [DraftPage<'_>],
     prev: Option<&Layout>,
     keys: &mut KeyAlloc,
-) {
+) -> Result<(), KeysExhausted> {
     let new_info: Vec<(FolderKey, FolderName, HashSet<ItemId>)> =
         folders_of(dock, pages.iter().map(|p| p.tiles.as_slice()))
             .into_iter()
@@ -491,13 +496,19 @@ fn assign_folder_keys(
     let mapping: HashMap<FolderKey, FolderKey> = new_info
         .iter()
         .zip(matches)
-        .map(|((tmp, _, _), m)| (*tmp, m.map_or_else(|| keys.folder(), |j| old_info[j].0)))
-        .collect();
+        .map(|((tmp, _, _), m)| {
+            Ok((
+                *tmp,
+                m.map_or_else(|| keys.folder(), |j| Ok(old_info[j].0))?,
+            ))
+        })
+        .collect::<Result<_, KeysExhausted>>()?;
     for_each_folder_mut(dock, pages, &mut |f| {
         if let Some(k) = mapping.get(&f.key) {
             f.key = *k;
         }
     });
+    Ok(())
 }
 
 /// The lock of a page, and whether it needs a note for overflowing the grid.
@@ -523,7 +534,7 @@ fn page_lock(tiles: &[Tile], non_model: bool, grid: &Grid) -> (Option<PageLock>,
 ///
 /// `prev` and `keys` carry folder and page identity across reads (G5): a key of `prev` is
 /// reused, or a fresh one comes from `keys`. Only [`Session`](crate::Session) calls this, with
-/// its current layout and its own allocator.
+/// the layout to match against and its own allocator.
 pub(crate) fn decode(
     reply: &RawReply,
     grid: Arc<Grid>,
@@ -550,7 +561,7 @@ pub(crate) fn decode(
             dock_model_break = true;
             continue;
         };
-        let (t, broke) = cx.dock_tile(raw);
+        let (t, broke) = cx.dock_tile(raw)?;
         dock_model_break |= broke;
         dock.push(t);
     }
@@ -565,7 +576,7 @@ pub(crate) fn decode(
                 non_model = true;
                 continue;
             };
-            let (t, broke) = cx.tile(raw, site);
+            let (t, broke) = cx.tile(raw, site)?;
             non_model |= broke;
             tiles.push(t);
         }
@@ -577,6 +588,7 @@ pub(crate) fn decode(
         }
         drafts.push(DraftPage {
             source_index: *source_index,
+            items,
             tiles,
             non_model,
         });
@@ -585,8 +597,8 @@ pub(crate) fn decode(
     // Identity.
     let mut notes = std::mem::take(&mut cx.notes);
     dedupe_ids(&mut dock, &mut drafts, &mut notes);
-    assign_folder_keys(&mut dock, &mut drafts, prev, keys);
-    let pages = build_pages(drafts, prev, keys, &grid, &mut notes);
+    assign_folder_keys(&mut dock, &mut drafts, prev, keys)?;
+    let pages = build_pages(drafts, prev, keys, &grid, &mut notes)?;
 
     // `==` compares raw dictionaries with `RawDict::same_repr`, so a dock that differs only in
     // key order or a real's sign is not reused.
@@ -624,43 +636,65 @@ pub(crate) fn decode(
 }
 
 /// Give each draft page a lock and a key (G5), and reuse unchanged pages from `prev`.
+/// The raw items of a page with no tiles, wrapped in a dictionary so they compare with
+/// `RawDict::same_repr`.
+fn unmodeled_items(d: &DraftPage<'_>) -> Option<RawDict> {
+    d.tiles.is_empty().then(|| {
+        let mut wrap = Dictionary::new();
+        wrap.insert("items".to_owned(), Value::Array(d.items.to_vec()));
+        RawDict::new(wrap)
+    })
+}
+
+/// Give each draft page a lock and a key (G5), and reuse unchanged pages from `prev`.
+///
+/// A page with no tiles has no members to match on. It reuses a key only when its raw items
+/// are the same as the old page's.
 fn build_pages(
-    drafts: Vec<DraftPage>,
+    drafts: Vec<DraftPage<'_>>,
     prev: Option<&Layout>,
     keys: &mut KeyAlloc,
     grid: &Grid,
     notes: &mut Vec<DecodeNote>,
-) -> Vec<Arc<Page>> {
+) -> Result<Vec<Arc<Page>>, KeysExhausted> {
     let new_members: Vec<HashSet<ItemId>> = drafts.iter().map(|d| page_members(&d.tiles)).collect();
+    let new_unmodeled: Vec<Option<RawDict>> = drafts.iter().map(unmodeled_items).collect();
     let old_pages = prev.map(Layout::pages).unwrap_or_default();
     let old_members: Vec<HashSet<ItemId>> =
         old_pages.iter().map(|p| page_members(p.tiles())).collect();
     let matches = unambiguous_matches(drafts.len(), old_pages.len(), |i, j| {
         let s = Score::of(&new_members[i], &old_members[j], false);
-        s.strong_overlap().then_some(s)
+        let eligible = if s.both_empty() {
+            new_unmodeled[i].is_some() && new_unmodeled[i] == old_pages[j].unmodeled
+        } else {
+            s.strong_overlap()
+        };
+        eligible.then_some(s)
     });
     drafts
         .into_iter()
+        .zip(new_unmodeled)
         .zip(matches)
-        .map(|(d, m)| {
+        .map(|((d, unmodeled), m)| {
             let (lock, overflow) = page_lock(&d.tiles, d.non_model, grid);
             if overflow {
                 notes.push(DecodeNote::PageOverCapacity {
                     page: d.source_index,
                 });
             }
-            let key: PageKey = m.map_or_else(|| keys.page(), |j| old_pages[j].key());
+            let key: PageKey = m.map_or_else(|| keys.page(), |j| Ok(old_pages[j].key()))?;
             let page = Page {
                 key,
                 tiles: d.tiles,
                 pins: Pins::default(),
                 lock,
+                unmodeled,
             };
             // `==` compares raw dictionaries with `RawDict::same_repr` (see the dock above).
-            match m {
+            Ok(match m {
                 Some(j) if *old_pages[j] == page => old_pages[j].clone(),
                 _ => Arc::new(page),
-            }
+            })
         })
         .collect()
 }
