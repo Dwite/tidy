@@ -1,0 +1,558 @@
+//! Typed layer (O§2.3): what the editor edits.
+//!
+//! Classification follows spec §3.1, with the P37 and P38 fixes. Container rules live in the
+//! types: a [`DockTile`] has no widget, a [`FolderPage`] holds only [`Icon`] values and is never
+//! empty. Decode is lenient, so a device item that breaks those rules is kept as an
+//! [`IconKind::Unknown`] icon and the page holding it is locked (see `decode`).
+
+use std::sync::Arc;
+
+use plist::Value;
+
+use crate::id::{AnonId, BundleId, DisplayId, FolderKey, ItemId};
+use crate::nonempty::NonEmptyVec;
+use crate::raw::RawDict;
+
+/// Footprint of a multi-cell item, in cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shape {
+    S1x1,
+    W2x2,
+    W4x2,
+    W4x4,
+}
+
+impl Shape {
+    pub fn cells(self) -> u8 {
+        match self {
+            Shape::S1x1 => 1,
+            Shape::W2x2 => 4,
+            Shape::W4x2 => 8,
+            Shape::W4x4 => 16,
+        }
+    }
+}
+
+/// `gridSize` of a widget (spec §3.6, §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WidgetSize {
+    Small,
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+impl WidgetSize {
+    /// Parse the `gridSize` string. Unknown strings are `None` (IS raises an error here).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "small" => Some(Self::Small),
+            "medium" => Some(Self::Medium),
+            "large" => Some(Self::Large),
+            "extraLarge" => Some(Self::ExtraLarge),
+            _ => None,
+        }
+    }
+
+    /// Small is 2x2, medium 4x2, large and extra large 4x4 (spec §4).
+    pub fn shape(self) -> Shape {
+        match self {
+            Self::Small => Shape::W2x2,
+            Self::Medium => Shape::W4x2,
+            Self::Large | Self::ExtraLarge => Shape::W4x4,
+        }
+    }
+}
+
+/// What kind of leaf an [`Icon`] is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IconKind {
+    /// `displayIdentifier == bundleIdentifier`, or only `bundleIdentifier`.
+    App { bundle: BundleId },
+    /// Only `displayIdentifier`, no `bundleIdentifier` (P9, C8). Classified by shape, not cause.
+    Offloaded,
+    /// Has `webClipURL` (P10).
+    WebClip,
+    /// `bundleIdentifier != displayIdentifier`. `owner == com.apple.mobilesafari` is a Safari web
+    /// app (P8). Any other owner is an extra icon of an installed app.
+    WebApp { owner: BundleId },
+    /// 1x1, unrecognised shape, movable, never edited.
+    Unknown,
+}
+
+/// A 1x1 leaf item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Icon {
+    pub(crate) id: ItemId,
+    pub(crate) kind: IconKind,
+    pub(crate) raw: RawDict,
+}
+
+impl Icon {
+    pub fn id(&self) -> &ItemId {
+        &self.id
+    }
+
+    pub fn kind(&self) -> &IconKind {
+        &self.kind
+    }
+
+    /// The item as the phone sent it. Written back unchanged (P6).
+    pub fn raw(&self) -> &RawDict {
+        &self.raw
+    }
+}
+
+/// One element of a widget stack and of a single widget's body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WidgetBody {
+    /// A single widget. `unique` is usually absent in a read (P12).
+    /// `selected` is `userSelectedElementIdentifier` (P26).
+    Single {
+        unique: Option<Arc<str>>,
+        selected: Option<Arc<str>>,
+    },
+    /// A Smart Stack. `selected` is the visible element, not an id alias (P13, P14).
+    Stack {
+        elements: Arc<[RawDict]>,
+        selected: Option<Arc<str>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Widget {
+    pub(crate) id: ItemId,
+    pub(crate) display: DisplayId,
+    pub(crate) size: WidgetSize,
+    pub(crate) body: WidgetBody,
+    pub(crate) raw: RawDict,
+}
+
+impl Widget {
+    pub fn id(&self) -> &ItemId {
+        &self.id
+    }
+
+    /// `displayIdentifier`. Two widgets of one extension differ only here (P7).
+    pub fn display(&self) -> &DisplayId {
+        &self.display
+    }
+
+    pub fn size(&self) -> WidgetSize {
+        self.size
+    }
+
+    pub fn body(&self) -> &WidgetBody {
+        &self.body
+    }
+
+    pub fn raw(&self) -> &RawDict {
+        &self.raw
+    }
+}
+
+/// A widget-like item we cannot model: `elementType` set to something other than `widget`
+/// (P37), an unknown `gridSize`, or a malformed body. Kept verbatim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opaque {
+    pub(crate) id: ItemId,
+    /// `None` when we cannot size it. A page holding such an item is locked.
+    pub(crate) footprint: Option<Shape>,
+    pub(crate) raw: RawDict,
+}
+
+impl Opaque {
+    pub fn id(&self) -> &ItemId {
+        &self.id
+    }
+
+    pub fn footprint(&self) -> Option<Shape> {
+        self.footprint
+    }
+
+    pub fn raw(&self) -> &RawDict {
+        &self.raw
+    }
+}
+
+/// A folder name (P36).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderName {
+    /// No `displayName` key. `default_display_name` is a copy of `defaultDisplayName` for
+    /// display. The folder's `rest` dictionary stays the source of truth for output.
+    Default {
+        default_display_name: Option<Arc<str>>,
+    },
+    /// `displayName` present, possibly the empty string.
+    Custom(Arc<str>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folder {
+    pub(crate) key: FolderKey,
+    pub(crate) name: FolderName,
+    pub(crate) pages: Vec<FolderPage>,
+    /// The folder dictionary minus `iconLists`, `listType`, `iconType` and a string `displayName`.
+    pub(crate) rest: RawDict,
+    /// All keys of the folder dictionary in the read's order, so an encoder can put
+    /// `iconLists`, `displayName` and `listType` back where they were.
+    pub(crate) key_order: Arc<[String]>,
+}
+
+impl Folder {
+    pub fn key(&self) -> FolderKey {
+        self.key
+    }
+
+    pub fn id(&self) -> ItemId {
+        ItemId::Folder(self.key)
+    }
+
+    pub fn name(&self) -> &FolderName {
+        &self.name
+    }
+
+    pub fn pages(&self) -> &[FolderPage] {
+        &self.pages
+    }
+
+    pub fn rest(&self) -> &RawDict {
+        &self.rest
+    }
+
+    pub fn key_order(&self) -> &[String] {
+        &self.key_order
+    }
+
+    /// All icons in all folder pages, in order.
+    pub fn icons(&self) -> impl Iterator<Item = &Icon> {
+        self.pages.iter().flat_map(FolderPage::icons)
+    }
+}
+
+/// One page inside a folder. Never empty, holds only 1x1 icons (spec §3.8).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FolderPage(pub(crate) NonEmptyVec<Icon>);
+
+impl FolderPage {
+    pub fn icons(&self) -> std::slice::Iter<'_, Icon> {
+        self.0.iter()
+    }
+
+    pub(crate) fn icons_mut(&mut self) -> std::slice::IterMut<'_, Icon> {
+        self.0.iter_mut()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Always `false`.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+/// A tile on a Home Screen page. Widgets and unknown multi-cell items live only here.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tile {
+    Icon(Icon),
+    Folder(Folder),
+    Widget(Widget),
+    Opaque(Opaque),
+}
+
+impl Tile {
+    pub fn id(&self) -> ItemId {
+        match self {
+            Tile::Icon(i) => i.id.clone(),
+            Tile::Folder(f) => f.id(),
+            Tile::Widget(w) => w.id.clone(),
+            Tile::Opaque(o) => o.id.clone(),
+        }
+    }
+
+    /// Cells the tile covers, or `None` for an [`Opaque`] we cannot size.
+    pub fn cells(&self) -> Option<u8> {
+        match self {
+            Tile::Icon(_) | Tile::Folder(_) => Some(1),
+            Tile::Widget(w) => Some(w.size.shape().cells()),
+            Tile::Opaque(o) => o.footprint.map(Shape::cells),
+        }
+    }
+}
+
+/// A dock tile. No widgets (spec §3.9). Folders are allowed `[inf]` (OQ10).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DockTile {
+    Icon(Icon),
+    Folder(Folder),
+}
+
+impl DockTile {
+    pub fn id(&self) -> ItemId {
+        match self {
+            DockTile::Icon(i) => i.id.clone(),
+            DockTile::Folder(f) => f.id(),
+        }
+    }
+}
+
+/// How an item dictionary classifies (spec §3.1). No ids yet, no recursion into folders.
+#[derive(Debug)]
+pub(crate) enum Class {
+    Folder,
+    Widget {
+        display: DisplayId,
+        size: WidgetSize,
+        body: WidgetBody,
+    },
+    Opaque {
+        footprint: Option<Shape>,
+    },
+    Icon(IconKind),
+}
+
+fn is_str(raw: &RawDict, key: &str, want: &str) -> bool {
+    matches!(raw.get(key), Some(Value::String(s)) if s == want)
+}
+
+fn arc_str(raw: &RawDict, key: &str) -> Option<Arc<str>> {
+    raw.get_str(key).map(Arc::from)
+}
+
+/// The `elements` of a widget item.
+enum Elements {
+    /// No `elements` key: a single widget.
+    Absent,
+    /// An array of dictionaries: a stack.
+    Stack(Arc<[RawDict]>),
+    /// Present, but not an array of dictionaries.
+    Malformed,
+}
+
+fn elements(raw: &RawDict) -> Elements {
+    match raw.get("elements") {
+        None => Elements::Absent,
+        Some(Value::Array(a)) => {
+            let dicts: Option<Vec<RawDict>> = a
+                .iter()
+                .map(|v| v.as_dictionary().map(|d| RawDict::new(d.clone())))
+                .collect();
+            dicts.map_or(Elements::Malformed, |v| Elements::Stack(Arc::from(v)))
+        }
+        Some(_) => Elements::Malformed,
+    }
+}
+
+/// Classify one item dictionary, in IS order (spec §3.1) with P37 and P38.
+///
+/// `iconLists` alone never makes a folder (P38): widgets carry an empty one.
+pub(crate) fn classify(raw: &RawDict) -> Class {
+    // 1. Folder: `listType == "folder"` or the old `iconType == "folder"` (P5).
+    if is_str(raw, "listType", "folder") || is_str(raw, "iconType", "folder") {
+        return Class::Folder;
+    }
+
+    let size = raw.get_str("gridSize").and_then(WidgetSize::parse);
+    let footprint = size.map(WidgetSize::shape);
+    let element_type = raw.get("elementType");
+
+    // 2a. `elementType` set to anything but "widget" (for example `appPredictions`): opaque (P37).
+    if matches!(element_type, Some(v) if !matches!(v, Value::String(s) if s == "widget")) {
+        return Class::Opaque { footprint };
+    }
+
+    // 2b. Widget or stack: `elementType == "widget"` or `iconType == "custom"`.
+    if element_type.is_some() || is_str(raw, "iconType", "custom") {
+        let parsed = (|| {
+            let display = DisplayId::parse(raw.get_str("displayIdentifier")?).ok()?;
+            let body = match elements(raw) {
+                Elements::Stack(elements) => WidgetBody::Stack {
+                    elements,
+                    selected: arc_str(raw, "userSelectedElementIdentifier"),
+                },
+                Elements::Absent => WidgetBody::Single {
+                    unique: arc_str(raw, "uniqueIdentifier"),
+                    selected: arc_str(raw, "userSelectedElementIdentifier"),
+                },
+                Elements::Malformed => return None,
+            };
+            Some((display, size?, body))
+        })();
+        return match parsed {
+            Some((display, size, body)) => Class::Widget {
+                display,
+                size,
+                body,
+            },
+            None => Class::Opaque { footprint },
+        };
+    }
+
+    // 2c. Other widget-like signals from UJ: `iconType == "widget"`, a `gridSize`, `elements`.
+    // Any of them on an item that is not a recognised widget means "do not size as 1 cell" (P37).
+    if is_str(raw, "iconType", "widget")
+        || raw.get("gridSize").is_some()
+        || raw.get("elements").is_some()
+    {
+        return Class::Opaque { footprint };
+    }
+
+    // 3. Web clip.
+    if raw.get("webClipURL").is_some() {
+        return Class::Icon(IconKind::WebClip);
+    }
+
+    // 4./5. Web app, app, offloaded app.
+    let bundle = raw
+        .get_str("bundleIdentifier")
+        .and_then(|s| BundleId::parse(s).ok());
+    let display = raw.get_str("displayIdentifier");
+    Class::Icon(match (bundle, display) {
+        (Some(b), Some(d)) if b.as_str() != d => IconKind::WebApp { owner: b },
+        (Some(b), _) => IconKind::App { bundle: b },
+        (None, Some(_)) => IconKind::Offloaded,
+        (None, None) => IconKind::Unknown,
+    })
+}
+
+/// Id string of an icon: `displayIdentifier`, else `bundleIdentifier` (P7).
+pub(crate) fn icon_display_id(raw: &RawDict) -> Option<DisplayId> {
+    raw.get_str("displayIdentifier")
+        .or_else(|| raw.get_str("bundleIdentifier"))
+        .and_then(|s| DisplayId::parse(s).ok())
+}
+
+/// Id string of a widget-like item: `displayIdentifier` only. `bundleIdentifier` is the
+/// extension id and is shared by several widgets (P7).
+pub(crate) fn widget_display_id(raw: &RawDict) -> Option<DisplayId> {
+    raw.get_str("displayIdentifier")
+        .and_then(|s| DisplayId::parse(s).ok())
+}
+
+/// The id of an item with no usable display id. Occurrence 0. Decode fixes the occurrence.
+pub(crate) fn anon_id(raw: &RawDict) -> ItemId {
+    ItemId::Anon(AnonId::from_hash(raw.content_hash(), 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plist::Dictionary;
+
+    fn dict(pairs: &[(&str, Value)]) -> RawDict {
+        let mut d = Dictionary::new();
+        for (k, v) in pairs {
+            d.insert((*k).to_string(), v.clone());
+        }
+        RawDict::new(d)
+    }
+
+    fn s(v: &str) -> Value {
+        Value::String(v.to_string())
+    }
+
+    #[test]
+    fn folder_by_list_type_and_old_icon_type() {
+        assert!(matches!(
+            classify(&dict(&[("listType", s("folder"))])),
+            Class::Folder
+        ));
+        assert!(matches!(
+            classify(&dict(&[("iconType", s("folder"))])),
+            Class::Folder
+        ));
+    }
+
+    #[test]
+    fn icon_lists_alone_is_not_a_folder() {
+        let d = dict(&[
+            ("bundleIdentifier", s("com.example.alpha")),
+            ("displayIdentifier", s("com.example.alpha")),
+            ("iconLists", Value::Array(vec![])),
+        ]);
+        assert!(matches!(classify(&d), Class::Icon(IconKind::App { .. })));
+    }
+
+    #[test]
+    fn widget_with_unknown_grid_size_is_opaque_without_footprint() {
+        let d = dict(&[
+            ("elementType", s("widget")),
+            ("iconType", s("custom")),
+            (
+                "displayIdentifier",
+                s("00000000-0000-0000-0000-000000000001"),
+            ),
+            ("gridSize", s("huge")),
+        ]);
+        assert!(matches!(classify(&d), Class::Opaque { footprint: None }));
+    }
+
+    #[test]
+    fn app_predictions_is_opaque_even_with_a_known_size() {
+        let d = dict(&[
+            ("elementType", s("appPredictions")),
+            ("gridSize", s("medium")),
+        ]);
+        assert!(matches!(
+            classify(&d),
+            Class::Opaque {
+                footprint: Some(Shape::W4x2)
+            }
+        ));
+    }
+
+    #[test]
+    fn bare_grid_size_is_opaque_not_one_cell() {
+        let d = dict(&[("displayIdentifier", s("x")), ("gridSize", s("small"))]);
+        assert!(matches!(
+            classify(&d),
+            Class::Opaque {
+                footprint: Some(Shape::W2x2)
+            }
+        ));
+    }
+
+    #[test]
+    fn display_and_bundle_shapes() {
+        let app = dict(&[
+            ("bundleIdentifier", s("a.b")),
+            ("displayIdentifier", s("a.b")),
+        ]);
+        assert!(matches!(classify(&app), Class::Icon(IconKind::App { .. })));
+        let only_bundle = dict(&[("bundleIdentifier", s("a.b"))]);
+        assert!(matches!(
+            classify(&only_bundle),
+            Class::Icon(IconKind::App { .. })
+        ));
+        let off = dict(&[("displayIdentifier", s("a.b"))]);
+        assert!(matches!(classify(&off), Class::Icon(IconKind::Offloaded)));
+        let web = dict(&[
+            ("bundleIdentifier", s("a.b")),
+            ("displayIdentifier", s("uuid")),
+        ]);
+        assert!(matches!(
+            classify(&web),
+            Class::Icon(IconKind::WebApp { .. })
+        ));
+        assert!(matches!(
+            classify(&dict(&[])),
+            Class::Icon(IconKind::Unknown)
+        ));
+    }
+
+    #[test]
+    fn non_string_ids_count_as_absent() {
+        let d = dict(&[("displayIdentifier", Value::Boolean(true))]);
+        assert!(matches!(classify(&d), Class::Icon(IconKind::Unknown)));
+    }
+
+    #[test]
+    fn widget_cells() {
+        assert_eq!(WidgetSize::Small.shape().cells(), 4);
+        assert_eq!(WidgetSize::Medium.shape().cells(), 8);
+        assert_eq!(WidgetSize::Large.shape().cells(), 16);
+        assert_eq!(WidgetSize::ExtraLarge.shape().cells(), 16);
+    }
+}

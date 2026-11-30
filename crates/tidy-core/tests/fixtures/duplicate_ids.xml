@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §3.1 and P7 (identity is displayIdentifier first). Duplicate display ids and items with no id are not expected from a phone `[inf]`. Decode gives them distinct Anon ids. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict><key>bundleIdentifier</key><string>com.example.twin</string><key>displayIdentifier</key><string>com.example.twin</string><key>displayName</key><string>Twin A</string></dict>
+    <dict><key>bundleIdentifier</key><string>com.example.twin</string><key>displayIdentifier</key><string>com.example.twin</string><key>displayName</key><string>Twin B</string></dict>
+    <dict><key>note</key><string>no id</string></dict>
+    <dict><key>note</key><string>no id</string></dict>
+    <dict><key>bundleIdentifier</key><string>com.example.solo</string><key>displayIdentifier</key><string>com.example.solo</string><key>displayName</key><string>Solo</string></dict>
+  </array>
+</array>
+</plist>

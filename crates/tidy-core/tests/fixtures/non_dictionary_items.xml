@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §3.10 (items as bare strings: accepted by IS, but a phone read gives dictionaries). A bare string and a number are not dictionaries, so the page is locked and the items are left out of the view. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array><dict><key>bundleIdentifier</key><string>com.example.d1</string><key>displayIdentifier</key><string>com.example.d1</string></dict><string>com.example.bare</string></array>
+  <array>
+    <dict><key>bundleIdentifier</key><string>com.example.alpha</string><key>displayIdentifier</key><string>com.example.alpha</string></dict>
+    <string>com.example.bare</string>
+    <integer>7</integer>
+  </array>
+  <array/>
+</array>
+</plist>

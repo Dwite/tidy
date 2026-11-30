@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §3.5 (Safari web app: bundleIdentifier com.apple.mobilesafari with a UUID displayIdentifier; extra icon: same shape with an installed app bundle id). -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict>
+      <key>bundleIdentifier</key><string>com.apple.mobilesafari</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000aa01</string>
+      <key>iconType</key><string>app</string>
+    </dict>
+    <dict>
+      <key>bundleIdentifier</key><string>com.example.alpha</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000aa02</string>
+      <key>iconType</key><string>app</string>
+    </dict>
+  </array>
+</array>
+</plist>
