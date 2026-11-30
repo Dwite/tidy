@@ -187,7 +187,7 @@ pub fn replay(base: &Layout, draft: &Layout, fresh: &Layout) -> Result<Replayed,
             side.get(p).map(|v| (*p, *v))
         })
         .collect();
-    if let Some(layout) = compose(&chosen, fresh.grid())
+    if let Some(layout) = compose(&chosen, fresh)
         && sound(&layout, &chosen, &all, [base, draft, fresh])
     {
         return Ok(Replayed {
@@ -566,7 +566,7 @@ fn same(a: Option<View<'_>>, b: Option<View<'_>>) -> bool {
         }
         (Some(View::Page(x)), Some(View::Page(y))) => {
             x.lock() == y.lock()
-                && x.unmodeled == y.unmodeled
+                && x.exact == y.exact
                 && sorted_pins(x) == sorted_pins(y)
                 && same_entries(
                     x.tiles().iter().map(Entry::tile),
@@ -676,9 +676,10 @@ fn ambiguous(layouts: [&Layout; 3]) -> BTreeSet<Ident> {
 
 // ---- the result -------------------------------------------------------------------------
 
-/// The layout made of the chosen parts. `None` when a chosen part names a page or a folder that
-/// has no chosen version, or when the result breaks a layout limit.
-fn compose(chosen: &HashMap<Part, View<'_>>, grid: &Arc<Grid>) -> Option<Layout> {
+/// The layout made of the chosen parts, on the grid and in the top-level form of `fresh`. `None`
+/// when a chosen part names a page or a folder that has no chosen version, or when the result
+/// breaks a layout limit.
+fn compose(chosen: &HashMap<Part, View<'_>>, fresh: &Layout) -> Option<Layout> {
     let folder = |key: FolderKey| match chosen.get(&Part::Folder(key)) {
         Some(View::Folder(f)) => Some((*f).clone()),
         _ => None,
@@ -716,7 +717,9 @@ fn compose(chosen: &HashMap<Part, View<'_>>, grid: &Arc<Grid>) -> Option<Layout>
             }))
         })
         .collect::<Option<Vec<_>>>()?;
-    Layout::new(grid.clone(), Arc::new(dock), pages).ok()
+    Layout::new(fresh.grid().clone(), Arc::new(dock), pages)
+        .ok()
+        .map(|l| l.with_form(fresh.form().clone()))
 }
 
 /// The whole-layout checks of the module docs.

@@ -10,8 +10,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use plist::Value;
 use tidy_core::{
-    BundleId, Device, DeviceError, DeviceInfo, Op, RawInventory, RawMetrics, RawReply, Udid,
-    error_envelope,
+    BundleId, Device, DeviceError, DeviceInfo, Op, RawError, RawInventory, RawMessage, RawMetrics,
+    RawReply, Udid, error_envelope_in,
 };
 
 use crate::command::Command;
@@ -63,12 +63,41 @@ impl<C> fmt::Debug for Session<C> {
     }
 }
 
+/// How one reply message is parsed. SpringBoard replies are binary plists ([`RawReply`]): XML is
+/// refused. An Installation Proxy reply is a [`RawMessage`]: its form was never measured on a phone.
+pub(crate) trait Parsed: Sized {
+    fn parse(bytes: Bytes) -> Result<Self, RawError>;
+    fn value(&self) -> &Value;
+}
+
+impl Parsed for RawReply {
+    fn parse(bytes: Bytes) -> Result<Self, RawError> {
+        RawReply::parse(bytes)
+    }
+
+    fn value(&self) -> &Value {
+        RawReply::value(self)
+    }
+}
+
+impl Parsed for RawMessage {
+    fn parse(bytes: Bytes) -> Result<Self, RawError> {
+        RawMessage::parse(bytes)
+    }
+
+    fn value(&self) -> &Value {
+        RawMessage::value(self)
+    }
+}
+
 /// How the reply messages of one request are read and when they end.
 pub(crate) trait Replies {
+    /// How each message is parsed.
+    type Msg: Parsed;
     type Out;
 
     /// Takes one checked reply. `Some` ends the exchange; `None` asks for the next message.
-    fn push(&mut self, reply: RawReply) -> Result<Option<Self::Out>, DeviceError>;
+    fn push(&mut self, reply: Self::Msg) -> Result<Option<Self::Out>, DeviceError>;
 
     /// The most messages one request may get.
     fn max_messages(&self) -> usize;
@@ -78,6 +107,7 @@ pub(crate) trait Replies {
 struct Single;
 
 impl Replies for Single {
+    type Msg = RawReply;
     type Out = RawReply;
 
     fn push(&mut self, reply: RawReply) -> Result<Option<RawReply>, DeviceError> {
@@ -121,7 +151,9 @@ impl<C: Connector> Session<C> {
             let mut wire = self.connector.connect(command.service()).await?;
             write_frame(&mut wire, &command.xml()).await?;
             for _ in 0..replies.max_messages() {
-                if let Some(out) = replies.push(Self::parse(read_frame(&mut wire, max).await?)?)? {
+                if let Some(out) =
+                    replies.push(Self::parse::<R::Msg>(read_frame(&mut wire, max).await?)?)?
+                {
                     return Ok(out);
                 }
             }
@@ -133,10 +165,12 @@ impl<C: Connector> Session<C> {
     }
 
     /// Parse a reply within core's limits and turn an error envelope into `DeviceSaid` (G4).
-    fn parse(bytes: Vec<u8>) -> Result<RawReply, DeviceError> {
-        let reply = RawReply::parse(Bytes::from(bytes))
-            .map_err(|_| DeviceError::Protocol("reply is not a usable plist"))?;
-        if let Some(msg) = error_envelope(&reply) {
+    fn parse<M: Parsed>(bytes: Vec<u8>) -> Result<M, DeviceError> {
+        let reply = M::parse(Bytes::from(bytes)).map_err(|e| match e {
+            RawError::NotBinary => DeviceError::Protocol("reply is not a binary plist"),
+            _ => DeviceError::Protocol("reply is not a usable plist"),
+        })?;
+        if let Some(msg) = error_envelope_in(reply.value()) {
             return Err(DeviceError::DeviceSaid(detail(&msg)));
         }
         Ok(reply)

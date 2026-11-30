@@ -34,7 +34,8 @@
 //! `fresh`, both without a conflict. A session re-read of the same reply bytes keeps the draft.
 //!
 //! States are synthetic (`tests/common/synth.rs`) and go through `decode`, so locked pages and
-//! view-only layouts come up. Ids are fictional.
+//! view-only layouts come up. Ids are fictional. The RNG seed is fixed; set `PROPTEST_RNG_SEED`
+//! to explore other cases.
 
 mod common;
 
@@ -45,7 +46,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use plist::Value;
 use proptest::prelude::*;
-use proptest::test_runner::{FileFailurePersistence, TestCaseError};
+use proptest::test_runner::{FileFailurePersistence, RngSeed, TestCaseError};
 use tidy_core::{
     Cell, Change, Container, DockTile, EditError, Folder, FolderKey, FolderName, Grid, Icon,
     ItemId, ItemKind, Layout, Lost, Names, PageKey, PageLock, Place, RawDict, RawReply, Replayed,
@@ -373,7 +374,7 @@ fn library_icons() -> Vec<Icon> {
     apps.extend([twin.clone(), twin]);
     let mut bytes = Vec::new();
     Value::Array(vec![Value::Array(vec![]), Value::Array(apps)])
-        .to_writer_xml(&mut bytes)
+        .to_writer_binary(&mut bytes)
         .unwrap();
     let (l, _) = read_layout(&RawReply::parse(Bytes::from(bytes)).unwrap()).unwrap();
     l.pages()[0]
@@ -397,7 +398,7 @@ fn flagged(icon: &Icon) -> Option<Icon> {
         Value::Array(vec![]),
         Value::Array(vec![Value::Dictionary(d)]),
     ])
-    .to_writer_xml(&mut bytes)
+    .to_writer_binary(&mut bytes)
     .ok()?;
     let (l, _) = read_layout(&RawReply::parse(Bytes::from(bytes)).ok()?).ok()?;
     match l.pages().first()?.tiles() {
@@ -731,7 +732,7 @@ fn phone(v: &Value, edits: &[PhoneEdit]) -> RawReply {
         }
     }
     let mut bytes = Vec::new();
-    v.to_writer_xml(&mut bytes).unwrap();
+    v.to_writer_binary(&mut bytes).unwrap();
     RawReply::parse(Bytes::from(bytes)).unwrap()
 }
 
@@ -1482,18 +1483,28 @@ fn check_merge(
 
 // ---- the properties ----------------------------------------------------------------------
 
-/// 256 cases, or `PROPTEST_CASES`. `PROPTEST_RNG_SEED` picks the seed.
+/// 256 cases, or `PROPTEST_CASES`. The RNG seed is fixed, so every OS explores the same cases;
+/// `PROPTEST_RNG_SEED` picks another.
 fn config() -> ProptestConfig {
     ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(256),
+        cases: env_number("PROPTEST_CASES", 256)
+            .try_into()
+            .expect("PROPTEST_CASES fits a u32"),
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
             "proptest-regressions",
         ))),
+        rng_seed: RngSeed::Fixed(env_number("PROPTEST_RNG_SEED", 0x00d1_ff5e)),
         ..ProptestConfig::default()
     }
+}
+
+/// The number in the environment variable `name`, else `default`. A value that is not a number
+/// panics: a mistyped seed must not run the fixed cases while it claims to explore others.
+fn env_number(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().map_or(default, |v| {
+        v.parse()
+            .unwrap_or_else(|_| panic!("{name}={v:?} is not a number"))
+    })
 }
 
 proptest! {
@@ -1703,7 +1714,7 @@ proptest! {
 
 fn reply_of(v: &Value) -> RawReply {
     let mut bytes = Vec::new();
-    v.to_writer_xml(&mut bytes).unwrap();
+    v.to_writer_binary(&mut bytes).unwrap();
     RawReply::parse(Bytes::from(bytes)).unwrap()
 }
 

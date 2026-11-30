@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use crate::id::{Cell, FolderKey, ItemId, KeyAlloc, KeysExhausted, PageKey};
 use crate::item::{DockTile, Folder, FolderName, FolderPage, Icon, Tile};
-use crate::layout::{Grid, Layout, LayoutError, Page, Pins, ReadOnly};
+use crate::layout::{Grid, Layout, LayoutError, Page, Pins, ReadOnly, TopForm};
 use crate::nonempty::NonEmptyVec;
 
 /// Where a tile lives.
@@ -142,6 +142,7 @@ struct Work {
     grid: Arc<Grid>,
     dock: Arc<Vec<DockTile>>,
     pages: Vec<Arc<Page>>,
+    form: TopForm,
 }
 
 impl Work {
@@ -153,11 +154,14 @@ impl Work {
             grid: l.grid().clone(),
             dock: l.dock_arc().clone(),
             pages: l.pages().to_vec(),
+            form: l.form().clone(),
         })
     }
 
     fn finish(self) -> Result<Layout, EditError> {
-        Layout::new(self.grid, self.dock, self.pages).map_err(EditError::Invalid)
+        Layout::new(self.grid, self.dock, self.pages)
+            .map(|l| l.with_form(self.form))
+            .map_err(EditError::Invalid)
     }
 
     fn find(&self, id: &ItemId) -> Option<Loc> {
@@ -974,6 +978,9 @@ mod tests {
                 page(&mut k, vec![icon(1), Tile::Folder(empty)]),
             ],
             None,
+            None,
+            None,
+            TopForm::List,
         );
         assert_eq!(
             l.move_item(&id(10), at(Container::Folder { key, page: 0 }, 0)),
@@ -1134,6 +1141,9 @@ mod tests {
             l.dock_arc().clone(),
             l.pages().to_vec(),
             Some(ReadOnly::UnknownTopLevel),
+            None,
+            None,
+            TopForm::List,
         );
         assert_eq!(
             ro.move_item(&id(1), at(Container::Dock, 0)),

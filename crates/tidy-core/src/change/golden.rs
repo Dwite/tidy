@@ -526,6 +526,9 @@ fn a_view_only_read_refuses_the_merge() {
         Arc::new(a.dock().to_vec()),
         vec![p],
         Some(crate::ReadOnly::TooLarge),
+        None,
+        None,
+        crate::layout::TopForm::List,
     );
     assert!(matches!(
         replay(&a, &draft, &view_only),

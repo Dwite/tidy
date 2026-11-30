@@ -8,10 +8,47 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use plist::Value;
+
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, FolderPage, Tile};
 use crate::place::{PlaceError, place_page};
-use crate::raw::RawDict;
+use crate::raw::{RawDict, entries_hash};
+
+/// The raw content of a container that holds something decode does not fully model (a bare
+/// string, a widget-like entry in a folder or the dock, an empty or malformed folder page).
+///
+/// Such a container is locked or read-only, so no edit changes it, and the draft keeps the
+/// entries of the read it came from. The target of a write holds them as they are (O§6).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Exact {
+    /// [`entries_hash`] of every entry, in order. Canonical keys (G5) use it.
+    pub(crate) hash: u128,
+    /// Every entry, as the phone sent it.
+    pub(crate) entries: Arc<[Value]>,
+}
+
+impl Exact {
+    pub(crate) fn of(entries: &[Value]) -> Self {
+        Self {
+            hash: entries_hash(entries),
+            entries: Arc::from(entries),
+        }
+    }
+}
+
+/// The top-level form of the reply a layout came from (spec §2.2). The target of a write is
+/// compared in this form, so a read in another form is a mismatch (O§6).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TopForm {
+    /// `[dock, page, ...]`, the form a phone sends. Also the form of a layout no read made.
+    List,
+    /// The legacy `{buttonBar, iconLists[, ignored]}`. `ignored` says whether the key was there.
+    Dict { ignored: bool },
+    /// A top level decode does not model (G3). The layout is read-only, and its target is the
+    /// whole reply as the phone sent it.
+    Verbatim(Arc<Value>),
+}
 
 /// The most entries one container holds, and the most pages one folder has, in a layout tidy
 /// edits. A larger layout is view-only ([`ReadOnly::TooLarge`]), and [`Layout::new`] refuses one.
@@ -123,10 +160,10 @@ pub struct Page {
     pub(crate) tiles: Vec<Tile>,
     pub(crate) pins: Pins,
     pub(crate) lock: Option<PageLock>,
-    /// The raw items of a decoded page that holds no modeled item (only entries decode drops,
-    /// such as bare strings). A re-read reuses the key of such a page only when these match
-    /// (G5): with no members there is nothing else to match on.
-    pub(crate) unmodeled: Option<RawDict>,
+    /// `Some` when the page holds something decode does not fully model, folders included.
+    /// Such a page is always locked. A re-read reuses the key of a page with no modeled item
+    /// only when this matches (G5): with no members there is nothing else to match on.
+    pub(crate) exact: Option<Exact>,
 }
 
 impl Page {
@@ -137,7 +174,7 @@ impl Page {
             tiles,
             pins,
             lock: None,
-            unmodeled: None,
+            exact: None,
         }
     }
 
@@ -183,11 +220,14 @@ pub enum ReadOnly {
 /// A layout breaks a limit. See [`Layout::new`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    /// Zero columns, zero rows, zero folder page slots, or more than 32 cells.
-    #[error("grid {cols} x {rows} with {folder_page_slots} folder slots is not usable")]
+    /// Zero columns, zero rows, zero dock slots, zero folder page slots, or more than 32 cells.
+    #[error(
+        "grid {cols} x {rows} with {dock_slots} dock and {folder_page_slots} folder slots is not usable"
+    )]
     BadGrid {
         cols: u8,
         rows: u8,
+        dock_slots: u8,
         folder_page_slots: u8,
     },
     #[error("dock has {found} items, the grid allows {max} (P16)")]
@@ -222,6 +262,11 @@ pub struct Layout {
     dock: Arc<Vec<DockTile>>,
     pages: Vec<Arc<Page>>,
     read_only: Option<ReadOnly>,
+    /// As `Page::exact`, for the dock. Such a layout is read-only.
+    dock_exact: Option<Exact>,
+    /// The top-level entries decode does not know (G3). Such a layout is read-only.
+    top_exact: Option<Exact>,
+    form: TopForm,
 }
 
 impl Layout {
@@ -277,7 +322,16 @@ impl Layout {
             dock,
             pages,
             read_only: None,
+            dock_exact: None,
+            top_exact: None,
+            form: TopForm::List,
         })
+    }
+
+    /// `self` in another top-level form. Edits keep the form of the read.
+    pub(crate) fn with_form(mut self, form: TopForm) -> Self {
+        self.form = form;
+        self
     }
 
     /// Decode output. Limits are not enforced: device reality outranks our model of it.
@@ -286,13 +340,31 @@ impl Layout {
         dock: Arc<Vec<DockTile>>,
         pages: Vec<Arc<Page>>,
         read_only: Option<ReadOnly>,
+        dock_exact: Option<Exact>,
+        top_exact: Option<Exact>,
+        form: TopForm,
     ) -> Self {
         Self {
             grid,
             dock,
             pages,
             read_only,
+            dock_exact,
+            top_exact,
+            form,
         }
+    }
+
+    pub(crate) fn form(&self) -> &TopForm {
+        &self.form
+    }
+
+    pub(crate) fn dock_exact(&self) -> Option<&Exact> {
+        self.dock_exact.as_ref()
+    }
+
+    pub(crate) fn top_exact(&self) -> Option<&Exact> {
+        self.top_exact.as_ref()
     }
 
     pub fn grid(&self) -> &Arc<Grid> {
@@ -316,12 +388,13 @@ impl Layout {
     }
 }
 
-fn check_grid(g: &Grid) -> Result<(), LayoutError> {
+pub(crate) fn check_grid(g: &Grid) -> Result<(), LayoutError> {
     let cells = g.cells();
-    if g.cols == 0 || g.rows == 0 || g.folder_page_slots == 0 || cells > 32 {
+    if g.cols == 0 || g.rows == 0 || g.dock_slots == 0 || g.folder_page_slots == 0 || cells > 32 {
         return Err(LayoutError::BadGrid {
             cols: g.cols,
             rows: g.rows,
+            dock_slots: g.dock_slots,
             folder_page_slots: g.folder_page_slots,
         });
     }

@@ -5,7 +5,7 @@
 //! field says, so tidy does not use it.
 
 use plist::{Dictionary, Value};
-use tidy_core::{DecodeLimits, DeviceError, RawReply, Udid};
+use tidy_core::{DecodeLimits, DeviceError, RawMessage, Udid};
 
 use crate::scrub::detail;
 
@@ -70,7 +70,7 @@ impl LockdownRequest<'_> {
 
 /// The reply as a dictionary, with a lockdown `Error` turned into an error.
 pub(crate) fn reply(bytes: Vec<u8>) -> Result<Dictionary, DeviceError> {
-    let reply = RawReply::parse_with(bytes.into(), &LIMITS)
+    let reply = RawMessage::parse_with(bytes.into(), &LIMITS)
         .map_err(|_| DeviceError::Protocol("lockdown reply is not a usable plist"))?;
     let Value::Dictionary(d) = reply.value() else {
         return Err(DeviceError::Protocol("lockdown reply is not a dictionary"));

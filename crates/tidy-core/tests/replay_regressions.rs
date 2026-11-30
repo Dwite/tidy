@@ -65,7 +65,7 @@ fn reply(dock: Vec<Value>, pages: Vec<Vec<Value>>) -> RawReply {
     let mut lists = vec![Value::Array(dock)];
     lists.extend(pages.into_iter().map(Value::Array));
     let mut bytes = Vec::new();
-    Value::Array(lists).to_writer_xml(&mut bytes).unwrap();
+    Value::Array(lists).to_writer_binary(&mut bytes).unwrap();
     RawReply::parse(Bytes::from(bytes)).unwrap()
 }
 

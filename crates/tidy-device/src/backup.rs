@@ -153,11 +153,15 @@ mod tests {
         Udid::parse("00000000-0000000000000000").unwrap()
     }
 
+    /// A phone reply is a binary plist: `body` is written as one.
     fn reply(body: &str) -> RawReply {
         let doc = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
         );
-        RawReply::parse(Bytes::from(doc)).unwrap()
+        let value: plist::Value = plist::from_bytes(doc.as_bytes()).unwrap();
+        let mut bin = Vec::new();
+        value.to_writer_binary(&mut bin).unwrap();
+        RawReply::parse(Bytes::from(bin)).unwrap()
     }
 
     fn store(name: &str) -> (BackupStore, PathBuf) {
@@ -169,8 +173,9 @@ mod tests {
     #[test]
     fn saves_exact_bytes_and_loads_them_back() {
         let (s, root) = store("backup-exact");
-        // Fractional date and odd whitespace: a re-encode would change both.
-        let r = reply("<array>\n <date>2026-11-30T10:11:12.345678Z</date>\n</array>");
+        // Fractional date and odd whitespace: a re-encode would change both. The fraction (3/8 s)
+        // reads back on every platform.
+        let r = reply("<array>\n <date>2026-11-30T10:11:12.375Z</date>\n</array>");
         let at = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
         let path = s.save_icon_state(&udid(), &r, at).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), r.bytes().as_ref());

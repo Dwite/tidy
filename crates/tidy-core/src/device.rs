@@ -12,7 +12,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::id::BundleId;
-use crate::raw::RawReply;
+use crate::raw::{RawMessage, RawReply};
 
 /// A device UDID. Display and Debug show only the first and last 4 characters (nothing for a short one), so
 /// a log line or a panic message never carries the full value. [`Udid::as_str`] gives the full value.
@@ -89,15 +89,18 @@ pub struct DeviceInfo {
 
 /// The reply to the Installation Proxy `Lookup`. The device crate has checked that it is not an error,
 /// not empty and not partial (G7). Core decodes it.
+///
+/// A [`RawMessage`], not a [`RawReply`]: the form Installation Proxy replies in was never measured on a
+/// phone, so XML is read too (strict: no CDATA, no loose dates). It is never a layout.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RawInventory(RawReply);
+pub struct RawInventory(RawMessage);
 
 impl RawInventory {
-    pub fn new(reply: RawReply) -> Self {
+    pub fn new(reply: RawMessage) -> Self {
         Self(reply)
     }
 
-    pub fn reply(&self) -> &RawReply {
+    pub fn reply(&self) -> &RawMessage {
         &self.0
     }
 

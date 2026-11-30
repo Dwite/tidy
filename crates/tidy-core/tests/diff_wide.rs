@@ -21,7 +21,7 @@ fn page_of(order: &[usize]) -> RawReply {
     let page = Value::Array(order.iter().map(|&n| app(n)).collect());
     let mut bytes = Vec::new();
     Value::Array(vec![Value::Array(vec![]), page])
-        .to_writer_xml(&mut bytes)
+        .to_writer_binary(&mut bytes)
         .unwrap();
     RawReply::parse(Bytes::from(bytes)).unwrap()
 }

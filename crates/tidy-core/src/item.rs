@@ -209,7 +209,7 @@ impl Opaque {
 }
 
 /// A folder name (P36).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FolderName {
     /// No `displayName` key. `default_display_name` is a copy of `defaultDisplayName` for
     /// display. The folder's `rest` dictionary stays the source of truth for output.

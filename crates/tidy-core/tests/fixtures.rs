@@ -64,8 +64,9 @@ fn apps_in_dock_and_pages() {
 
 #[test]
 fn bytes_are_kept_exactly() {
-    let r = load("apps_dock_pages.xml");
-    assert_eq!(r.bytes(), &fixture_bytes("apps_dock_pages.xml"));
+    let bin = bytes::Bytes::from(common::xml_to_binary(&fixture_bytes("apps_dock_pages.xml")));
+    let r = tidy_core::RawReply::parse(bin.clone()).unwrap();
+    assert_eq!(r.bytes(), &bin);
 }
 
 #[test]
