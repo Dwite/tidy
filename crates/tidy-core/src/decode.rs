@@ -544,8 +544,19 @@ pub(crate) fn decode(
     if let Some(msg) = error_envelope(reply) {
         return Err(DecodeError::DeviceSaid(msg));
     }
+    decode_value(reply.value(), grid, prev, keys)
+}
+
+/// [`decode`] of a value that is known not to be an error envelope: the icon state of a payload
+/// tidy built, for the self-check before a send.
+pub(crate) fn decode_value(
+    root: &Value,
+    grid: Arc<Grid>,
+    prev: Option<&Layout>,
+    keys: &mut KeyAlloc,
+) -> Result<(Layout, Vec<DecodeNote>), DecodeError> {
     let mut notes = Vec::new();
-    let top = split_top_level(reply.value(), &mut notes);
+    let top = split_top_level(root, &mut notes);
     let mut cx = Cx {
         grid: &grid,
         notes,

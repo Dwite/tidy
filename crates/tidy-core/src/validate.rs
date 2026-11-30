@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use plist::Value;
+use plist::{Dictionary, Value};
 
 use crate::device::Udid;
 use crate::id::{Cell, DisplayId, FolderKey, ItemId, PageKey};
@@ -29,21 +29,62 @@ use crate::item::{
 use crate::layout::{Grid, GridSource, Layout, Page, Pins, ReadOnly};
 use crate::place::place_page;
 use crate::raw::{RawDict, RawReply};
+use crate::session::Session;
 use crate::untrusted::shown;
 use crate::wire::{IgnoredHidden, StateForm, WebItemRemoval, WireFlags};
 
-/// The read a plan was made from.
-#[derive(Clone, Copy, Debug)]
+/// The read a plan was made from: the bytes of one reply and their decode, bound together.
+///
+/// [`Source::of`] is the only constructor. It takes both from one [`Session`], which sets them
+/// together on every read, so a source can never pair a layout with another read's bytes. A
+/// locked page goes back out of these bytes (G3).
+#[derive(Clone, Copy)]
 pub struct Source<'a> {
-    pub udid: &'a Udid,
-    /// The bytes of the read. A locked page goes back out of these (G3).
-    pub reply: &'a RawReply,
-    /// The decode of `reply`.
-    pub layout: &'a Layout,
+    udid: &'a Udid,
+    reply: &'a RawReply,
+    layout: &'a Layout,
+}
+
+impl<'a> Source<'a> {
+    /// The last read of `session` (its base), from the phone `udid`.
+    pub fn of(udid: &'a Udid, session: &'a Session) -> Self {
+        Self {
+            udid,
+            reply: session.base_reply(),
+            layout: session.base(),
+        }
+    }
+
+    pub fn udid(&self) -> &'a Udid {
+        self.udid
+    }
+
+    /// The bytes of the read.
+    pub fn reply(&self) -> &'a RawReply {
+        self.reply
+    }
+
+    /// The decode of [`Source::reply`].
+    pub fn layout(&self) -> &'a Layout {
+        self.layout
+    }
+}
+
+/// Sizes only: a layout holds app names and ids (G17).
+impl fmt::Debug for Source<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Source {{ udid: {}, reply: {} bytes, pages: {} }}",
+            self.udid,
+            self.reply.bytes().len(),
+            self.layout.pages().len()
+        )
+    }
 }
 
 /// What a write is checked against (O§4).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct WriteContext<'a> {
     pub source: Source<'a>,
     /// Fresh, with placeholders (P3, P4).
@@ -51,6 +92,20 @@ pub struct WriteContext<'a> {
     /// The phone's grid now. Metrics may differ from the one the session decoded with.
     pub grid: &'a Grid,
     pub flags: &'a WireFlags,
+}
+
+impl fmt::Debug for WriteContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "WriteContext {{ source: {:?}, inventory: {} apps, grid: {}x{}, flags: {:?} }}",
+            self.source,
+            self.inventory.len(),
+            self.grid.cols,
+            self.grid.rows,
+            self.flags
+        )
+    }
 }
 
 /// A reason to refuse a write.
@@ -92,6 +147,27 @@ pub enum Violation {
     /// The page does not place on the fresh grid (P16).
     PageOverflow(PageKey),
     FolderPageOverflow(FolderKey),
+    /// The two placement rules tidy knows disagree for this page: first fit with back-fill
+    /// ([`place_page`]) and the order-preserving rule a read implies. Which one the phone uses is
+    /// inferred, not known `[inf]` (P16), so the page is refused instead of guessed.
+    PlacementUnknown(PageKey),
+    /// The id would be on the screen more times than the source read had it. SpringBoard keeps
+    /// one and drops the others, maybe the one on a locked page.
+    DuplicateId(DisplayId),
+    /// A locked page holds an item SpringBoard changes or drops when it is written back as read:
+    /// a folder with `iconType: folder` (P5), a nested folder, a widget in a folder, a
+    /// configured widget with no `uniqueIdentifier` (P12), an item with no id. Tidy cannot
+    /// change a locked page, so no write is possible (G3).
+    LockedPageUnsendable(PageKey),
+    /// An item tidy does not model (opaque) is missing, changed, or not on its page and cell of
+    /// the source read. It must stay byte for byte where it was.
+    OpaqueMoved(ItemId),
+    /// An app new to the screen is not in the form the App Library gives for it (P9).
+    LibraryIconMismatch(DisplayId),
+    /// `IgnoredHidden::Exclude` would leave hidden apps off the screen and out of `ignored`.
+    /// Whether SpringBoard then puts them on a page is not known (C1, OQ5), so the write is
+    /// refused: every installed app must be on the screen or in `ignored`.
+    HiddenAppsUnlisted(usize),
 }
 
 fn item_text(id: &ItemId, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -152,6 +228,33 @@ impl fmt::Display for Violation {
             Self::FolderPageOverflow(k) => {
                 write!(f, "folder #{} has a page over capacity", k.get())
             }
+            Self::PlacementUnknown(k) => write!(
+                f,
+                "page #{}: tidy cannot tell where the phone puts its tiles (P16)",
+                k.get()
+            ),
+            Self::DuplicateId(id) => {
+                write!(f, "{} would be on the screen twice", shown(id.as_str()))
+            }
+            Self::LockedPageUnsendable(k) => write!(
+                f,
+                "locked page #{} holds an item a write would change or drop (G3)",
+                k.get()
+            ),
+            Self::OpaqueMoved(id) => {
+                f.write_str("unmodeled item ")?;
+                item_text(id, f)?;
+                f.write_str(" must stay where it is")
+            }
+            Self::HiddenAppsUnlisted(n) => write!(
+                f,
+                "{n} hidden app(s) would be neither on the screen nor in `ignored` (C1)"
+            ),
+            Self::LibraryIconMismatch(id) => write!(
+                f,
+                "app {} is not in its App Library form (P9)",
+                shown(id.as_str())
+            ),
         }
     }
 }
@@ -245,8 +348,20 @@ impl fmt::Debug for Warning {
     }
 }
 
+/// What a write must keep exactly as the source read had it. Built once per [`Validator`].
+#[derive(Default)]
+pub(crate) struct SourceFixed {
+    /// The raw items of each locked page, as the source sent them (G3).
+    pub(crate) locked: HashMap<PageKey, Vec<Value>>,
+    /// Each opaque item of an unlocked page, by page and anchor cell.
+    pub(crate) opaque: HashMap<(PageKey, Cell), RawDict>,
+    /// How many times each id is an item of the source read (dock, pages, folders, bare
+    /// strings). A write may repeat an id only as often as the read did.
+    pub(crate) item_counts: HashMap<String, usize>,
+}
+
 /// A layout that passed [`validate`]. Private constructor: only `validate` makes one.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Validated {
     target: Layout,
     udid: Udid,
@@ -260,8 +375,27 @@ pub struct Validated {
     pub(crate) new_apps: HashSet<ItemId>,
     /// Web items the target leaves off the screen, allowed by `WebItemRemoval::IgnoredList`.
     pub(crate) removed_web: Vec<DisplayId>,
-    /// The raw items of each locked page, as the source sent them (G3).
-    pub(crate) locked: HashMap<PageKey, Vec<Value>>,
+    /// What the write must keep from the source read.
+    pub(crate) fixed: Arc<SourceFixed>,
+}
+
+/// Counts only: the layout holds app names and ids (G17).
+impl fmt::Debug for Validated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Validated {{ udid: {}, pages: {}, dock: {}, on_screen: {}, new_apps: {}, \
+             warnings: {}, inventory: {:?}, flags: {:?} }}",
+            self.udid,
+            self.target.pages().len(),
+            self.target.dock().len(),
+            self.on_screen.len(),
+            self.new_apps.len(),
+            self.warnings.len(),
+            self.inventory,
+            self.flags
+        )
+    }
 }
 
 impl Validated {
@@ -392,63 +526,142 @@ fn raw_apps(items: &[Value], out: &mut Vec<DisplayId>) {
     }
 }
 
+fn str_at<'a>(d: &'a Dictionary, key: &str) -> Option<&'a str> {
+    d.get(key).and_then(Value::as_string)
+}
+
+fn is_raw_folder(d: &Dictionary) -> bool {
+    str_at(d, "listType") == Some("folder") || str_at(d, "iconType") == Some("folder")
+}
+
+fn is_raw_widget(d: &Dictionary) -> bool {
+    d.contains_key("elementType")
+        || str_at(d, "iconType") == Some("custom")
+        || d.get("elements").is_some_and(|e| e.as_array().is_some())
+}
+
+/// The id SpringBoard knows an item by: a bare string is its own id, a dictionary has its
+/// `displayIdentifier`, else its `bundleIdentifier`. A folder has none.
+pub(crate) fn raw_item_id(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s),
+        Value::Dictionary(d) if !is_raw_folder(d) => {
+            str_at(d, "displayIdentifier").or_else(|| str_at(d, "bundleIdentifier"))
+        }
+        _ => None,
+    }
+}
+
+/// Count the item ids of a dock, page or folder list, folder children included.
+pub(crate) fn count_item_ids(items: &[Value], out: &mut HashMap<String, usize>) {
+    let mut work: Vec<&Value> = items.iter().collect();
+    while let Some(v) = work.pop() {
+        if let Value::Dictionary(d) = v
+            && is_raw_folder(d)
+        {
+            if let Some(Value::Array(pages)) = d.get("iconLists") {
+                for p in pages.iter().filter_map(Value::as_array) {
+                    work.extend(p);
+                }
+            }
+            continue;
+        }
+        if let Some(id) = raw_item_id(v) {
+            *out.entry(id.to_owned()).or_default() += 1;
+        }
+    }
+}
+
+/// Whether SpringBoard changes or drops one of these raw items when they are written back as
+/// read. Mirrors what the fake SpringBoard does with them; the items stay as they are, so the
+/// only safe answer to a hazard is no write.
+fn raw_hazard(items: &[Value], in_folder: bool, folder_slots: usize) -> bool {
+    items.iter().any(|v| {
+        let Value::Dictionary(d) = v else {
+            return !matches!(v, Value::String(s) if !s.is_empty());
+        };
+        if is_raw_folder(d) {
+            if in_folder || str_at(d, "iconType") == Some("folder") {
+                return true;
+            }
+            let Some(Value::Array(pages)) = d.get("iconLists") else {
+                return true;
+            };
+            let mut any = false;
+            for p in pages {
+                let Some(icons) = p.as_array() else {
+                    return true;
+                };
+                if icons.len() > folder_slots || raw_hazard(icons, true, folder_slots) {
+                    return true;
+                }
+                any |= !icons.is_empty();
+            }
+            return !any;
+        }
+        if is_raw_widget(d) {
+            let single = !d.contains_key("elements");
+            let unconfigured = d.contains_key("uniqueIdentifier")
+                || !d.contains_key("userSelectedElementIdentifier");
+            return in_folder || (single && !unconfigured);
+        }
+        raw_item_id(v).is_none()
+    })
+}
+
+/// The cells of a page under the rule a read implies: pinned tiles first, then each other tile,
+/// in `order`, at the first free spot at or after the one before it. A pin moves that point
+/// forward. `None` when a tile has no footprint, two pins overlap or a tile finds no spot.
+///
+/// This is the rule of the fake SpringBoard, and a read lists tiles in screen order, which fits
+/// it. A phone has not confirmed it `[inf]`.
+pub(crate) fn phone_cells(
+    grid: &Grid,
+    tiles: &[Tile],
+    pins: &Pins,
+    order: &[usize],
+) -> Option<Vec<Cell>> {
+    let fp = grid.footprints();
+    let total = fp.cells();
+    let mut occupied = 0u32;
+    let mut cells: Vec<Option<Cell>> = vec![None; tiles.len()];
+    for &i in order {
+        if let Some(cell) = pins.get(&tiles[i].id()) {
+            let m = fp.mask(tiles[i].shape()?, cell)?;
+            if occupied & m != 0 {
+                return None;
+            }
+            occupied |= m;
+            cells[i] = Some(cell);
+        }
+    }
+    let mut cursor = 0u8;
+    for &i in order {
+        if let Some(cell) = cells[i] {
+            cursor = cursor.max(cell.get());
+            continue;
+        }
+        let shape = tiles[i].shape()?;
+        let (c, m) = (cursor..total).find_map(|c| {
+            let m = fp.mask(shape, Cell::new(c)?)?;
+            (occupied & m == 0).then_some((c, m))
+        })?;
+        occupied |= m;
+        cursor = c;
+        cells[i] = Cell::new(c);
+    }
+    cells.into_iter().collect()
+}
+
 /// The order the tiles of a page go out in: by cell for a page with pins (P19), else as they
-/// are. Without pins the payload does not follow [`place_page`]: it can put a later icon in a
-/// hole before an earlier widget, and a read lists tiles in screen order.
+/// are. Validation makes sure [`place_page`] and [`phone_cells`] agree on the cells.
 pub(crate) fn page_order(
     grid: &Grid,
     tiles: &[Tile],
     pins: &Pins,
 ) -> Result<Vec<usize>, crate::place::PlaceError> {
     let cells = place_page(grid, tiles, pins)?;
-    let mut order: Vec<usize> = (0..tiles.len()).collect();
-    if !pins.is_empty() {
-        order.sort_by_key(|&i| cells[i]);
-    }
-    Ok(order)
-}
-
-/// Whether SpringBoard can lay the page out when the tiles arrive in `order`, if it keeps the
-/// order of the list: each unpinned tile takes the first free spot at or after the one before it,
-/// and a pin moves that point forward. [`place_page`] lets a later icon fill a hole an earlier
-/// widget skipped, so a page can place there and still not flow. A write that does not flow
-/// spills tiles to another page, so validation refuses it `[inf]` (P16). Pins are placed first.
-fn flows(grid: &Grid, tiles: &[Tile], pins: &Pins, order: &[usize]) -> bool {
-    let fp = grid.footprints();
-    let total = fp.cells();
-    let mut occupied = 0u32;
-    for &i in order {
-        let (Some(shape), Some(&(_, cell))) = (
-            tiles[i].shape(),
-            pins.iter().find(|(id, _)| *id == tiles[i].id()),
-        ) else {
-            continue;
-        };
-        match fp.mask(shape, cell) {
-            Some(m) if occupied & m == 0 => occupied |= m,
-            _ => return false,
-        }
-    }
-    let mut cursor = 0u8;
-    for &i in order {
-        if let Some(cell) = pins.get(&tiles[i].id()) {
-            cursor = cursor.max(cell.get());
-            continue;
-        }
-        let Some(shape) = tiles[i].shape() else {
-            return false;
-        };
-        let spot = (cursor..total).find_map(|c| {
-            let m = fp.mask(shape, Cell::new(c)?)?;
-            (occupied & m == 0).then_some((c, m))
-        });
-        let Some((c, m)) = spot else {
-            return false;
-        };
-        occupied |= m;
-        cursor = c;
-    }
-    true
+    Ok(sorted_order(&cells, pins))
 }
 
 // ---- per-page facts -------------------------------------------------------------------------
@@ -463,6 +676,10 @@ struct Facts {
     web: Vec<ItemId>,
     stacks: Vec<ItemId>,
     pinned: bool,
+    /// Item ids of the page, for the duplicate check.
+    ids: Vec<String>,
+    /// Source opaque items this page keeps in place, by cell.
+    opaque_kept: Vec<Cell>,
 }
 
 /// Validates layouts against one [`WriteContext`]. Keeps per-page results between calls.
@@ -471,7 +688,9 @@ pub struct Validator<'a> {
     source_ids: HashSet<ItemId>,
     source_web: Vec<ItemId>,
     source_ok: bool,
-    locked: HashMap<PageKey, Vec<Value>>,
+    fixed: Arc<SourceFixed>,
+    /// Locked pages of the source that cannot go back out as read.
+    unsendable: Vec<PageKey>,
     /// Page pointer to the page (kept alive, so the address is not reused) and its facts.
     cache: HashMap<usize, (Arc<Page>, Arc<Facts>)>,
 }
@@ -507,12 +726,39 @@ impl<'a> Validator<'a> {
             }
         }
         let (locked, source_ok) = locked_raw(cx.source.reply, src);
+        let slots = usize::from(cx.grid.folder_page_slots);
+        let mut unsendable: Vec<PageKey> = locked
+            .iter()
+            .filter(|(_, items)| raw_hazard(items, false, slots))
+            .map(|(k, _)| *k)
+            .collect();
+        unsendable.sort_unstable();
+        let mut item_counts = HashMap::new();
+        for list in source_lists(cx.source.reply) {
+            count_item_ids(list, &mut item_counts);
+        }
+        let mut opaque = HashMap::new();
+        for p in src.pages().iter().filter(|p| p.lock().is_none()) {
+            let Ok(cells) = place_page(src.grid(), p.tiles(), p.pins()) else {
+                continue;
+            };
+            for (t, cell) in p.tiles().iter().zip(cells) {
+                if let Tile::Opaque(o) = t {
+                    opaque.insert((p.key(), cell), o.raw().clone());
+                }
+            }
+        }
         Self {
             cx,
             source_ids,
             source_web,
             source_ok,
-            locked,
+            fixed: Arc::new(SourceFixed {
+                locked,
+                opaque,
+                item_counts,
+            }),
+            unsendable,
             cache: HashMap::new(),
         }
     }
@@ -547,9 +793,12 @@ impl<'a> Validator<'a> {
             agg.add(f);
         }
         out.extend(all.iter().flat_map(|f| f.violations.iter().cloned()));
+        self.check_duplicates(&agg, &mut out);
+        self.check_opaque_kept(target, &all, &mut out);
         let removed_web = self.check_web_items(&agg, &mut out);
         self.check_pins(&agg, &mut out);
         self.check_list_form(&agg, &removed_web, &mut out);
+        self.check_hidden(&agg, &mut out);
         if !out.is_empty() {
             return Err(Rejection(out));
         }
@@ -595,6 +844,59 @@ impl<'a> Validator<'a> {
             }
         }
         out.extend(bad.into_iter().map(Violation::PageLocked));
+        out.extend(
+            self.unsendable
+                .iter()
+                .copied()
+                .map(Violation::LockedPageUnsendable),
+        );
+    }
+
+    /// An id may be an item more than once only as often as the source read had it.
+    fn check_duplicates(&self, agg: &Aggregate, out: &mut Vec<Violation>) {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for id in &agg.ids {
+            *counts.entry(id.as_str()).or_default() += 1;
+        }
+        let mut dup: Vec<&str> = counts
+            .into_iter()
+            .filter(|(id, n)| *n > 1 && *n > self.fixed.item_counts.get(*id).copied().unwrap_or(0))
+            .map(|(id, _)| id)
+            .collect();
+        dup.sort_unstable();
+        out.extend(
+            dup.into_iter()
+                .filter_map(|id| DisplayId::parse(id).ok())
+                .map(Violation::DuplicateId),
+        );
+    }
+
+    /// Every opaque item of the source is on the page of the same key, at the same cell, as
+    /// read. A page that keeps one notes its cell in its facts.
+    fn check_opaque_kept(&self, target: &Layout, all: &[Arc<Facts>], out: &mut Vec<Violation>) {
+        let kept: HashSet<(PageKey, Cell)> = target
+            .pages()
+            .iter()
+            .zip(all)
+            .flat_map(|(p, f)| f.opaque_kept.iter().map(move |c| (p.key(), *c)))
+            .collect();
+        let mut lost: Vec<ItemId> = self
+            .fixed
+            .opaque
+            .iter()
+            .filter(|(at, _)| !kept.contains(at))
+            .map(|(_, raw)| {
+                crate::item::widget_display_id(raw)
+                    .map_or_else(|| crate::item::anon_id(raw), ItemId::Display)
+            })
+            .collect();
+        lost.sort_by_key(|id| format!("{id:?}"));
+        for id in lost {
+            let v = Violation::OpaqueMoved(id);
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
     }
 
     fn page_facts(&mut self, page: &Arc<Page>) -> Arc<Facts> {
@@ -616,11 +918,17 @@ impl<'a> Validator<'a> {
             walk_tile(t, &mut |n| self.node(n, &mut f));
         }
         if page.lock().is_some() {
-            // A locked page is not placed or pinned. Its apps come from the raw items, because
-            // the model dropped part of it.
-            if let Some(raw) = self.locked.get(&page.key()) {
+            // A locked page is not placed or pinned. Its apps and ids come from the raw items,
+            // because the model dropped part of it.
+            if let Some(raw) = self.fixed.locked.get(&page.key()) {
                 f.apps.clear();
                 raw_apps(raw, &mut f.apps);
+                f.ids.clear();
+                let mut counts = HashMap::new();
+                count_item_ids(raw, &mut counts);
+                for (id, n) in counts {
+                    f.ids.extend(std::iter::repeat_n(id, n));
+                }
             }
             return f;
         }
@@ -636,10 +944,27 @@ impl<'a> Validator<'a> {
             }
         }
         f.pinned = !page.pins().is_empty();
-        let fits = page_order(grid, page.tiles(), page.pins())
-            .is_ok_and(|order| flows(grid, page.tiles(), page.pins(), &order));
-        if !fits {
+        let Ok(cells) = place_page(grid, page.tiles(), page.pins()) else {
             f.violations.push(Violation::PageOverflow(page.key()));
+            return f;
+        };
+        let order = sorted_order(&cells, page.pins());
+        match phone_cells(grid, page.tiles(), page.pins(), &order) {
+            None => f.violations.push(Violation::PageOverflow(page.key())),
+            Some(phone) if phone != cells => {
+                f.violations.push(Violation::PlacementUnknown(page.key()));
+            }
+            Some(_) => {}
+        }
+        for (t, cell) in page.tiles().iter().zip(&cells) {
+            if let Tile::Opaque(o) = t {
+                let at = (page.key(), *cell);
+                if self.fixed.opaque.get(&at).is_some_and(|r| r == o.raw()) {
+                    f.opaque_kept.push(*cell);
+                } else {
+                    f.violations.push(Violation::OpaqueMoved(o.id().clone()));
+                }
+            }
         }
         f
     }
@@ -656,12 +981,24 @@ impl<'a> Validator<'a> {
         match n {
             Node::Icon(i) => self.icon(i, f),
             Node::Folder(fo) => {
+                // A folder has no id of its own on the wire.
                 let max = usize::from(self.cx.grid.folder_page_slots);
                 if fo.pages().iter().any(|p| p.len() > max) {
                     f.violations.push(Violation::FolderPageOverflow(fo.key()));
                 }
             }
             Node::Other(t) => {
+                let raw = match t {
+                    Tile::Widget(w) => Some(w.raw()),
+                    Tile::Opaque(o) => Some(o.raw()),
+                    _ => None,
+                };
+                if let Some(id) = raw.and_then(|r| {
+                    r.get_str("displayIdentifier")
+                        .or_else(|| r.get_str("bundleIdentifier"))
+                }) {
+                    f.ids.push(id.to_owned());
+                }
                 if !self.source_ids.contains(&t.id()) {
                     f.violations.push(Violation::WidgetCreated(t.id()));
                 }
@@ -682,6 +1019,13 @@ impl<'a> Validator<'a> {
 
     fn icon(&self, i: &Icon, f: &mut Facts) {
         let new = !self.source_ids.contains(&i.id);
+        if let Some(id) = i
+            .raw
+            .get_str("displayIdentifier")
+            .or_else(|| i.raw.get_str("bundleIdentifier"))
+        {
+            f.ids.push(id.to_owned());
+        }
         match &i.kind {
             IconKind::App { .. } | IconKind::Offloaded => {
                 let Some(id) = app_id(i) else { return };
@@ -691,6 +1035,11 @@ impl<'a> Validator<'a> {
                         Some(a) if a.is_home_eligible() => {
                             if a.is_helper_like() {
                                 f.violations.push(Violation::HelperPlaced(id.clone()));
+                            }
+                            let form = self.cx.inventory.library_raw(id.as_str());
+                            if form.as_ref() != Some(&i.raw) {
+                                f.violations
+                                    .push(Violation::LibraryIconMismatch(id.clone()));
                             }
                         }
                         _ => f.violations.push(Violation::NotInstalled(id.clone())),
@@ -759,6 +1108,25 @@ impl<'a> Validator<'a> {
         }
     }
 
+    /// With `IgnoredHidden::Exclude`, a hidden app off the screen would be in neither list.
+    fn check_hidden(&self, agg: &Aggregate, out: &mut Vec<Violation>) {
+        if self.cx.flags.ignored_hidden == IgnoredHidden::Include
+            || self.cx.flags.state_form == StateForm::List
+        {
+            return;
+        }
+        let on_screen: HashSet<&str> = agg.apps.iter().map(DisplayId::as_str).collect();
+        let unlisted = self
+            .cx
+            .inventory
+            .home_eligible(true)
+            .filter(|a| a.hidden && !on_screen.contains(a.bundle.as_str()))
+            .count();
+        if unlisted > 0 {
+            out.push(Violation::HiddenAppsUnlisted(unlisted));
+        }
+    }
+
     fn finish(&self, target: &Layout, agg: Aggregate, removed_web: Vec<DisplayId>) -> Validated {
         let inv = self.cx.inventory;
         let unconfirmed = agg
@@ -809,9 +1177,36 @@ impl<'a> Validator<'a> {
                 .collect(),
             new_apps: agg.new_apps.into_iter().collect(),
             removed_web,
-            locked: self.locked.clone(),
+            fixed: self.fixed.clone(),
         }
     }
+}
+
+/// The dock list and every page list of a reply, empty pages included.
+fn source_lists(reply: &RawReply) -> Vec<&[Value]> {
+    let (dock, lists): (Option<&Value>, &[Value]) = match reply.value() {
+        Value::Array(a) => (a.first(), a.get(1..).unwrap_or_default()),
+        Value::Dictionary(d) => (
+            d.get("buttonBar"),
+            d.get("iconLists")
+                .and_then(Value::as_array)
+                .map_or(&[], Vec::as_slice),
+        ),
+        _ => (None, &[]),
+    };
+    dock.into_iter()
+        .chain(lists)
+        .filter_map(|v| v.as_array().map(Vec::as_slice))
+        .collect()
+}
+
+/// Tile indexes in cell order. Without pins that is the tile order.
+fn sorted_order(cells: &[Cell], pins: &Pins) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..cells.len()).collect();
+    if !pins.is_empty() {
+        order.sort_by_key(|&i| cells[i]);
+    }
+    order
 }
 
 /// The raw items of each locked page of the source, and whether the reply matches the layout.
@@ -834,6 +1229,7 @@ fn locked_raw(reply: &RawReply, src: &Layout) -> (HashMap<PageKey, Vec<Value>>, 
 /// The union of the facts of the dock and all pages.
 #[derive(Default)]
 struct Aggregate {
+    ids: Vec<String>,
     apps: Vec<DisplayId>,
     new_apps: Vec<ItemId>,
     web: HashSet<ItemId>,
@@ -843,6 +1239,7 @@ struct Aggregate {
 
 impl Aggregate {
     fn add(&mut self, f: &Facts) {
+        self.ids.extend(f.ids.iter().cloned());
         self.apps.extend(f.apps.iter().cloned());
         self.new_apps.extend(f.new_apps.iter().cloned());
         self.web.extend(f.web.iter().cloned());
@@ -906,14 +1303,17 @@ mod tests {
              <key>LookupResult</key><dict>{entries}</dict></dict>"
         )))
         .unwrap();
-        decode_inventory(&RawInventory::new(raw), &HelperList::default()).unwrap()
+        decode_inventory(
+            &RawInventory::new(raw.clone(), &raw).unwrap(),
+            &HelperList::default(),
+        )
+        .unwrap()
     }
 
     const HIDDEN: &str = "<key>SBAppTags</key><array><string>hidden</string></array>";
 
     struct Fixture {
         udid: Udid,
-        reply: RawReply,
         session: Session,
         inv: Inventory,
         grid: Grid,
@@ -921,11 +1321,10 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(reply: RawReply, inv: Inventory) -> Self {
-            let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+        fn new(reply: &RawReply, inv: Inventory) -> Self {
+            let session = Session::read(reply, Arc::new(Grid::default())).unwrap().0;
             Self {
                 udid: Udid::parse("00000000-0000000000000000").unwrap(),
-                reply,
                 session,
                 inv,
                 grid: Grid::default(),
@@ -937,11 +1336,7 @@ mod tests {
             validate(
                 target,
                 &WriteContext {
-                    source: Source {
-                        udid: &self.udid,
-                        reply: &self.reply,
-                        layout: self.session.base(),
-                    },
+                    source: Source::of(&self.udid, &self.session),
                     inventory: &self.inv,
                     grid: &self.grid,
                     flags: &self.flags,
@@ -952,7 +1347,7 @@ mod tests {
 
     fn basic() -> Fixture {
         Fixture::new(
-            state(&["d.one"], &[&["a.one", "a.two", "a.three"]]),
+            &state(&["d.one"], &[&["a.one", "a.two", "a.three"]]),
             inventory(&[
                 ("d.one", ""),
                 ("a.one", ""),
@@ -1058,14 +1453,18 @@ mod tests {
     }
 
     #[test]
+    fn excluding_hidden_apps_from_ignored_is_refused() {
+        let mut fx = basic();
+        fx.flags.ignored_hidden = IgnoredHidden::Exclude;
+        let r = fx.check(fx.session.base()).unwrap_err();
+        assert_eq!(r.violations(), [Violation::HiddenAppsUnlisted(1)]);
+    }
+
+    #[test]
     fn a_cached_validator_gives_the_same_answer() {
         let fx = basic();
         let cx = WriteContext {
-            source: Source {
-                udid: &fx.udid,
-                reply: &fx.reply,
-                layout: fx.session.base(),
-            },
+            source: Source::of(&fx.udid, &fx.session),
             inventory: &fx.inv,
             grid: &fx.grid,
             flags: &fx.flags,

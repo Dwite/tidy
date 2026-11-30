@@ -16,7 +16,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(reply) = RawReply::parse_with(Bytes::copy_from_slice(data), &limits) else {
         return;
     };
-    let raw = RawInventory::new(reply);
+    let Ok(raw) = RawInventory::new(reply.clone(), &reply) else {
+        return;
+    };
     let helpers = HelperList::default();
     let first = decode_inventory(&raw, &helpers);
     if let Ok(inv) = &first {

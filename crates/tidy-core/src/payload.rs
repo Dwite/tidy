@@ -9,11 +9,18 @@
 //! 3. `ignored` is every eligible app that is not on the screen (P2, P3).
 //! 4. Check that `ignored` and the apps on the screen do not overlap.
 //! 5. Pins: page ids and `listMetadata` (spec §5.1).
-//! 6. Whole-second dates, XML, frame, hash.
+//! 6. Whole-second `iconModDate` on modeled icons only (see [`DatePrecision`]), the write
+//!    limits, XML, frame, hash.
+//! 7. The self-check: the framed bytes are parsed and decoded back with core's own decoder and
+//!    compared with the target (see `selfcheck`). Any difference refuses the payload.
 //!
-//! A locked page goes out as the source sent it, item by item (G3).
+//! A locked page goes out as the source sent it, item by item (G3). An opaque item, an unknown
+//! icon and every key of a locked page keep their dates exactly.
+//!
+//! [`WirePayload`] has no other constructor, so every payload that exists passed the self-check.
 
 use std::collections::HashSet;
+use std::fmt;
 
 use bytes::Bytes;
 use plist::{Dictionary, Integer, Value};
@@ -26,7 +33,8 @@ use crate::layout::Page;
 use crate::raw::RawDict;
 use crate::validate::{Validated, page_order};
 use crate::wire::{
-    DatePrecision, FrameError, IgnoredHidden, StateForm, frame_set_icon_state, normalize_dates,
+    DatePrecision, FrameError, IgnoredHidden, StateForm, WriteLimits, frame_within,
+    whole_second_date,
 };
 
 /// An uppercase UUID: the id of one page in `listUniqueIdentifiers` (spec §5.1).
@@ -93,10 +101,58 @@ pub enum PayloadError {
     LockedPageMissing,
     #[error(transparent)]
     Frame(#[from] FrameError),
+    /// The bytes, decoded back, are not the target. Nothing was sent.
+    #[error("self-check failed: {0}")]
+    SelfCheck(#[from] SelfCheckError),
+}
+
+/// What the self-check found. Fixed text, no ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SelfCheckError {
+    /// The frame length or the request around the icon state is wrong.
+    #[error("the request frame is malformed")]
+    Frame,
+    /// The bytes do not parse within the write limits.
+    #[error("the request does not parse within the write limits")]
+    Unparseable,
+    /// The icon state has a key or a form the flags do not call for.
+    #[error("the icon state has the wrong shape")]
+    Shape,
+    /// The icon state decodes as view-only.
+    #[error("the icon state decodes as view-only")]
+    ReadOnly,
+    #[error("the dock decodes to something else")]
+    Dock,
+    #[error("the page count differs, or a page is empty")]
+    PageCount,
+    #[error("page #{} decodes to other items or cells", .0.get())]
+    Page(PageKey),
+    #[error("locked page #{} is not as read", .0.get())]
+    LockedPage(PageKey),
+    /// An opaque item of the source is missing, changed or moved.
+    #[error("an unmodeled item is not as read, or not in place")]
+    Opaque,
+    #[error("the pins of page #{} differ", .0.get())]
+    Pins(PageKey),
+    /// The ids on the wire are not the ids the target implies.
+    #[error("the ids on the wire differ from the target")]
+    WireIds,
+    /// An id is an item more often than the source read had it.
+    #[error("an id is on the screen more often than read")]
+    Duplicate,
+    /// An installed app is neither on the screen nor in `ignored`.
+    #[error("an installed app is neither on the screen nor in `ignored`")]
+    Uncovered,
+    /// `ignored` names an app on the screen, a duplicate, or an id it should not.
+    #[error("`ignored` is wrong")]
+    Ignored,
 }
 
 /// The bytes of one `setIconState`, and what the readback needs to know about them.
-#[derive(Clone, Debug)]
+///
+/// Only [`build_payload`] makes one, and only after the self-check passed.
+#[derive(Clone)]
 pub struct WirePayload {
     state: Value,
     framed: Bytes,
@@ -136,6 +192,25 @@ impl WirePayload {
     /// The page ids sent, one per page, or empty when no page has a pin.
     pub fn page_uuids(&self) -> &[PageUuid] {
         &self.page_uuids
+    }
+}
+
+/// Sizes and a hash prefix only: the state holds app names and ids (G17).
+impl fmt::Debug for WirePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "WirePayload {{ bytes: {}, hash: {:02x}{:02x}{:02x}{:02x}…, ignored: {}, \
+             pages with ids: {}, inventory: {:?} }}",
+            self.framed.len(),
+            self.hash[0],
+            self.hash[1],
+            self.hash[2],
+            self.hash[3],
+            self.ignored.len(),
+            self.page_uuids.len(),
+            self.inventory
+        )
     }
 }
 
@@ -197,11 +272,9 @@ pub fn build_payload(
         }
     };
 
-    let mut state = state;
-    if v.flags().date_precision == DatePrecision::Seconds {
-        normalize_dates(&mut state);
-    }
-    let framed = frame_set_icon_state(&state, v.flags().plist_format)?;
+    let limits = WriteLimits::default();
+    let framed = frame_within(&state, v.flags().plist_format, &limits)?;
+    crate::selfcheck::check(&framed, &limits, v, inv, &page_uuids)?;
     let hash = Sha256::digest(&framed).into();
     Ok(WirePayload {
         state,
@@ -305,6 +378,24 @@ fn dict_value(raw: &RawDict) -> Value {
     Value::Dictionary(raw.as_dictionary().clone())
 }
 
+/// The dictionary an icon goes out as: its raw dictionary, with `iconModDate` cut to a whole
+/// second when `precision` says so and tidy models the icon. Nothing else of an item changes, and
+/// an unknown icon never changes.
+pub(crate) fn wire_icon(i: &Icon, precision: DatePrecision) -> Dictionary {
+    let mut d = i.raw.as_dictionary().clone();
+    let owned = matches!(
+        i.kind,
+        IconKind::App { .. } | IconKind::Offloaded | IconKind::WebClip | IconKind::WebApp { .. }
+    );
+    if owned
+        && precision == DatePrecision::Seconds
+        && let Some(Value::Date(date)) = d.get_mut("iconModDate")
+    {
+        *date = whole_second_date(*date);
+    }
+    d
+}
+
 impl Encoder<'_> {
     fn dock_tile(&self, t: &DockTile) -> Result<Value, PayloadError> {
         match t {
@@ -317,7 +408,7 @@ impl Encoder<'_> {
         match t {
             Tile::Icon(i) => self.icon(i),
             Tile::Folder(f) => self.folder(f),
-            Tile::Widget(w) => Ok(widget(w)),
+            Tile::Widget(w) => Ok(Value::Dictionary(wire_widget(w))),
             Tile::Opaque(o) => Ok(dict_value(o.raw())),
         }
     }
@@ -328,6 +419,7 @@ impl Encoder<'_> {
         if p.lock().is_some() {
             return self
                 .v
+                .fixed
                 .locked
                 .get(&p.key())
                 .cloned()
@@ -341,20 +433,24 @@ impl Encoder<'_> {
             .collect()
     }
 
-    /// An icon as the phone sent it, unless it comes from the App Library: then it is made from
-    /// the inventory (P9).
+    /// An icon as the phone sent it (see [`wire_icon`]). An app from the App Library is already
+    /// in the form the inventory gives (P9): validation checks that.
     fn icon(&self, i: &Icon) -> Result<Value, PayloadError> {
         if self.v.new_apps.contains(&i.id)
             && matches!(i.kind, IconKind::App { .. } | IconKind::Offloaded)
         {
-            let id = match &i.id {
-                ItemId::Display(d) => d.as_str(),
-                _ => return Ok(dict_value(&i.raw)),
+            let form = match &i.id {
+                ItemId::Display(d) => self.inv.library_raw(d.as_str()),
+                _ => None,
             };
-            let raw = self.inv.library_raw(id).ok_or(PayloadError::NotInstalled)?;
-            return Ok(dict_value(&raw));
+            if form.as_ref() != Some(&i.raw) {
+                return Err(PayloadError::NotInstalled);
+            }
         }
-        Ok(dict_value(&i.raw))
+        Ok(Value::Dictionary(wire_icon(
+            i,
+            self.v.flags().date_precision,
+        )))
     }
 
     /// Rebuild a folder dictionary in the order of the read (P5). `iconType` goes, `listType` is
@@ -425,7 +521,7 @@ impl Encoder<'_> {
 
 /// A widget as read. A configured single widget with no `uniqueIdentifier` gets one equal to its
 /// `userSelectedElementIdentifier`, or SpringBoard invents a new id (P12).
-fn widget(w: &Widget) -> Value {
+pub(crate) fn wire_widget(w: &Widget) -> Dictionary {
     let mut d = w.raw().as_dictionary().clone();
     if let WidgetBody::Single {
         unique: None,
@@ -435,7 +531,7 @@ fn widget(w: &Widget) -> Value {
     {
         d.insert("uniqueIdentifier".to_owned(), Value::String(s.to_string()));
     }
-    Value::Dictionary(d)
+    d
 }
 
 #[cfg(test)]
@@ -486,16 +582,17 @@ mod tests {
             <key>today</key><dict/></dict>",
         );
         let grid = Arc::new(Grid::default());
-        let good_layout = Session::read(&good, grid.clone()).unwrap().0.base().clone();
+        let good_session = Session::read(&good, grid.clone()).unwrap().0;
+        let good_layout = good_session.base().clone();
         let view_only = Session::read(&unknown, grid).unwrap().0.base().clone();
         assert!(view_only.read_only().is_some());
 
+        let lookup = doc("<dict><key>Status</key><string>Complete</string>\
+            <key>LookupResult</key><dict><key>x.a</key><dict>\
+            <key>CFBundleIdentifier</key><string>x.a</string>\
+            <key>ApplicationType</key><string>User</string></dict></dict></dict>");
         let inv = decode_inventory(
-            &RawInventory::new(doc(
-                "<dict><key>LookupResult</key><dict><key>x.a</key><dict>\
-                <key>CFBundleIdentifier</key><string>x.a</string>\
-                <key>ApplicationType</key><string>User</string></dict></dict></dict>",
-            )),
+            &RawInventory::new(lookup.clone(), &lookup).unwrap(),
             &HelperList::default(),
         )
         .unwrap();
@@ -503,11 +600,7 @@ mod tests {
         let v = validate(
             &good_layout,
             &WriteContext {
-                source: Source {
-                    udid: &udid,
-                    reply: &good,
-                    layout: &good_layout,
-                },
+                source: Source::of(&udid, &good_session),
                 inventory: &inv,
                 grid: &Grid::default(),
                 flags: &WireFlags::default(),
@@ -521,6 +614,196 @@ mod tests {
             build_payload(&v, &inv, &mut ids).unwrap_err(),
             PayloadError::ReadOnly
         );
+    }
+
+    mod self_check {
+        use std::fmt::Write as _;
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+
+        use super::super::*;
+        use crate::device::{RawInventory, Udid};
+        use crate::edit::{Container, Place};
+        use crate::inventory::{HelperList, decode_inventory};
+        use crate::layout::{Grid, Layout};
+        use crate::raw::RawReply;
+        use crate::session::Session;
+        use crate::validate::{Source, WriteContext, validate};
+        use crate::wire::WireFlags;
+
+        fn doc(body: &str) -> RawReply {
+            RawReply::parse(Bytes::from(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
+            )))
+            .unwrap()
+        }
+
+        fn app(id: &str) -> String {
+            format!(
+                "<dict><key>bundleIdentifier</key><string>{id}</string>\
+                 <key>displayIdentifier</key><string>{id}</string></dict>"
+            )
+        }
+
+        fn inventory(ids: &[&str]) -> Inventory {
+            let mut entries = String::new();
+            for id in ids {
+                let _ = write!(
+                    entries,
+                    "<key>{id}</key><dict><key>CFBundleIdentifier</key><string>{id}</string>\
+                     <key>ApplicationType</key><string>User</string></dict>"
+                );
+            }
+            let raw = doc(&format!(
+                "<dict><key>Status</key><string>Complete</string>\
+                 <key>LookupResult</key><dict>{entries}</dict></dict>"
+            ));
+            decode_inventory(
+                &RawInventory::new(raw.clone(), &raw).unwrap(),
+                &HelperList::default(),
+            )
+            .unwrap()
+        }
+
+        /// Validate the unchanged source, then put `edit(base)` in its place, as a bug between
+        /// `validate` and `build_payload` would.
+        fn swapped(
+            reply: &str,
+            ids: &[&str],
+            edit: impl FnOnce(&Layout, &Inventory) -> Layout,
+        ) -> Result<WirePayload, PayloadError> {
+            let reply = doc(reply);
+            let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+            let inv = inventory(ids);
+            let udid = Udid::parse("00000000-0000000000000000").unwrap();
+            let v = validate(
+                session.base(),
+                &WriteContext {
+                    source: Source::of(&udid, &session),
+                    inventory: &inv,
+                    grid: &Grid::default(),
+                    flags: &WireFlags::default(),
+                },
+            )
+            .unwrap();
+            let target = edit(session.base(), &inv);
+            let v = v.with_target(target);
+            let mut n = 0u64;
+            build_payload(&v, &inv, &mut || {
+                n += 1;
+                PageUuid::parse(&format!("0000AAAA-0000-4000-8000-{n:012X}")).unwrap()
+            })
+        }
+
+        fn first_page(l: &Layout) -> Place {
+            Place {
+                container: Container::Page(l.pages()[0].key()),
+                index: 0,
+            }
+        }
+
+        #[test]
+        fn the_unchanged_target_passes() {
+            let r = swapped(
+                &format!("<array><array/><array>{}</array></array>", app("x.a")),
+                &["x.a", "x.b"],
+                |base, _| base.clone(),
+            );
+            assert!(r.is_ok(), "{r:?}");
+        }
+
+        #[test]
+        fn an_app_both_on_the_screen_and_in_ignored_is_refused() {
+            let r = swapped(
+                &format!("<array><array/><array>{}</array></array>", app("x.a")),
+                &["x.a", "x.b"],
+                |base, inv| {
+                    base.from_library(inv.library_icon("x.b").unwrap(), first_page(base))
+                        .unwrap()
+                },
+            );
+            assert_eq!(
+                r.unwrap_err(),
+                PayloadError::SelfCheck(SelfCheckError::Ignored)
+            );
+        }
+
+        #[test]
+        fn an_app_on_no_page_and_not_in_ignored_is_refused() {
+            let r = swapped(
+                &format!(
+                    "<array><array/><array>{}</array><array>{}</array></array>",
+                    app("x.a"),
+                    app("x.b")
+                ),
+                &["x.a", "x.b"],
+                |base, _| {
+                    Layout::new(
+                        base.grid().clone(),
+                        Arc::new(base.dock().to_vec()),
+                        base.pages()[..1].to_vec(),
+                    )
+                    .unwrap()
+                },
+            );
+            assert_eq!(
+                r.unwrap_err(),
+                PayloadError::SelfCheck(SelfCheckError::Uncovered)
+            );
+        }
+
+        #[test]
+        fn a_second_copy_of_a_locked_page_app_is_refused() {
+            let r = swapped(
+                &format!(
+                    "<array><array/><array>{}</array><array>{}<string>x.bare</string></array></array>",
+                    app("x.a"),
+                    app("x.b")
+                ),
+                &["x.a", "x.b", "x.bare"],
+                |base, inv| {
+                    base.from_library(inv.library_icon("x.bare").unwrap(), first_page(base))
+                        .unwrap()
+                },
+            );
+            assert_eq!(
+                r.unwrap_err(),
+                PayloadError::SelfCheck(SelfCheckError::Duplicate)
+            );
+        }
+
+        #[test]
+        fn a_dropped_opaque_item_is_refused() {
+            let opaque = "<dict><key>elementType</key><string>appPredictions</string>\
+                          <key>gridSize</key><string>small</string></dict>";
+            let r = swapped(
+                &format!(
+                    "<array><array/><array>{opaque}{}{}</array></array>",
+                    app("x.a"),
+                    app("x.b")
+                ),
+                &["x.a", "x.b"],
+                |base, _| {
+                    let p = &base.pages()[0];
+                    let page = crate::layout::Page::new(
+                        p.key(),
+                        p.tiles()[1..].to_vec(),
+                        crate::layout::Pins::default(),
+                    );
+                    Layout::new(
+                        base.grid().clone(),
+                        Arc::new(base.dock().to_vec()),
+                        vec![Arc::new(page)],
+                    )
+                    .unwrap()
+                },
+            );
+            assert_eq!(
+                r.unwrap_err(),
+                PayloadError::SelfCheck(SelfCheckError::Opaque)
+            );
+        }
     }
 
     #[test]

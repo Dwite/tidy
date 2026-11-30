@@ -26,6 +26,7 @@ pub mod nonempty;
 pub mod payload;
 pub mod place;
 pub mod raw;
+mod selfcheck;
 mod session;
 #[cfg(test)]
 mod testkit;
@@ -52,6 +53,7 @@ pub use item::{
 };
 pub use layout::{Grid, GridSource, Layout, LayoutError, Page, PageLock, Pins, ReadOnly};
 pub use nonempty::NonEmptyVec;
+pub use payload::SelfCheckError;
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{DecodeLimits, RawDict, RawError, RawReply};
@@ -64,3 +66,4 @@ pub use wire::{
     DatePrecision, FrameError, IgnoredHidden, PlistFormat, StateForm, WebItemRemoval, WireFlags,
     frame_set_icon_state, normalize_dates,
 };
+pub use wire::{WriteLimits, frame_within};

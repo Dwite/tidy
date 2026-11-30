@@ -183,7 +183,11 @@ fn p03_sim_catches_an_inventory_without_placeholders() {
         d.lookup(&tidy_sim::LookupOptions::without_placeholders()),
     ))
     .unwrap();
-    let short = decode_inventory(&RawInventory::new(raw), &HelperList::default()).unwrap();
+    let short = decode_inventory(
+        &RawInventory::new(raw.clone(), &raw).unwrap(),
+        &HelperList::default(),
+    )
+    .unwrap();
     let full = inventory(&d);
     assert!(short.len() < full.len());
     let built = payload(&src, &short, src.layout(), flags()).unwrap();
@@ -574,11 +578,7 @@ fn p15_p16_tidy_avoids_limits_of_a_different_grid() {
     let r = validate(
         src.layout(),
         &WriteContext {
-            source: Source {
-                udid: &udid,
-                reply: &src.reply,
-                layout: src.layout(),
-            },
+            source: Source::of(&udid, &src.session),
             inventory: &inv,
             grid: &fresh,
             flags: &flags(),
@@ -752,24 +752,23 @@ fn xml_inventory(ids: &[&str]) -> tidy_core::Inventory {
         "<dict><key>Status</key><string>Complete</string>\
          <key>LookupResult</key><dict>{entries}</dict></dict>"
     ));
-    decode_inventory(&RawInventory::new(raw), &HelperList::default()).unwrap()
+    decode_inventory(
+        &RawInventory::new(raw.clone(), &raw).unwrap(),
+        &HelperList::default(),
+    )
+    .unwrap()
 }
 
 fn validated(
-    reply: &RawReply,
+    session: &Session,
     inv: &tidy_core::Inventory,
     target: &Layout,
-    base: &Layout,
 ) -> Result<Validated, Rejection> {
     let u = udid();
     validate(
         target,
         &WriteContext {
-            source: Source {
-                udid: &u,
-                reply,
-                layout: base,
-            },
+            source: Source::of(&u, session),
             inventory: inv,
             grid: &Grid::default(),
             flags: &flags(),
@@ -780,7 +779,7 @@ fn validated(
 fn build_from_xml(reply: &RawReply, ids: &[&str]) -> Result<tidy_core::WirePayload, String> {
     let session = Session::read(reply, Arc::new(Grid::default())).unwrap().0;
     let inv = xml_inventory(ids);
-    let v = validated(reply, &inv, session.base(), session.base()).map_err(|r| r.to_string())?;
+    let v = validated(&session, &inv, session.base()).map_err(|r| r.to_string())?;
     build_payload(&v, &inv, &mut uuids()).map_err(|e| e.to_string())
 }
 
@@ -823,7 +822,7 @@ fn p37_tidy_avoids_changing_a_locked_page() {
     let mut pages = base.pages().to_vec();
     pages[1] = unlocked;
     let changed = Layout::new(base.grid().clone(), Arc::new(base.dock().to_vec()), pages).unwrap();
-    let r = validated(&reply, &inv, &changed, base).unwrap_err();
+    let r = validated(&session, &inv, &changed).unwrap_err();
     assert!(
         r.violations()
             .contains(&Violation::PageLocked(locked.key())),
@@ -832,7 +831,7 @@ fn p37_tidy_avoids_changing_a_locked_page() {
     let mut pages = base.pages().to_vec();
     pages.remove(1);
     let dropped = Layout::new(base.grid().clone(), Arc::new(base.dock().to_vec()), pages).unwrap();
-    let r = validated(&reply, &inv, &dropped, base).unwrap_err();
+    let r = validated(&session, &inv, &dropped).unwrap_err();
     assert!(
         r.violations()
             .contains(&Violation::PageLocked(locked.key())),
@@ -868,7 +867,7 @@ fn page_ids_come_from_the_caller() {
     let reply = xml_state(&[], &[vec![app_xml("x.one")]]);
     let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
     let inv = xml_inventory(&["x.one"]);
-    let v = validated(&reply, &inv, session.base(), session.base()).unwrap();
+    let v = validated(&session, &inv, session.base()).unwrap();
     let mut calls = 0;
     let built = build_payload(&v, &inv, &mut || {
         calls += 1;

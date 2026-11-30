@@ -12,18 +12,21 @@ use std::collections::{BTreeSet, HashMap};
 
 use plist::{Dictionary, Value};
 use proptest::prelude::*;
-use sim_kit::{inventory, is_failure, payload, plan, read, send, uuids, with_validator};
+use sim_kit::{
+    cut_icon_dates, inventory, is_failure, payload, plan, read, send, uuids, with_validator,
+};
 use tidy_core::{
-    Cell, Container, DockTile, Folder, Icon, ItemId, Layout, Place, PlistFormat, Session,
-    StateForm, Tile, Validator, WidgetBody, WireFlags, build_payload, normalize_dates, place_page,
+    Cell, Container, DockTile, Folder, Icon, IconKind, ItemId, Layout, Place, PlistFormat, Session,
+    StateForm, Tile, Validator, Violation, WidgetBody, WireFlags, build_payload, place_page,
 };
 use tidy_sim::fixture::synth;
 use tidy_sim::{Quirks, SetNote, SimDevice};
 
 // ---- projection: a layout as comparable data --------------------------------------------------
 
-/// One tile with its dates cut to whole seconds, as the payload sends them. Dictionaries compare
-/// without key order: a read puts folder and widget keys in the sim's order.
+/// One tile as the payload sends it: only the `iconModDate` of an app-like icon is cut to a whole
+/// second, every other date is exact. Dictionaries compare without key order: a read puts folder
+/// and widget keys in the sim's order.
 #[derive(Clone, Debug, PartialEq)]
 enum P {
     Leaf {
@@ -43,16 +46,18 @@ fn normalized(d: &Dictionary, strip: &[&str]) -> Dictionary {
     for k in strip {
         d.remove(k);
     }
-    let mut v = Value::Dictionary(d);
-    normalize_dates(&mut v);
-    v.into_dictionary().expect("a dictionary")
+    d
 }
 
 fn leaf(i: &Icon) -> P {
+    let mut raw = Value::Dictionary(normalized(i.raw().as_dictionary(), &[]));
+    if !matches!(i.kind(), IconKind::Unknown) {
+        cut_icon_dates(&mut raw);
+    }
     P::Leaf {
         id: format!("{:?}", i.id()),
         widget: false,
-        raw: normalized(i.raw().as_dictionary(), &[]),
+        raw: raw.into_dictionary().expect("a dictionary"),
     }
 }
 
@@ -123,6 +128,21 @@ fn same_layout(
     dev: &SimDevice,
     notes: &[SetNote],
 ) -> Result<(), String> {
+    same_layout_with(expected, actual, dev, notes, &|i| {
+        Err(format!(
+            "page {i} is locked; this check has no source for it"
+        ))
+    })
+}
+
+/// [`same_layout`], with `locked(i)` deciding for each locked page `i` of `expected`.
+fn same_layout_with(
+    expected: &Layout,
+    actual: &Layout,
+    dev: &SimDevice,
+    notes: &[SetNote],
+    locked: &dyn Fn(usize) -> Result<(), String>,
+) -> Result<(), String> {
     let (ed, ad): (Vec<P>, Vec<P>) = (
         expected.dock().iter().map(dock).collect(),
         actual.dock().iter().map(dock).collect(),
@@ -141,6 +161,10 @@ fn same_layout(
         .iter()
         .any(|n| matches!(n, SetNote::WidgetsReflowed { .. }));
     for (i, (e, a)) in expected.pages().iter().zip(actual.pages()).enumerate() {
+        if e.lock().is_some() {
+            locked(i)?;
+            continue;
+        }
         let ep: Vec<P> = e.tiles().iter().map(tile).collect();
         let ap: Vec<P> = a.tiles().iter().map(tile).collect();
         if !e.pins().is_empty() {
@@ -276,11 +300,12 @@ const ALL: Allow = Allow {
 /// as an editor does: the layout the case ends with always validates.
 fn edit(
     session: &mut Session,
-    v: &mut Validator<'_>,
+    v: Option<&mut Validator<'_>>,
     inv: &tidy_core::Inventory,
     allow: Allow,
     steps: &[Step],
 ) {
+    let mut v = v;
     for &(op, a, b, c) in steps {
         let before = session.layout().clone();
         let l = before.clone();
@@ -353,7 +378,9 @@ fn edit(
                 }
             }
         }
-        if v.validate(session.layout()).is_err() {
+        if let Some(v) = v.as_deref_mut()
+            && v.validate(session.layout()).is_err()
+        {
             while session.layout() != &before && session.undo() {}
         }
     }
@@ -409,7 +436,7 @@ fn agree(case: &Case, flags: WireFlags, allow: Allow, prune: bool) -> Result<(),
         .unwrap()
         .0;
     with_validator(&src, &inv, flags, |v| {
-        edit(&mut session, v, &inv, allow, steps);
+        edit(&mut session, Some(v), &inv, allow, steps);
     });
     let target = session.layout().clone();
     let built = payload(&src, &inv, &target, flags);
@@ -467,7 +494,7 @@ proptest! {
         prop_assert!(built.is_ok(), "{:?}", built.err());
         let built = built.unwrap();
         let mut want = src.reply.value().clone();
-        normalize_dates(&mut want);
+        cut_icon_dates(&mut want);
         add_unique_ids(&mut want);
         let want = want.into_array().unwrap();
         let state = built.state().as_dictionary().unwrap();
@@ -484,14 +511,14 @@ proptest! {
         let inv = inventory(&dev);
         let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default())).unwrap().0;
         let flags = WireFlags::default();
-        with_validator(&src, &inv, flags, |v| edit(&mut session, v, &inv, ALL, &steps));
+        with_validator(&src, &inv, flags, |v| edit(&mut session, Some(v), &inv, ALL, &steps));
         let built = payload(&src, &inv, session.layout(), flags);
         prop_assert!(built.is_ok(), "{:?}", built.err());
         let built = built.unwrap();
 
         // Every leaf dictionary of the source, by id, with whole-second dates.
         let mut before = src.reply.value().clone();
-        normalize_dates(&mut before);
+        cut_icon_dates(&mut before);
         let mut source_items = HashMap::new();
         collect(&before, &mut source_items);
         let mut after = HashMap::new();
@@ -526,7 +553,7 @@ proptest! {
         let inv = inventory(&dev);
         let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default())).unwrap().0;
         let flags = WireFlags::default();
-        with_validator(&src, &inv, flags, |v| edit(&mut session, v, &inv, ALL, &steps));
+        with_validator(&src, &inv, flags, |v| edit(&mut session, Some(v), &inv, ALL, &steps));
         let built = payload(&src, &inv, session.layout(), flags);
         prop_assert!(built.is_ok(), "{:?}", built.err());
         let built = built.unwrap();
@@ -580,7 +607,15 @@ proptest! {
         }
         let target = session.layout().clone();
         let v = plan(&src, &inv, &target, WireFlags::default());
-        prop_assert!(v.is_ok(), "{:?}", v.err());
+        // A pin may move an unmodeled item, or give a page cells the two placement rules
+        // disagree on: both are refused, never guessed.
+        if let Err(r) = &v {
+            let only_known = r.violations().iter().all(|x| {
+                matches!(x, Violation::OpaqueMoved(_) | Violation::PlacementUnknown(_))
+            });
+            prop_assert!(only_known, "{}", r);
+            return Ok(());
+        }
         let built = build_payload(&v.unwrap(), &inv, &mut uuids());
         prop_assert!(built.is_ok(), "{:?}", built.err());
         let built = built.unwrap();
@@ -692,7 +727,7 @@ fn leaf_raws(l: &Layout) -> HashMap<String, Dictionary> {
     let mut out = HashMap::new();
     let mut add = |id: &ItemId, d: &Dictionary| {
         if let ItemId::Display(x) = id {
-            out.insert(x.as_str().to_owned(), normalized(d, &["uniqueIdentifier"]));
+            out.insert(x.as_str().to_owned(), dict_without(d));
         }
     };
     let folder = |f: &Folder, add: &mut dyn FnMut(&ItemId, &Dictionary)| {
@@ -717,7 +752,18 @@ fn leaf_raws(l: &Layout) -> HashMap<String, Dictionary> {
 
 /// A single widget gets its `uniqueIdentifier` in the payload. A source widget has none.
 fn dict_without(d: &Dictionary) -> Dictionary {
-    normalized(d, &["uniqueIdentifier"])
+    let mut v = Value::Array(vec![Value::Dictionary(normalized(
+        d,
+        &["uniqueIdentifier"],
+    ))]);
+    cut_icon_dates(&mut v);
+    match v {
+        Value::Array(mut a) => a
+            .pop()
+            .and_then(Value::into_dictionary)
+            .expect("a dictionary"),
+        _ => unreachable!(),
+    }
 }
 
 /// Ids of app and offloaded icons in a list or folder, for the partition check.
@@ -743,5 +789,243 @@ fn app_ids(v: &Value, out: &mut BTreeSet<String>) {
             }
         }
         _ => {}
+    }
+}
+
+// ---- the self-check property -----------------------------------------------------------------
+
+/// What a real read can carry that the synthetic phone does not make itself.
+#[derive(Clone, Copy, Debug)]
+struct Twist {
+    /// Write one app of a page as a bare string: the page is locked.
+    bare: Option<u16>,
+    /// Give a folder on that locked page the legacy `iconType: folder` marker (P5).
+    legacy: bool,
+    /// Give the app predictions item a fractional `futureDate` and arrays nested this deep.
+    future: Option<u8>,
+    /// After the edits, drop this page through `Layout::new`.
+    drop_page: Option<u16>,
+    /// After the edits, drop the first opaque item through `Layout::new`.
+    drop_opaque: bool,
+}
+
+fn arb_twist() -> impl Strategy<Value = Twist> {
+    (
+        prop::option::of(any::<u16>()),
+        any::<bool>(),
+        prop::option::of(0..40u8),
+        prop::option::weighted(0.2, any::<u16>()),
+        prop::bool::weighted(0.2),
+    )
+        .prop_map(|(bare, legacy, future, drop_page, drop_opaque)| Twist {
+            bare,
+            legacy,
+            future,
+            drop_page,
+            drop_opaque,
+        })
+}
+
+fn str_of<'a>(d: &'a Dictionary, k: &str) -> Option<&'a str> {
+    d.get(k).and_then(Value::as_string)
+}
+
+fn is_plain_app(v: &Value) -> bool {
+    let Some(d) = v.as_dictionary() else {
+        return false;
+    };
+    let ids = (
+        str_of(d, "bundleIdentifier"),
+        str_of(d, "displayIdentifier"),
+    );
+    matches!(ids, (Some(a), Some(b)) if a == b)
+        && !d.contains_key("elementType")
+        && !d.contains_key("gridSize")
+        && !d.contains_key("listType")
+        && !d.contains_key("webClipURL")
+}
+
+/// The sim's read with `t` applied, as a fresh read.
+fn twisted(dev: &mut SimDevice, t: Twist) -> sim_kit::Read {
+    let mut value = sim_kit::read(dev).reply.value().clone();
+    let lists = value.as_array_mut().expect("the sim reads the list form");
+    if let Some(k) = t.bare {
+        let page = 1 + usize::from(k) % (lists.len() - 1).max(1);
+        if let Some(items) = lists.get_mut(page).and_then(Value::as_array_mut) {
+            let apps: Vec<usize> = (0..items.len())
+                .filter(|&i| is_plain_app(&items[i]))
+                .collect();
+            if let Some(&i) = apps.get(usize::from(k) % apps.len().max(1)) {
+                let id = str_of(items[i].as_dictionary().unwrap(), "bundleIdentifier")
+                    .unwrap()
+                    .to_owned();
+                items[i] = Value::String(id);
+                if t.legacy
+                    && let Some(f) = items
+                        .iter_mut()
+                        .filter_map(Value::as_dictionary_mut)
+                        .find(|d| str_of(d, "listType") == Some("folder"))
+                {
+                    f.insert("iconType".into(), "folder".into());
+                }
+            }
+        }
+    }
+    if let Some(depth) = t.future {
+        for item in lists
+            .iter_mut()
+            .filter_map(Value::as_array_mut)
+            .flatten()
+            .filter_map(Value::as_dictionary_mut)
+            .filter(|d| str_of(d, "elementType") == Some("appPredictions"))
+        {
+            item.insert(
+                "futureDate".into(),
+                Value::Date(plist::Date::from_xml_format("2026-09-01T10:00:02.625Z").unwrap()),
+            );
+            if depth > 0 {
+                let mut nest = Value::Array(Vec::new());
+                for _ in 1..depth {
+                    nest = Value::Array(vec![nest]);
+                }
+                item.insert("x-tidy-nest".into(), nest);
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    value.to_writer_binary(&mut bytes).unwrap();
+    let reply = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).unwrap();
+    let session = Session::read(&reply, std::sync::Arc::new(tidy_core::Grid::default()))
+        .unwrap()
+        .0;
+    sim_kit::Read { reply, session }
+}
+
+/// `layout` with page `k` or the first opaque item left out, through the checked constructor.
+fn dropped(layout: &Layout, t: Twist) -> Layout {
+    let mut pages = layout.pages().to_vec();
+    if let Some(k) = t.drop_page
+        && !pages.is_empty()
+    {
+        pages.remove(usize::from(k) % pages.len());
+    }
+    if t.drop_opaque
+        && let Some(i) = pages.iter().position(|p| {
+            p.lock().is_none() && p.tiles().iter().any(|x| matches!(x, Tile::Opaque(_)))
+        })
+    {
+        let p = &pages[i];
+        let tiles: Vec<Tile> = p
+            .tiles()
+            .iter()
+            .filter(|x| !matches!(x, Tile::Opaque(_)))
+            .cloned()
+            .collect();
+        pages[i] = std::sync::Arc::new(tidy_core::Page::new(p.key(), tiles, p.pins().clone()));
+    }
+    Layout::new(
+        layout.grid().clone(),
+        std::sync::Arc::new(layout.dock().to_vec()),
+        pages,
+    )
+    .unwrap_or_else(|_| layout.clone())
+}
+
+/// Item ids of a raw list in order: a bare string, a dictionary's display or bundle id, a
+/// folder's children in brackets.
+fn raw_ids(items: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in items {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Dictionary(d) if str_of(d, "listType") == Some("folder") => {
+                out.push("[".to_owned());
+                for p in d
+                    .get("iconLists")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    out.extend(raw_ids(p.as_array().map_or(&[][..], Vec::as_slice)));
+                }
+                out.push("]".to_owned());
+            }
+            Value::Dictionary(_) => out.push(id_of(v)),
+            _ => out.push("?".to_owned()),
+        }
+    }
+    out
+}
+
+/// The non-empty page lists of a list-form reply.
+fn raw_pages(r: &tidy_core::RawReply) -> Vec<Vec<Value>> {
+    r.value().as_array().unwrap()[1..]
+        .iter()
+        .filter_map(Value::as_array)
+        .filter(|p| !p.is_empty())
+        .cloned()
+        .collect()
+}
+
+/// One case on one profile: either tidy refuses, or the self-check passed and the sim's next
+/// read is the target.
+fn refuse_or_land(
+    quirks: &Quirks,
+    case: &Case,
+    t: Twist,
+    format: PlistFormat,
+) -> Result<bool, TestCaseError> {
+    let (_, seed, pages, folders, widgets, steps) = case;
+    let mut dev = phone(quirks, *seed, *pages, *folders, *widgets);
+    let src = twisted(&mut dev, t);
+    let inv = inventory(&dev);
+    let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()))
+        .unwrap()
+        .0;
+    // Edits are not undone when validation refuses them: any layout an edit makes is a target.
+    edit(&mut session, None, &inv, ALL, steps);
+    let target = dropped(session.layout(), t);
+    let flags = WireFlags {
+        plist_format: format,
+        ..WireFlags::default()
+    };
+    let Ok(built) = payload(&src, &inv, &target, flags) else {
+        return Ok(false);
+    };
+    let notes = send(&mut dev, &built);
+    let bad: Vec<_> = notes.iter().filter(|n| is_failure(n)).collect();
+    prop_assert!(bad.is_empty(), "the sim punished the payload: {:?}", bad);
+    let back = read(&mut dev);
+    let src_pages = raw_pages(&src.reply);
+    let back_pages = raw_pages(&back.reply);
+    let locked = |i: usize| -> Result<(), String> {
+        let key = target.pages()[i].key();
+        let at = src.layout().pages().iter().position(|p| p.key() == key);
+        let want = at.map(|j| raw_ids(&src_pages[j]));
+        let got = back_pages.get(i).map(|p| raw_ids(p));
+        if want.is_some() && want == got {
+            Ok(())
+        } else {
+            Err(format!("locked page {i}: want {want:?}, got {got:?}"))
+        }
+    };
+    let same = same_layout_with(&target, back.layout(), &dev, &notes, &locked);
+    prop_assert!(same.is_ok(), "{}", same.unwrap_err());
+    Ok(true)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// The governing property: for any source read and any edits, `validate` and
+    /// `build_payload` either refuse, or the self-check passed and the sim, on every profile,
+    /// ends in the target. Sources carry locked pages, legacy folders, dated and deep opaque
+    /// items; targets include layouts `validate` refuses.
+    #[test]
+    fn refuse_or_land_on_every_profile(case in arb_case(), t in arb_twist(), binary in any::<bool>()) {
+        let format = if binary { PlistFormat::Binary } else { PlistFormat::Xml };
+        for (_, quirks) in Quirks::profiles() {
+            refuse_or_land(&quirks, &case, t, format)?;
+        }
     }
 }

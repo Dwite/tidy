@@ -51,7 +51,8 @@ fn inventory(apps: usize) -> tidy_core::Inventory {
          <key>LookupResult</key><dict>{entries}</dict></dict></plist>"
     );
     let raw = RawReply::parse(Bytes::from(doc)).expect("the inventory parses");
-    decode_inventory(&RawInventory::new(raw), &HelperList::default()).expect("it decodes")
+    let raw = RawInventory::new(raw.clone(), &raw).expect("the inventory is complete");
+    decode_inventory(&raw, &HelperList::default()).expect("it decodes")
 }
 
 fn bench(c: &mut Criterion) {
@@ -67,11 +68,7 @@ fn bench(c: &mut Criterion) {
     let grid = Grid::default();
     let flags = WireFlags::default();
     let cx = WriteContext {
-        source: Source {
-            udid: &udid,
-            reply: &reply,
-            layout: &layout,
-        },
+        source: Source::of(&udid, &session),
         inventory: &inv,
         grid: &grid,
         flags: &flags,

@@ -46,7 +46,8 @@ pub fn inventory(dev: &SimDevice) -> Inventory {
 pub fn inventory_with(dev: &SimDevice, helpers: &HelperList) -> Inventory {
     let bytes = dev.lookup(&LookupOptions::for_write());
     let raw = RawReply::parse(Bytes::from(bytes)).expect("the sim writes plists");
-    decode_inventory(&RawInventory::new(raw), helpers).expect("the sim inventory decodes")
+    let raw = RawInventory::new(raw.clone(), &raw).expect("the sim inventory is complete");
+    decode_inventory(&raw, helpers).expect("the sim inventory decodes")
 }
 
 pub fn plan(
@@ -60,11 +61,7 @@ pub fn plan(
     validate(
         target,
         &WriteContext {
-            source: Source {
-                udid: &udid,
-                reply: &src.reply,
-                layout: src.layout(),
-            },
+            source: Source::of(&udid, &src.session),
             inventory: inv,
             grid: &grid,
             flags: &flags,
@@ -82,11 +79,7 @@ pub fn with_validator<R>(
     let udid = udid();
     let grid = Grid::default();
     let mut v = Validator::new(WriteContext {
-        source: Source {
-            udid: &udid,
-            reply: &src.reply,
-            layout: src.layout(),
-        },
+        source: Source::of(&udid, &src.session),
         inventory: inv,
         grid: &grid,
         flags: &flags,
@@ -134,6 +127,41 @@ pub fn is_failure(note: &SetNote) -> bool {
             | SetNote::StackSelectionReset(_)
             | SetNote::WidgetsReflowed { .. }
     )
+}
+
+/// The one date change a write makes (`DatePrecision::Seconds`): the `iconModDate` of an
+/// app-like item, in a dock, page or folder list, cut to a whole second. Widgets, widget-like
+/// items and every other date stay as read.
+pub fn cut_icon_dates(v: &mut Value) {
+    match v {
+        Value::Array(items) => items.iter_mut().for_each(cut_icon_dates),
+        Value::Dictionary(d) => {
+            let s =
+                |d: &Dictionary, k: &str| d.get(k).and_then(Value::as_string).map(str::to_owned);
+            if s(d, "listType").as_deref() == Some("folder") {
+                if let Some(lists) = d.get_mut("iconLists") {
+                    cut_icon_dates(lists);
+                }
+                return;
+            }
+            let widgety = d.contains_key("elementType")
+                || d.contains_key("gridSize")
+                || d.contains_key("elements")
+                || matches!(s(d, "iconType").as_deref(), Some("custom" | "widget"));
+            let has_id = d.contains_key("displayIdentifier") || d.contains_key("bundleIdentifier");
+            if !widgety
+                && has_id
+                && let Some(Value::Date(date)) = d.get_mut("iconModDate")
+            {
+                let mut x = Value::Date(*date);
+                tidy_core::normalize_dates(&mut x);
+                if let Value::Date(cut) = x {
+                    *date = cut;
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn dict_of(v: &Value) -> &Dictionary {

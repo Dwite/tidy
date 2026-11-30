@@ -9,9 +9,11 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use bytes::Bytes;
 use plist::stream::{Event, Reader};
-use plist::{Dictionary, Value};
+use plist::{Date, Dictionary, Value};
 
 /// Bounds on one reply (G2).
 ///
@@ -22,9 +24,13 @@ use plist::{Dictionary, Value};
 /// `max_depth` and `max_nodes` bound the value we build. They do not bound memory that the
 /// `plist` binary reader allocates for its own offset table before it emits the first event.
 /// That allocation is bounded only by the input size.
+///
+/// `max_bytes` also bounds the value: the string, key and data bytes of every node, counted
+/// each time the parse emits it. A binary plist can point many times at one object, so a small
+/// input can expand to a large value. Every reference counts at its full size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeLimits {
-    /// Largest accepted input, in bytes.
+    /// Largest accepted input, in bytes, and largest expanded value (see above).
     pub max_bytes: usize,
     /// Deepest nesting of arrays and dictionaries. The root container is depth 1.
     pub max_depth: usize,
@@ -56,6 +62,27 @@ pub enum RawError {
     TooManyNodes { max: usize },
     #[error("not a valid plist: {0}")]
     Plist(Arc<str>),
+    /// The value the input expands to (shared references counted at full size) is over the limit.
+    #[error("plist expands to more than {max} bytes")]
+    ExpandsTooLarge { max: usize },
+    /// A date outside years 0000 to 9999. An XML plist cannot hold it.
+    #[error("plist has a date outside years 0000 to 9999")]
+    DateOutOfRange,
+}
+
+/// 0000-01-01T00:00:00Z, in seconds before the Unix epoch.
+const FIRST_XML_SECOND: u64 = 62_167_219_200;
+/// 9999-12-31T23:59:59Z, in seconds after the Unix epoch.
+const LAST_XML_SECOND: u64 = 253_402_300_799;
+
+/// Whether an XML plist can hold `d`: years 0000 to 9999, as RFC 3339 writes them. `plist`
+/// panics when it formats a date outside that range, so every date is checked before it is
+/// formatted or sent.
+pub(crate) fn date_in_xml_range(d: Date) -> bool {
+    match SystemTime::from(d).duration_since(UNIX_EPOCH) {
+        Ok(after) => after < Duration::from_secs(LAST_XML_SECOND + 1),
+        Err(e) => e.duration() <= Duration::from_secs(FIRST_XML_SECOND),
+    }
 }
 
 /// One reply: the bytes as the phone sent them, and their parse.
@@ -123,6 +150,7 @@ fn build_value(bytes: &[u8], limits: &DecodeLimits) -> Result<Value, RawError> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut root: Option<Value> = None;
     let mut nodes = 0usize;
+    let mut expanded = 0usize;
 
     for event in Reader::new(Cursor::new(bytes)) {
         let event = event.map_err(|e| plist_err(&e))?;
@@ -130,6 +158,17 @@ fn build_value(bytes: &[u8], limits: &DecodeLimits) -> Result<Value, RawError> {
         if nodes > limits.max_nodes {
             return Err(RawError::TooManyNodes {
                 max: limits.max_nodes,
+            });
+        }
+        // A shared object is emitted once per reference, so this counts it at full size each time.
+        expanded = expanded.saturating_add(match &event {
+            Event::Data(d) => d.len(),
+            Event::String(s) => s.len(),
+            _ => 1,
+        });
+        if expanded > limits.max_bytes {
+            return Err(RawError::ExpandsTooLarge {
+                max: limits.max_bytes,
             });
         }
         let value = match event {
@@ -159,7 +198,8 @@ fn build_value(bytes: &[u8], limits: &DecodeLimits) -> Result<Value, RawError> {
             },
             Event::Boolean(b) => Value::Boolean(b),
             Event::Data(d) => Value::Data(d.into_owned()),
-            Event::Date(d) => Value::Date(d),
+            Event::Date(d) if date_in_xml_range(d) => Value::Date(d),
+            Event::Date(_) => return Err(RawError::DateOutOfRange),
             Event::Integer(i) => Value::Integer(i),
             Event::Real(r) => Value::Real(r),
             Event::String(s) => Value::String(s.into_owned()),
@@ -263,9 +303,15 @@ impl RawDict {
 /// Iterative, so a deep value cannot overflow the stack. See [`RawDict::same_repr`].
 fn same_repr_dict(a: &Dictionary, b: &Dictionary) -> bool {
     let mut work: Vec<(&Value, &Value)> = Vec::new();
-    if !push_dict_pairs(a, b, &mut work) {
-        return false;
-    }
+    push_dict_pairs(a, b, &mut work) && same_repr_work(work)
+}
+
+/// [`RawDict::same_repr`] for any value: a bare string in a list, say.
+pub(crate) fn same_repr_value(a: &Value, b: &Value) -> bool {
+    same_repr_work(vec![(a, b)])
+}
+
+fn same_repr_work<'a>(mut work: Vec<(&'a Value, &'a Value)>) -> bool {
     while let Some(pair) = work.pop() {
         let same = match pair {
             (Value::Dictionary(x), Value::Dictionary(y)) => push_dict_pairs(x, y, &mut work),
@@ -360,7 +406,22 @@ impl Fnv128 {
                 }
                 Work::Val(Value::Boolean(b)) => self.tagged(b'b', &[u8::from(*b)]),
                 Work::Val(Value::Data(d)) => self.tagged(b'd', d),
-                Work::Val(Value::Date(d)) => self.tagged(b't', d.to_xml_format().as_bytes()),
+                Work::Val(Value::Date(d)) => {
+                    // `to_xml_format` panics outside years 0000 to 9999. A parse never makes
+                    // such a date, but `RawDict::new` takes any value.
+                    if date_in_xml_range(*d) {
+                        self.tagged(b't', d.to_xml_format().as_bytes());
+                    } else {
+                        let (sign, d) = match SystemTime::from(*d).duration_since(UNIX_EPOCH) {
+                            Ok(d) => (b'+', d),
+                            Err(e) => (b'-', e.duration()),
+                        };
+                        let mut b = vec![sign];
+                        b.extend_from_slice(&d.as_secs().to_be_bytes());
+                        b.extend_from_slice(&d.subsec_nanos().to_be_bytes());
+                        self.tagged(b'T', &b);
+                    }
+                }
                 Work::Val(Value::Real(r)) => self.tagged(b'r', &r.to_bits().to_be_bytes()),
                 Work::Val(Value::Integer(i)) => {
                     let wide: i128 = i

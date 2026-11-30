@@ -2,16 +2,25 @@
 //!
 //! No clock, no I/O. A device crate sends the framed bytes as they are.
 
+use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use plist::{Date, Dictionary, Value};
 
+use crate::raw::{DecodeLimits, date_in_xml_range};
+
 /// How the encoder writes dates (P33, OQ3).
+///
+/// Only the `iconModDate` of an icon tidy models (an app, an offloaded app, a web clip or a web
+/// app) is ever cut. Every other date, and every date of a locked page, an opaque item or an
+/// unknown icon, goes out exactly as read. When that date has a fraction, a phone that rejects
+/// fractional dates ignores the whole write: tidy never alters data it does not own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DatePrecision {
-    /// Every `Date` is cut to whole seconds before it goes out. `idevice` says devices reject
-    /// high-precision dates, and pymobiledevice3's XML writer emits whole seconds `[inf]`.
+    /// The `iconModDate` of a modeled icon is cut to whole seconds before it goes out. `idevice`
+    /// says devices reject high-precision dates, and pymobiledevice3's XML writer emits whole
+    /// seconds `[inf]`.
     #[default]
     Seconds,
     /// Dates go out as read. For the experiment that answers OQ3 on a phone.
@@ -106,8 +115,14 @@ fn whole_second(t: SystemTime) -> SystemTime {
     }
 }
 
-/// Set every `Date` in `value` to a whole second (P33), at any depth. Written in one place so no
-/// encoder path can skip it. Iterative: a deep value cannot overflow the stack.
+/// `d` cut down to a whole second (see [`DatePrecision::Seconds`]).
+pub(crate) fn whole_second_date(d: Date) -> Date {
+    Date::from(whole_second(SystemTime::from(d)))
+}
+
+/// Set every `Date` in `value` to a whole second (P33), at any depth. Iterative: a deep value
+/// cannot overflow the stack. `build_payload` does not use it: it cuts only the `iconModDate` of
+/// modeled icons (see [`DatePrecision`]). Tests use it to compare reads.
 pub fn normalize_dates(value: &mut Value) {
     let mut work = vec![value];
     while let Some(v) = work.pop() {
@@ -120,7 +135,45 @@ pub fn normalize_dates(value: &mut Value) {
     }
 }
 
-/// The frame or the request could not be made.
+/// Bounds on one `setIconState` request. Checked on the value before it is copied or written,
+/// and again by the self-check, which parses the written bytes with these bounds.
+///
+/// The defaults match the documented limits of the fake SpringBoard (`tidy-sim` `apply.rs`:
+/// nesting 32, 500 000 plist events) and the 16 MiB reply cap of the device crate. A real
+/// phone's limits are not known `[inf]`: a request near them is refused, never sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteLimits {
+    /// Largest plist of the request, in bytes, and largest expanded value (string, key and
+    /// data bytes, plus one per other node, every reference counted).
+    pub max_bytes: usize,
+    /// Deepest nesting. The request dictionary is depth 1, the icon state depth 2.
+    pub max_depth: usize,
+    /// Most plist events: every value, every dictionary key and every end of a container.
+    pub max_nodes: usize,
+}
+
+impl Default for WriteLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 16 * 1024 * 1024,
+            max_depth: 32,
+            max_nodes: 500_000,
+        }
+    }
+}
+
+impl WriteLimits {
+    /// The same bounds for the parse of the written bytes.
+    pub fn decode_limits(&self) -> DecodeLimits {
+        DecodeLimits {
+            max_bytes: self.max_bytes,
+            max_depth: self.max_depth,
+            max_nodes: self.max_nodes,
+        }
+    }
+}
+
+/// The frame or the request could not be made. Nothing was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FrameError {
     /// The XML does not fit the 4-byte length of a frame.
@@ -129,29 +182,137 @@ pub enum FrameError {
     /// `plist` could not write the value. Not reachable for the values tidy builds.
     #[error("the request could not be written as a plist")]
     Xml,
+    /// The request, or the value it expands to, is over [`WriteLimits::max_bytes`].
+    #[error("the request is over {max} bytes")]
+    OverLimit { max: usize },
+    #[error("the request nests deeper than {max}")]
+    TooDeep { max: usize },
+    #[error("the request has more than {max} plist nodes")]
+    TooManyNodes { max: usize },
+    /// A date outside years 0000 to 9999: an XML plist cannot hold it.
+    #[error("the request has a date outside years 0000 to 9999")]
+    DateOutOfRange,
+}
+
+/// Walk `state` as the icon state of a request (depth 2) and check it against `limits`, before
+/// anything copies or writes it. Counts match the parse in [`crate::RawReply::parse_with`]: the
+/// request itself adds 5 events (dictionary, 2 keys, the command string, end) and its key and
+/// command bytes.
+fn check_request(state: &Value, limits: &WriteLimits) -> Result<(), FrameError> {
+    let mut nodes = 5usize;
+    let mut expanded = "command".len() + "setIconState".len() + "iconState".len() + 2;
+    let mut work: Vec<(&Value, usize)> = vec![(state, 2)];
+    while let Some((v, depth)) = work.pop() {
+        nodes += 1;
+        expanded = expanded.saturating_add(match v {
+            Value::String(s) => s.len(),
+            Value::Data(d) => d.len(),
+            _ => 1,
+        });
+        match v {
+            Value::Array(items) => {
+                nodes += 1;
+                expanded += 1;
+                if depth > limits.max_depth {
+                    return Err(FrameError::TooDeep {
+                        max: limits.max_depth,
+                    });
+                }
+                work.extend(items.iter().map(|x| (x, depth + 1)));
+            }
+            Value::Dictionary(d) => {
+                nodes += 1 + d.len();
+                expanded += 1;
+                if depth > limits.max_depth {
+                    return Err(FrameError::TooDeep {
+                        max: limits.max_depth,
+                    });
+                }
+                for (k, x) in d {
+                    expanded = expanded.saturating_add(k.len());
+                    work.push((x, depth + 1));
+                }
+            }
+            Value::Date(d) if !date_in_xml_range(*d) => return Err(FrameError::DateOutOfRange),
+            _ => {}
+        }
+        if nodes > limits.max_nodes {
+            return Err(FrameError::TooManyNodes {
+                max: limits.max_nodes,
+            });
+        }
+        if expanded > limits.max_bytes {
+            return Err(FrameError::OverLimit {
+                max: limits.max_bytes,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A buffer that refuses to grow past `max` bytes.
+struct Capped {
+    buf: Vec<u8>,
+    max: usize,
+    over: bool,
+}
+
+impl Write for Capped {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(b.len()) > self.max {
+            self.over = true;
+            return Err(io::Error::other("over the request limit"));
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The request `{command: "setIconState", iconState}` in `format`, then a frame: the length of
-/// the plist as 4 bytes big-endian, then the plist (spec §1.2, §5.1).
+/// the plist as 4 bytes big-endian, then the plist (spec §1.2, §5.1). Bounded by
+/// [`WriteLimits::default`].
 pub fn frame_set_icon_state(state: &Value, format: PlistFormat) -> Result<Bytes, FrameError> {
+    frame_within(state, format, &WriteLimits::default())
+}
+
+/// [`frame_set_icon_state`] with explicit limits. The value is checked before it is copied, and
+/// the writer stops at `limits.max_bytes`, so neither the copy nor the buffer outgrows them.
+pub fn frame_within(
+    state: &Value,
+    format: PlistFormat,
+    limits: &WriteLimits,
+) -> Result<Bytes, FrameError> {
+    check_request(state, limits)?;
     let mut request = Dictionary::new();
     request.insert(
         "command".to_owned(),
         Value::String("setIconState".to_owned()),
     );
     request.insert("iconState".to_owned(), state.clone());
-    let mut xml = Vec::new();
     let request = Value::Dictionary(request);
-    match format {
-        PlistFormat::Xml => request.to_writer_xml(&mut xml),
-        PlistFormat::Binary => request.to_writer_binary(&mut xml),
+    let mut out = Capped {
+        buf: vec![0; 4],
+        max: limits.max_bytes.saturating_add(4),
+        over: false,
+    };
+    let written = match format {
+        PlistFormat::Xml => request.to_writer_xml(&mut out),
+        PlistFormat::Binary => request.to_writer_binary(&mut out),
+    };
+    if out.over {
+        return Err(FrameError::OverLimit {
+            max: limits.max_bytes,
+        });
     }
-    .map_err(|_| FrameError::Xml)?;
-    let len = u32::try_from(xml.len()).map_err(|_| FrameError::TooLarge(xml.len()))?;
-    let mut out = Vec::with_capacity(4 + xml.len());
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&xml);
-    Ok(Bytes::from(out))
+    written.map_err(|_| FrameError::Xml)?;
+    let body = out.buf.len() - 4;
+    let len = u32::try_from(body).map_err(|_| FrameError::TooLarge(body))?;
+    out.buf[..4].copy_from_slice(&len.to_be_bytes());
+    Ok(Bytes::from(out.buf))
 }
 
 #[cfg(test)]

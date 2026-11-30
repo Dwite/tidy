@@ -315,11 +315,17 @@ mod tests {
     use super::*;
     use crate::raw::RawReply;
 
-    fn reply(body: &str) -> RawInventory {
-        let doc = format!(
+    fn doc(body: &str) -> RawReply {
+        RawReply::parse(Bytes::from(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
-        );
-        RawInventory::new(RawReply::parse(Bytes::from(doc)).unwrap())
+        )))
+        .unwrap()
+    }
+
+    /// One message that holds the result and the `Complete` status, as the phone sends it.
+    fn reply(body: &str) -> RawInventory {
+        let r = doc(body);
+        RawInventory::new(r.clone(), &r).unwrap()
     }
 
     fn app(id: &str, kind: &str, extra: &str) -> String {
@@ -370,12 +376,7 @@ mod tests {
     #[test]
     fn fails_closed() {
         let h = HelperList::default();
-        let cases: [(RawInventory, InventoryError); 6] = [
-            (reply("<array/>"), InventoryError::NotAnInventory),
-            (
-                reply("<dict><key>Status</key><string>Complete</string></dict>"),
-                InventoryError::NotAnInventory,
-            ),
+        let cases: [(RawInventory, InventoryError); 4] = [
             (lookup(""), InventoryError::Empty),
             (lookup(&app("a.int", "Internal", "")), InventoryError::Empty),
             (
@@ -396,6 +397,38 @@ mod tests {
         for (raw, want) in cases {
             assert_eq!(decode_inventory(&raw, &h).unwrap_err(), want);
         }
+    }
+
+    #[test]
+    fn only_a_complete_reply_makes_an_inventory() {
+        let complete = doc("<dict><key>Status</key><string>Complete</string></dict>");
+        let apps = app("a", "User", "");
+        // The finding: a progress status with a result is not an inventory a write may use.
+        let browsing = doc(&format!(
+            "<dict><key>Status</key><string>BrowsingApplications</string>\
+             <key>LookupResult</key><dict>{apps}</dict></dict>"
+        ));
+        assert_eq!(
+            RawInventory::new(browsing.clone(), &browsing),
+            Err(crate::device::InventoryFault::Incomplete)
+        );
+        // No status at all, alone: still no proof.
+        let bare = doc(&format!(
+            "<dict><key>LookupResult</key><dict>{apps}</dict></dict>"
+        ));
+        assert_eq!(
+            RawInventory::new(bare.clone(), &bare),
+            Err(crate::device::InventoryFault::Incomplete)
+        );
+        // `Complete` in a separate message is the proof.
+        let inv = RawInventory::new(browsing.clone(), &complete).unwrap();
+        assert!(decode_inventory(&inv, &HelperList::default()).is_ok());
+        let inv = RawInventory::new(bare.clone(), &complete).unwrap();
+        assert!(decode_inventory(&inv, &HelperList::default()).is_ok());
+        // A second result is not a completion, and neither is a message with no result.
+        assert!(RawInventory::new(bare.clone(), &lookup(&apps).reply().clone()).is_err());
+        assert!(RawInventory::new(complete.clone(), &complete).is_err());
+        assert!(RawInventory::new(doc("<array/>"), &complete).is_err());
     }
 
     #[test]
@@ -422,7 +455,10 @@ mod tests {
 
     #[test]
     fn an_error_envelope_never_prints_the_phone_text() {
-        let raw = reply("<dict><key>Error</key><string>com.example.secret</string></dict>");
+        let raw = reply(
+            "<dict><key>Status</key><string>Complete</string><key>LookupResult</key><dict/>\
+             <key>Error</key><string>com.example.secret</string></dict>",
+        );
         let err = decode_inventory(&raw, &HelperList::default()).unwrap_err();
         for shown in [err.to_string(), format!("{err:?}")] {
             assert!(!shown.contains("com.example.secret"), "{shown}");

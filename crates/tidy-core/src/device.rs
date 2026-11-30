@@ -87,16 +87,42 @@ pub struct DeviceInfo {
     pub transport: Transport,
 }
 
-/// The reply to the Installation Proxy `Lookup`. The device crate has checked that it is not an error,
-/// not empty and not partial (G7). Core decodes it.
+/// The reply to the Installation Proxy `Lookup`, proven complete (G7).
+///
+/// The only constructor, [`RawInventory::new`], takes the message that holds `LookupResult` and
+/// the message whose `Status` is `Complete`. They are one message when the phone sends both
+/// together. A reply that never said `Complete` (a progress message such as
+/// `BrowsingApplications`) cannot become a `RawInventory`, so it cannot feed a write.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawInventory(RawReply);
 
+fn root_dict(reply: &RawReply) -> Result<&plist::Dictionary, InventoryFault> {
+    reply.value().as_dictionary().ok_or(InventoryFault::Partial(
+        "a lookup message is not a dictionary",
+    ))
+}
+
 impl RawInventory {
-    pub fn new(reply: RawReply) -> Self {
-        Self(reply)
+    /// `result` is the message with `LookupResult`. `complete` is the message with `Status`
+    /// `Complete`: the same message, or a later one with no `LookupResult` of its own. A status in
+    /// `result` other than `Complete` is fine only when a separate `complete` follows it.
+    pub fn new(result: RawReply, complete: &RawReply) -> Result<Self, InventoryFault> {
+        let root = root_dict(&result)?;
+        if !root.contains_key("LookupResult") {
+            return Err(InventoryFault::Partial("no LookupResult"));
+        }
+        let done = root_dict(complete)?;
+        if done.get("Status").and_then(plist::Value::as_string) != Some("Complete") {
+            return Err(InventoryFault::Incomplete);
+        }
+        let same = result.bytes() == complete.bytes();
+        if !same && done.contains_key("LookupResult") {
+            return Err(InventoryFault::Partial("two lookup results"));
+        }
+        Ok(Self(result))
     }
 
+    /// The message that holds `LookupResult`.
     pub fn reply(&self) -> &RawReply {
         &self.0
     }
@@ -184,6 +210,9 @@ pub enum InventoryFault {
     /// The reason is fixed text from tidy, never text from the phone.
     #[error("reply is partial: {0}")]
     Partial(&'static str),
+    /// No message of the reply had `Status` `Complete`.
+    #[error("the reply did not end with Complete")]
+    Incomplete,
 }
 
 /// What a device call can fail with.

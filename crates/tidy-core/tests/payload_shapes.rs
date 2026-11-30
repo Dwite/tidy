@@ -129,7 +129,8 @@ fn lookup(extra: &[(&str, &[(&str, bool)])]) -> RawInventory {
         ("LookupResult", Value::Dictionary(apps)),
         ("Status", s("Complete")),
     ]);
-    RawInventory::new(RawReply::parse(binary(&root)).unwrap())
+    let raw = RawReply::parse(binary(&root)).unwrap();
+    RawInventory::new(raw.clone(), &raw).unwrap()
 }
 
 fn keys(v: &Value) -> Vec<String> {
@@ -213,7 +214,10 @@ fn an_offloaded_icon_missing_from_the_inventory_is_a_warning_not_an_error() {
     };
     apps.remove("x.off");
     let inv = decode_inventory(
-        &RawInventory::new(RawReply::parse(binary(&Value::Dictionary(root))).unwrap()),
+        &{
+            let raw = RawReply::parse(binary(&Value::Dictionary(root))).unwrap();
+            RawInventory::new(raw.clone(), &raw).unwrap()
+        },
         &HelperList::default(),
     )
     .unwrap();

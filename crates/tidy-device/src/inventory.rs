@@ -54,7 +54,9 @@ impl Replies for Lookup {
             return Ok(None);
         }
         match self.result.take() {
-            Some(result) => Ok(Some(RawInventory::new(result))),
+            Some(result) => RawInventory::new(result, &reply)
+                .map(Some)
+                .map_err(DeviceError::Inventory),
             None => Err(DeviceError::Protocol("inventory reply has no LookupResult")),
         }
     }
