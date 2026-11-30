@@ -1,11 +1,16 @@
 //! The backup store: every raw `getIconState` reply, byte for byte, in private files.
 //!
 //! Layout: `<root>/<udid>/icon-state-<unix ms>.plist`. The file is the exact reply the phone sent (P33),
-//! never a re-encode. Directories are `0700`, files `0600`, and a write goes through a temp file, `fsync`
-//! and rename (see [`write_private`]). A backup is never overwritten: a name clash gets a numeric suffix.
+//! never a re-encode. Directories are `0700`, files `0600`, and a write goes through a unique temp file,
+//! `fsync` and an atomic no-overwrite publish (see [`write_private_new`]). A backup is never overwritten:
+//! a name clash, also with a concurrent writer, gets a numeric suffix.
+//!
+//! Unix only: the file modes are the privacy control. tidy ships on macOS only, and on other targets the
+//! store does not exist, so no code path writes phone data without private permissions.
 //!
 //! The store does blocking file I/O on small files. Call it from `spawn_blocking` if the caller cares.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,10 +18,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use tidy_core::{Device, DeviceError, RawError, RawReply, Udid, error_envelope};
 
-use crate::private::write_private;
+use crate::private::write_private_new;
 
 const PREFIX: &str = "icon-state-";
 const SUFFIX: &str = ".plist";
+
+/// Numeric suffixes tried for backups taken in the same millisecond.
+const MAX_SAME_INSTANT: u32 = 10_000;
 
 /// Why a backup call failed.
 #[derive(Debug, thiserror::Error)]
@@ -66,16 +74,15 @@ impl BackupStore {
         if error_envelope(reply).is_some() {
             return Err(BackupError::NotAState);
         }
-        let dir = self.dir(udid);
         let ms = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let mut path = dir.join(format!("{PREFIX}{ms:015}{SUFFIX}"));
-        let mut n = 1u32;
-        while path.exists() {
-            path = dir.join(format!("{PREFIX}{ms:015}-{n}{SUFFIX}"));
-            n += 1;
-        }
-        write_private(&path, reply.bytes())?;
-        Ok(path)
+        let names = (0..MAX_SAME_INSTANT).map(|n| -> OsString {
+            if n == 0 {
+                format!("{PREFIX}{ms:015}{SUFFIX}").into()
+            } else {
+                format!("{PREFIX}{ms:015}-{n}{SUFFIX}").into()
+            }
+        });
+        Ok(write_private_new(&self.dir(udid), reply.bytes(), names)?)
     }
 
     /// Backups of one phone, oldest first. A phone with none gives an empty list.
@@ -194,6 +201,37 @@ mod tests {
     }
 
     #[test]
+    fn racing_saves_at_the_same_instant_keep_every_backup() {
+        let (s, root) = store("backup-race");
+        let writers = 16;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(writers));
+        let at = UNIX_EPOCH + Duration::from_secs(7);
+        let handles: Vec<_> = (0..writers)
+            .map(|i| {
+                let s = s.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let body = format!("<array><string>{}</string></array>", "x".repeat(i * 500));
+                    let r = reply(&body);
+                    start.wait();
+                    (s.save_icon_state(&udid(), &r, at).unwrap(), r)
+                })
+            })
+            .collect();
+        let saved: Vec<(PathBuf, RawReply)> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut paths: Vec<&PathBuf> = saved.iter().map(|(p, _)| p).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), writers, "two writers got the same name");
+        for (path, r) in &saved {
+            assert_eq!(std::fs::read(path).unwrap(), r.bytes().as_ref());
+        }
+        assert_eq!(s.list(&udid()).unwrap().len(), writers);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn list_is_oldest_first_and_empty_for_a_new_phone() {
         let (s, root) = store("backup-list");
         assert_eq!(s.list(&udid()).unwrap(), Vec::<PathBuf>::new());
@@ -224,7 +262,6 @@ mod tests {
         assert!(!root.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn files_are_0600_and_dirs_0700() {
         use std::os::unix::fs::PermissionsExt;

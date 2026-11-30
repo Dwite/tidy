@@ -6,6 +6,7 @@
 //! against [`MAX_REPLY`] before it allocates (G2). `idevice`'s own usbmuxd client allocates whatever the
 //! length field says, so tidy does not use it.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 
 use plist::{Dictionary, Value};

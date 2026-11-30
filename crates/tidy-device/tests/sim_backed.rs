@@ -4,11 +4,14 @@
 mod common;
 
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::UNIX_EPOCH;
 
 use common::{SimConnector, info};
 use tidy_core::{BundleId, Device, DeviceError, Grid};
-use tidy_device::{BackupError, BackupStore, Session, read_and_backup};
+use tidy_device::Session;
+#[cfg(unix)]
+use tidy_device::{BackupError, BackupStore, read_and_backup};
 use tidy_sim::{LookupOptions, Quirks, SimDevice, fixture};
 
 fn phone() -> (SimConnector, Session<SimConnector>) {
@@ -112,6 +115,7 @@ async fn a_full_read_session_only_sends_read_commands() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn read_and_backup_saves_the_exact_reply() {
     let (c, s) = phone();
@@ -125,6 +129,7 @@ async fn read_and_backup_saves_the_exact_reply() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_swapped_phone_is_not_backed_up_under_the_old_udid() {
     let (c, s) = phone();
