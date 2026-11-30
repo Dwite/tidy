@@ -130,11 +130,11 @@ pub struct Cell(u8);
 
 impl Cell {
     /// `None` when `n >= 32`.
-    pub fn new(n: u8) -> Option<Self> {
-        (n < 32).then_some(Self(n))
+    pub const fn new(n: u8) -> Option<Self> {
+        if n < 32 { Some(Self(n)) } else { None }
     }
 
-    pub fn get(self) -> u8 {
+    pub const fn get(self) -> u8 {
         self.0
     }
 }

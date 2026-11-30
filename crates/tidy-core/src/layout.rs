@@ -1,12 +1,16 @@
-//! Pages, grid and the decoded layout (O§2.3).
+//! Pages, grid and the layout (O§2.3).
 //!
-//! PR 1 only builds a `Layout` from a decode. Placement, `Layout::new` limit checks and edit
-//! ops come in PR 2.
+//! A `Layout` comes from two places. `decode` builds one leniently: device reality outranks our
+//! model of it, so the result may break a limit, and then it is locked or view-only. [`Layout::new`]
+//! is the checked constructor. Every edit goes through it, so a layout an edit returns meets
+//! every limit.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::id::{Cell, ItemId, PageKey};
-use crate::item::{DockTile, Tile};
+use crate::id::{Cell, FolderKey, ItemId, PageKey};
+use crate::item::{DockTile, Folder, Tile};
+use crate::place::{PlaceError, place_page};
 use crate::raw::RawDict;
 
 /// Where the grid numbers came from.
@@ -63,16 +67,48 @@ pub enum PageLock {
 }
 
 /// Pinned cells (spec §6). Never filled from a read (P18).
+///
+/// Plain data. [`Layout::new`] checks that each pin names a pinnable tile of its page and that
+/// the pins do not overlap.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pins(Vec<(ItemId, Cell)>);
 
 impl Pins {
+    /// Pins in the given order. Nothing is checked here.
+    pub fn new(pins: Vec<(ItemId, Cell)>) -> Self {
+        Self(pins)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &(ItemId, Cell)> {
         self.0.iter()
+    }
+
+    /// The pinned cell of `id`.
+    pub fn get(&self, id: &ItemId) -> Option<Cell> {
+        self.0.iter().find(|(i, _)| i == id).map(|(_, c)| *c)
+    }
+
+    /// Pin `id` at `cell`, replacing an earlier pin of the same item.
+    pub(crate) fn set(&mut self, id: ItemId, cell: Cell) {
+        match self.0.iter_mut().find(|(i, _)| *i == id) {
+            Some(entry) => entry.1 = cell,
+            None => self.0.push((id, cell)),
+        }
+    }
+
+    /// Remove the pin of `id`. Returns whether there was one.
+    pub(crate) fn remove(&mut self, id: &ItemId) -> bool {
+        let before = self.0.len();
+        self.0.retain(|(i, _)| i != id);
+        self.0.len() != before
     }
 }
 
@@ -85,6 +121,16 @@ pub struct Page {
 }
 
 impl Page {
+    /// An unlocked page. Only `decode` can lock a page.
+    pub fn new(key: PageKey, tiles: Vec<Tile>, pins: Pins) -> Self {
+        Self {
+            key,
+            tiles,
+            pins,
+            lock: None,
+        }
+    }
+
     pub fn key(&self) -> PageKey {
         self.key
     }
@@ -115,7 +161,39 @@ pub enum ReadOnly {
     DockDoesNotFitModel,
 }
 
-/// The decoded Home Screen. Fields are private.
+/// A layout breaks a limit. See [`Layout::new`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LayoutError {
+    /// Zero columns, zero rows, zero folder page slots, or more than 32 cells.
+    #[error("grid {cols} x {rows} with {folder_page_slots} folder slots is not usable")]
+    BadGrid {
+        cols: u8,
+        rows: u8,
+        folder_page_slots: u8,
+    },
+    #[error("dock has {found} items, the grid allows {max} (P16)")]
+    DockOverCapacity { found: usize, max: u8 },
+    #[error("layout has {found} pages, the grid allows {max} (P15)")]
+    TooManyPages { found: usize, max: u8 },
+    #[error("two pages share key {}", .0.get())]
+    DuplicatePageKey(PageKey),
+    #[error("item appears more than once: {0:?}")]
+    DuplicateId(ItemId),
+    #[error("page {} does not fit: {error}", .page.get())]
+    PageDoesNotFit { page: PageKey, error: PlaceError },
+    #[error("a pin on page {} is on an item that cannot be pinned: {item:?}", .page.get())]
+    PinNotPinnable { page: PageKey, item: ItemId },
+    #[error("folder {} has no pages", .0.get())]
+    EmptyFolder(FolderKey),
+    #[error("folder {} has {found} icons on one page, the grid allows {max}", .folder.get())]
+    FolderPageOverCapacity {
+        folder: FolderKey,
+        found: usize,
+        max: u8,
+    },
+}
+
+/// The Home Screen. Fields are private.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     grid: Arc<Grid>,
@@ -125,6 +203,58 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The checked constructor, and the only one outside `decode`. Every edit returns through it.
+    ///
+    /// Empty pages are dropped (P17). Then it checks:
+    ///
+    /// - the grid is usable (1 to 32 cells, a folder page holds at least 1 icon);
+    /// - the dock has at most `dock_slots` items, the layout at most `max_pages` pages (P15, P16);
+    /// - page keys and item ids are unique, over the dock, pages and folders;
+    /// - every folder has a page, and no folder page is over `folder_page_slots`;
+    /// - every page places in 2-D with its pins ([`place_page`], P16);
+    /// - every pin is on a pinnable tile of its page.
+    ///
+    /// A locked page (see [`PageLock`]) is shown as the phone sent it. It keeps its place, and
+    /// only the page key and id checks look at it. The result is never read-only.
+    pub fn new(
+        grid: Arc<Grid>,
+        dock: Arc<Vec<DockTile>>,
+        pages: Vec<Arc<Page>>,
+    ) -> Result<Self, LayoutError> {
+        check_grid(&grid)?;
+        if dock.len() > usize::from(grid.dock_slots) {
+            return Err(LayoutError::DockOverCapacity {
+                found: dock.len(),
+                max: grid.dock_slots,
+            });
+        }
+        let pages: Vec<Arc<Page>> = pages.into_iter().filter(|p| !p.tiles.is_empty()).collect();
+        if pages.len() > usize::from(grid.max_pages) {
+            return Err(LayoutError::TooManyPages {
+                found: pages.len(),
+                max: grid.max_pages,
+            });
+        }
+
+        let mut keys = HashSet::with_capacity(pages.len());
+        let mut ids = HashSet::new();
+        for t in dock.iter() {
+            check_dock_tile(t, &grid, &mut ids)?;
+        }
+        for p in &pages {
+            if !keys.insert(p.key) {
+                return Err(LayoutError::DuplicatePageKey(p.key));
+            }
+            check_page(p, &grid, &mut ids)?;
+        }
+        Ok(Self {
+            grid,
+            dock,
+            pages,
+            read_only: None,
+        })
+    }
+
     /// Decode output. Limits are not enforced: device reality outranks our model of it.
     pub(crate) fn from_decoded(
         grid: Arc<Grid>,
@@ -161,9 +291,100 @@ impl Layout {
     }
 }
 
+fn check_grid(g: &Grid) -> Result<(), LayoutError> {
+    let cells = g.cells();
+    if g.cols == 0 || g.rows == 0 || g.folder_page_slots == 0 || cells > 32 {
+        return Err(LayoutError::BadGrid {
+            cols: g.cols,
+            rows: g.rows,
+            folder_page_slots: g.folder_page_slots,
+        });
+    }
+    Ok(())
+}
+
+fn claim(ids: &mut HashSet<ItemId>, id: ItemId) -> Result<(), LayoutError> {
+    if ids.insert(id.clone()) {
+        Ok(())
+    } else {
+        Err(LayoutError::DuplicateId(id))
+    }
+}
+
+/// Ids of a folder and its icons. With `limits`, also its page and icon counts.
+fn check_folder(
+    f: &Folder,
+    limits: Option<&Grid>,
+    ids: &mut HashSet<ItemId>,
+) -> Result<(), LayoutError> {
+    claim(ids, f.id())?;
+    for icon in f.icons() {
+        claim(ids, icon.id.clone())?;
+    }
+    if let Some(g) = limits {
+        if f.pages.is_empty() {
+            return Err(LayoutError::EmptyFolder(f.key));
+        }
+        if let Some(p) = f
+            .pages
+            .iter()
+            .find(|p| p.len() > usize::from(g.folder_page_slots))
+        {
+            return Err(LayoutError::FolderPageOverCapacity {
+                folder: f.key,
+                found: p.len(),
+                max: g.folder_page_slots,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_dock_tile(t: &DockTile, g: &Grid, ids: &mut HashSet<ItemId>) -> Result<(), LayoutError> {
+    match t {
+        DockTile::Icon(i) => claim(ids, i.id.clone()),
+        DockTile::Folder(f) => check_folder(f, Some(g), ids),
+    }
+}
+
+fn check_page(p: &Page, g: &Grid, ids: &mut HashSet<ItemId>) -> Result<(), LayoutError> {
+    let limits = p.lock.is_none().then_some(g);
+    for t in &p.tiles {
+        match t {
+            Tile::Folder(f) => check_folder(f, limits, ids)?,
+            other => claim(ids, other.id())?,
+        }
+    }
+    if p.lock.is_some() {
+        return Ok(());
+    }
+    for (id, _) in p.pins.iter() {
+        if let Some(t) = p.tiles.iter().find(|t| t.id() == *id)
+            && !t.is_pinnable()
+        {
+            return Err(LayoutError::PinNotPinnable {
+                page: p.key,
+                item: id.clone(),
+            });
+        }
+    }
+    place_page(g, &p.tiles, &p.pins)
+        .map_err(|error| LayoutError::PageDoesNotFit { page: p.key, error })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::KeyAlloc;
+    use crate::item::WidgetSize::{Large, Medium};
+    use crate::testkit::{
+        apps_page, dock, folder, icon, id, layout, locked, page, unknown, web_clip, wid,
+    };
+
+    fn new(dock: Vec<DockTile>, pages: Vec<Arc<Page>>) -> Result<Layout, LayoutError> {
+        Layout::new(Arc::new(Grid::default()), Arc::new(dock), pages)
+    }
 
     #[test]
     fn default_grid_is_the_iphone_grid() {
@@ -180,5 +401,294 @@ mod tests {
         );
         assert_eq!(g.cells(), 24);
         assert_eq!(g.source, GridSource::Defaults);
+    }
+
+    #[test]
+    fn a_valid_layout_is_accepted_and_not_read_only() {
+        let mut k = KeyAlloc::new();
+        let l = new(dock(&[1, 2, 3, 4]), vec![apps_page(&mut k, 10, 24)]).unwrap();
+        assert_eq!(l.pages().len(), 1);
+        assert_eq!(l.read_only(), None);
+    }
+
+    #[test]
+    fn empty_pages_are_dropped() {
+        let mut k = KeyAlloc::new();
+        let l = new(
+            vec![],
+            vec![
+                page(&mut k, vec![]),
+                apps_page(&mut k, 1, 2),
+                page(&mut k, vec![]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(l.pages().len(), 1);
+    }
+
+    #[test]
+    fn dock_over_slots_is_refused() {
+        assert_eq!(
+            new(dock(&[1, 2, 3, 4, 5]), vec![]),
+            Err(LayoutError::DockOverCapacity { found: 5, max: 4 })
+        );
+    }
+
+    #[test]
+    fn more_than_max_pages_is_refused() {
+        let mut k = KeyAlloc::new();
+        let pages: Vec<_> = (0..16).map(|i| apps_page(&mut k, i * 10, 1)).collect();
+        assert_eq!(
+            new(vec![], pages[..15].to_vec()).map(|l| l.pages().len()),
+            Ok(15)
+        );
+        assert_eq!(
+            new(vec![], pages),
+            Err(LayoutError::TooManyPages { found: 16, max: 15 })
+        );
+    }
+
+    #[test]
+    fn empty_pages_do_not_count_toward_max_pages() {
+        let mut k = KeyAlloc::new();
+        let mut pages: Vec<_> = (0..15).map(|i| apps_page(&mut k, i * 10, 1)).collect();
+        pages.push(page(&mut k, vec![]));
+        assert!(new(vec![], pages).is_ok());
+    }
+
+    #[test]
+    fn page_over_24_cells_is_refused() {
+        let mut k = KeyAlloc::new();
+        let p = apps_page(&mut k, 1, 25);
+        let key = p.key();
+        assert_eq!(
+            new(vec![], vec![p]),
+            Err(LayoutError::PageDoesNotFit {
+                page: key,
+                error: PlaceError::Unplaceable { tile: 24 }
+            })
+        );
+    }
+
+    #[test]
+    fn page_that_fits_by_count_but_not_in_2d_is_refused() {
+        let mut k = KeyAlloc::new();
+        let mut p = Page::new(
+            k.page(),
+            vec![wid(Medium, 9), icon(1), icon(2), icon(3)],
+            Pins::new(vec![
+                (id(1), Cell::new(1).unwrap()),
+                (id(2), Cell::new(9).unwrap()),
+                (id(3), Cell::new(17).unwrap()),
+            ]),
+        );
+        assert!(matches!(
+            new(vec![], vec![Arc::new(p.clone())]),
+            Err(LayoutError::PageDoesNotFit {
+                error: PlaceError::Unplaceable { tile: 0 },
+                ..
+            })
+        ));
+        p.pins.remove(&id(2));
+        assert!(new(vec![], vec![Arc::new(p)]).is_ok());
+    }
+
+    #[test]
+    fn two_large_widgets_do_not_fit() {
+        let mut k = KeyAlloc::new();
+        let p = page(&mut k, vec![wid(Large, 1), wid(Large, 2)]);
+        assert!(matches!(
+            new(vec![], vec![p]),
+            Err(LayoutError::PageDoesNotFit { .. })
+        ));
+    }
+
+    #[test]
+    fn folder_page_over_slots_is_refused() {
+        let mut k = KeyAlloc::new();
+        let ok = folder(&mut k, &[&[1, 2, 3, 4, 5, 6, 7, 8, 9]]);
+        assert!(new(vec![], vec![page(&mut k, vec![Tile::Folder(ok)])]).is_ok());
+        let big = folder(&mut k, &[&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]);
+        let key = big.key();
+        assert_eq!(
+            new(vec![], vec![page(&mut k, vec![Tile::Folder(big)])]),
+            Err(LayoutError::FolderPageOverCapacity {
+                folder: key,
+                found: 10,
+                max: 9
+            })
+        );
+    }
+
+    #[test]
+    fn dock_folder_is_checked_like_a_page_folder() {
+        let mut k = KeyAlloc::new();
+        let big = folder(&mut k, &[&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]);
+        assert!(matches!(
+            new(vec![DockTile::Folder(big)], vec![]),
+            Err(LayoutError::FolderPageOverCapacity { .. })
+        ));
+    }
+
+    #[test]
+    fn a_folder_without_pages_is_refused() {
+        let mut k = KeyAlloc::new();
+        let mut f = folder(&mut k, &[&[1]]);
+        let key = f.key();
+        f.pages.clear();
+        assert_eq!(
+            new(vec![], vec![page(&mut k, vec![Tile::Folder(f)])]),
+            Err(LayoutError::EmptyFolder(key))
+        );
+    }
+
+    #[test]
+    fn duplicate_ids_are_refused_across_dock_pages_and_folders() {
+        let mut k = KeyAlloc::new();
+        let p1 = apps_page(&mut k, 1, 2);
+        let p2 = apps_page(&mut k, 2, 2);
+        assert_eq!(
+            new(vec![], vec![p1.clone(), p2]),
+            Err(LayoutError::DuplicateId(id(2)))
+        );
+        assert_eq!(
+            new(dock(&[1]), vec![p1.clone()]),
+            Err(LayoutError::DuplicateId(id(1)))
+        );
+        let f = folder(&mut k, &[&[2]]);
+        assert_eq!(
+            new(vec![], vec![p1, page(&mut k, vec![Tile::Folder(f)])]),
+            Err(LayoutError::DuplicateId(id(2)))
+        );
+    }
+
+    #[test]
+    fn duplicate_page_keys_are_refused() {
+        let mut k = KeyAlloc::new();
+        let p = apps_page(&mut k, 1, 1);
+        let mut q = (*apps_page(&mut k, 5, 1)).clone();
+        q.key = p.key;
+        assert_eq!(
+            new(vec![], vec![p.clone(), Arc::new(q)]),
+            Err(LayoutError::DuplicatePageKey(p.key))
+        );
+    }
+
+    #[test]
+    fn pins_need_a_pinnable_tile_on_the_page() {
+        let mut k = KeyAlloc::new();
+        let f = folder(&mut k, &[&[5]]);
+        let fid = f.id();
+        let tiles = vec![
+            icon(1),
+            Tile::Icon(web_clip(2)),
+            Tile::Icon(unknown(3)),
+            wid(Medium, 4),
+            Tile::Folder(f),
+        ];
+        let key = k.page();
+        let with = |item: ItemId| {
+            let pins = Pins::new(vec![(item, Cell::new(20).unwrap())]);
+            new(vec![], vec![Arc::new(Page::new(key, tiles.clone(), pins))])
+        };
+        assert!(with(id(1)).is_ok());
+        assert!(with(id(2)).is_ok());
+        for bad in [id(3), id(4), fid] {
+            assert_eq!(
+                with(bad.clone()),
+                Err(LayoutError::PinNotPinnable {
+                    page: key,
+                    item: bad
+                })
+            );
+        }
+        assert!(matches!(
+            with(id(9)),
+            Err(LayoutError::PageDoesNotFit {
+                error: PlaceError::PinNotOnPage(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn two_pins_on_one_cell_are_refused() {
+        let mut k = KeyAlloc::new();
+        let c = Cell::new(3).unwrap();
+        let pins = Pins::new(vec![(id(1), c), (id(2), c)]);
+        let p = Arc::new(Page::new(k.page(), vec![icon(1), icon(2)], pins));
+        assert!(matches!(
+            new(vec![], vec![p]),
+            Err(LayoutError::PageDoesNotFit {
+                error: PlaceError::PinOverlap(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn bad_grids_are_refused() {
+        let bad = |g: Grid| Layout::new(Arc::new(g), Arc::new(vec![]), vec![]);
+        for g in [
+            Grid {
+                cols: 0,
+                ..Grid::default()
+            },
+            Grid {
+                rows: 0,
+                ..Grid::default()
+            },
+            Grid {
+                cols: 8,
+                rows: 5,
+                ..Grid::default()
+            },
+            Grid {
+                folder_page_slots: 0,
+                ..Grid::default()
+            },
+        ] {
+            assert!(matches!(bad(g), Err(LayoutError::BadGrid { .. })));
+        }
+        let wide = Grid {
+            cols: 8,
+            rows: 4,
+            ..Grid::default()
+        };
+        assert!(bad(wide).is_ok());
+    }
+
+    #[test]
+    fn a_locked_page_is_exempt_from_fit_and_pin_checks() {
+        let mut k = KeyAlloc::new();
+        let over = apps_page(&mut k, 1, 30);
+        let l = locked(&over, PageLock::DoesNotFitModel);
+        let out = new(dock(&[100]), vec![l.clone()]).unwrap();
+        assert!(Arc::ptr_eq(&out.pages()[0], &l));
+        // Ids still must be unique.
+        let dup = apps_page(&mut k, 29, 2);
+        assert_eq!(
+            new(vec![], vec![l, dup]),
+            Err(LayoutError::DuplicateId(id(29)))
+        );
+    }
+
+    #[test]
+    fn pins_get_set_remove() {
+        let mut p = Pins::default();
+        let (a, b) = (Cell::new(1).unwrap(), Cell::new(2).unwrap());
+        p.set(id(1), a);
+        p.set(id(1), b);
+        assert_eq!((p.len(), p.get(&id(1))), (1, Some(b)));
+        assert!(p.remove(&id(1)));
+        assert!(!p.remove(&id(1)));
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn layout_helper_builds_a_valid_layout() {
+        let mut k = KeyAlloc::new();
+        let l = layout(dock(&[1]), vec![apps_page(&mut k, 10, 3)]);
+        assert_eq!(l.dock().len(), 1);
     }
 }

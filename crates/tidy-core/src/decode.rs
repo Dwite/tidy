@@ -22,6 +22,7 @@ use crate::item::{
 use crate::keys::{Score, unambiguous_matches};
 use crate::layout::{Grid, Layout, Page, PageLock, Pins, ReadOnly};
 use crate::nonempty::NonEmptyVec;
+use crate::place::place_page;
 use crate::raw::{RawDict, RawReply};
 
 /// Decode failed. The reply is not an icon state.
@@ -76,7 +77,7 @@ pub enum DecodeNote {
         found: usize,
         slots: u8,
     },
-    /// The page needs more cells than the grid has.
+    /// The page does not place on the grid: too many cells, or no free spot for a widget (2-D).
     PageOverCapacity {
         page: usize,
     },
@@ -509,10 +510,8 @@ fn page_lock(tiles: &[Tile], non_model: bool, grid: &Grid) -> (Option<PageLock>,
     if non_model {
         return (Some(PageLock::DoesNotFitModel), false);
     }
-    // Necessary, not sufficient (P16): a page can pass the linear count and still not fit in 2-D.
-    // The 2-D placement check arrives with `place_page` in PR 2.
-    let cells: u32 = tiles.iter().filter_map(Tile::cells).map(u32::from).sum();
-    if cells > u32::from(grid.cells()) {
+    // Linear cell count is necessary, not sufficient (P16). Placement is 2-D.
+    if place_page(grid, tiles, &Pins::default()).is_err() {
         return (Some(PageLock::DoesNotFitModel), true);
     }
     (None, false)
