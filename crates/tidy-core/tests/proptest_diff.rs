@@ -87,6 +87,7 @@ fn arb_page(twins: bool) -> impl Strategy<Value = Vec<Shape>> {
             let breaker = match k {
                 0 | 1 => Shape::OpaqueUnsized,
                 2 => Shape::Bare,
+                3 => Shape::Nested,
                 _ => return p,
             };
             p.insert(at.index(p.len() + 1), breaker);
@@ -306,6 +307,11 @@ enum PhoneEdit {
     SwapPages {
         page: usize,
     },
+    /// Every dictionary in the lists a page holds (entries decode keeps no tile for) comes in
+    /// the reverse key order.
+    NestedKeyOrder {
+        page: usize,
+    },
     /// The phone rewrites `iconModDate` of an item: in its own dictionary, or in every
     /// dictionary nested in it (a stack's elements, say). Not a change for `diff` or `replay`.
     ModDate {
@@ -340,6 +346,7 @@ fn arb_phone_edit() -> impl Strategy<Value = PhoneEdit> {
         1 => n.clone().prop_map(|folder| PhoneEdit::FolderField { folder }),
         1 => n.clone().prop_map(|folder| PhoneEdit::FolderKeyOrder { folder }),
         1 => n.clone().prop_map(|page| PhoneEdit::SwapPages { page }),
+        1 => n.clone().prop_map(|page| PhoneEdit::NestedKeyOrder { page }),
         2 => arb_mod_date(),
     ]
 }
@@ -739,6 +746,17 @@ fn phone(v: &Value, edits: &[PhoneEdit]) -> RawReply {
                     top.swap(at, at + 1);
                 }
             }
+            PhoneEdit::NestedKeyOrder { page } => {
+                let top = v.as_array_mut().unwrap();
+                if top.len() > 1 {
+                    let at = 1 + page % (top.len() - 1);
+                    for entry in top[at].as_array_mut().unwrap() {
+                        if let Value::Array(_) = entry {
+                            reverse_keys(entry);
+                        }
+                    }
+                }
+            }
             PhoneEdit::ModDate { item, nested, tick } => {
                 if let Some((path, i)) = pick(&all, *item)
                     && let Some(d) = list_mut(&mut v, path).unwrap()[i].as_dictionary_mut()
@@ -789,6 +807,27 @@ fn stamp_nested(d: &mut plist::Dictionary, date: &Value) {
             Value::Array(a) => work.extend(a.iter_mut()),
             _ => {}
         }
+    }
+}
+
+/// Every dictionary in `v`, at any depth, in the reverse key order.
+fn reverse_keys(v: &mut Value) {
+    match v {
+        Value::Dictionary(d) => {
+            let mut pairs: Vec<(String, Value)> =
+                d.iter().map(|(k, x)| (k.clone(), x.clone())).collect();
+            pairs.reverse();
+            for (_, x) in &mut pairs {
+                reverse_keys(x);
+            }
+            *d = pairs.into_iter().collect();
+        }
+        Value::Array(a) => {
+            for x in a {
+                reverse_keys(x);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1138,6 +1177,16 @@ fn without_mod_dates(v: &Value) -> Value {
     }
 }
 
+/// A page's raw entries as the oracle compares them: [`without_mod_dates`], written as a binary
+/// plist, which keeps key order and value types.
+fn entries_bytes(entries: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    without_mod_dates(&Value::Array(entries.to_vec()))
+        .to_writer_binary(&mut out)
+        .unwrap();
+    out
+}
+
 /// An item's dictionary as the oracle compares it: [`without_mod_dates`]. `RawDict` `==` sees
 /// key order and value types.
 fn kept(raw: &RawDict) -> RawDict {
@@ -1203,6 +1252,8 @@ enum Version {
         tiles: Vec<Item>,
         pins: Vec<(ItemId, Cell)>,
         lock: Option<PageLock>,
+        /// The raw entries of a page decode did not fully model, as [`entries_bytes`] gives them.
+        exact: Option<Vec<u8>>,
     },
     Folder(FolderVersion),
 }
@@ -1231,6 +1282,7 @@ fn versions(l: &Layout) -> BTreeMap<Part, Version> {
                 tiles: p.tiles().iter().map(item).collect(),
                 pins,
                 lock: p.lock().cloned(),
+                exact: p.raw_entries().map(entries_bytes),
             },
         );
     }
@@ -1332,6 +1384,7 @@ fn named_here(c: &Change) -> Vec<Part> {
         Change::FolderDissolved { key, from } => vec![Part::Folder(*key), of(from.container)],
         Change::PageCount { .. } => vec![Part::Pages],
         Change::PageAdded { key, .. } => vec![Part::Pages, Part::Page(*key)],
+        Change::PageEdited { key, .. } => vec![Part::Page(*key)],
         Change::Pinned { page, .. } | Change::Unpinned { page, .. } => vec![Part::Page(*page)],
     }
 }
@@ -1718,6 +1771,39 @@ proptest! {
         prop_assert_eq!(versions(s.base()), versions(&a));
         prop_assert_eq!(brief(s.layout()), brief(&b));
         prop_assert_eq!(versions(s.layout()), versions(&b));
+    }
+
+    /// `diff` and the oracle see the same changes: every part on both sides whose version
+    /// changed (a page's raw entries included) is named by a change of `diff`. The page list
+    /// is left out: `diff` does not report the order of pages.
+    #[test]
+    fn diff_names_every_changed_part(
+        (dock, pages) in arb_state_with(true),
+        theirs in arb_phone_edits(),
+    ) {
+        let a_value = value(&dock, &pages);
+        let grid = || Arc::new(Grid::default());
+        let mut s = Session::read(&reply_of(&a_value), grid()).unwrap().0;
+        let a = s.layout().clone();
+        if s.reread(&phone(&a_value, &theirs), grid()).is_err() {
+            return Ok(());
+        }
+        let b = s.base().clone();
+        let held = [holders(&a), holders(&b)];
+        let seen: BTreeSet<Part> = diff(&a, &b).iter().flat_map(|c| named(c, &held)).collect();
+        let after = versions(&b);
+        for (part, v) in versions(&a) {
+            if part == Part::Pages {
+                continue;
+            }
+            if let Some(w) = after.get(&part) {
+                prop_assert!(
+                    v == *w || seen.contains(&part),
+                    "{:?} changed and diff does not name it\n{:?}\n{:?}",
+                    part, v, w
+                );
+            }
+        }
     }
 
     /// The phone made its own edits with the edit ops, on the same session.

@@ -18,8 +18,10 @@
 //! Places in a change are indices in the container as it stands in the layout the change names:
 //! `from` is a place in `before`, `to` is a place in `after`.
 //!
-//! An item with one id on both sides and other content is [`Change::Edited`], and a folder with
-//! one key on both sides and another dictionary or key order is [`Change::FolderEdited`]. Raw
+//! An item with one id on both sides and other content is [`Change::Edited`], a folder with
+//! one key on both sides and another dictionary or key order is [`Change::FolderEdited`], and a
+//! page with one key on both sides and another lock or other raw entries decode does not model
+//! is [`Change::PageEdited`]. Raw
 //! content compares with [`RawDict::unchanged`](crate::raw::RawDict): key order and value types
 //! count. Not compared by `diff`: the field the phone rewrites on its own (`iconModDate`, at any
 //! depth, see [`volatile`](crate::raw::volatile)), and the order of
@@ -146,6 +148,12 @@ pub enum Change {
     /// A page that `before` has no page for. `index` is its position among the pages of `after`.
     /// A page that `after` has no page for needs no change: it was emptied by the moves.
     PageAdded { key: PageKey, index: usize },
+    /// The page has the same key on both sides and another lock, or other raw entries where
+    /// decode does not fully model it (a bare string, a nested list, an item it cannot size).
+    /// Raw entries compare as items do: key order and value types count, `iconModDate` does
+    /// not. No edit op makes one: it comes from a read. `index` is its position among the pages
+    /// of `after`.
+    PageEdited { key: PageKey, index: usize },
     Pinned {
         item: ItemId,
         page: PageKey,

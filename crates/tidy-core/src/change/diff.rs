@@ -284,7 +284,7 @@ pub fn diff(before: &Layout, after: &Layout) -> ChangeSet {
     item_changes(&a, &b, &mut out);
     leaving(&a, &b, &mut out);
     renames(&a, &b, &mut out);
-    page_changes(before, after, &mut out);
+    page_changes(before, after, &skip, &mut out);
     pin_changes(&a, &b, &mut out);
 
     let pos_before = page_positions(before);
@@ -434,20 +434,31 @@ fn renames(a: &Index, b: &Index, out: &mut Vec<Change>) {
     }
 }
 
-fn page_changes(before: &Layout, after: &Layout, out: &mut Vec<Change>) {
+/// The page count, new pages, and pages whose lock or unmodeled raw entries changed
+/// ([`Page::same_untiled`](crate::layout::Page), as `replay` sees them). `shared` pages are the
+/// same `Arc` on both sides.
+fn page_changes(before: &Layout, after: &Layout, shared: &HashSet<PageKey>, out: &mut Vec<Change>) {
     if before.pages().len() != after.pages().len() {
         out.push(Change::PageCount {
             from: before.pages().len(),
             to: after.pages().len(),
         });
     }
-    let known: HashSet<PageKey> = before.pages().iter().map(|p| p.key()).collect();
+    let known: HashMap<PageKey, &crate::layout::Page> =
+        before.pages().iter().map(|p| (p.key(), &**p)).collect();
     for (i, p) in after.pages().iter().enumerate() {
-        if !known.contains(&p.key()) {
-            out.push(Change::PageAdded {
+        match known.get(&p.key()) {
+            None => out.push(Change::PageAdded {
                 key: p.key(),
                 index: i,
-            });
+            }),
+            Some(b) if !shared.contains(&p.key()) && !b.same_untiled(p) => {
+                out.push(Change::PageEdited {
+                    key: p.key(),
+                    index: i,
+                });
+            }
+            Some(_) => {}
         }
     }
 }
@@ -511,7 +522,8 @@ fn container_rank(
     }
 }
 
-/// Group, container, position. Groups: page count, new pages, placed changes, renames, pins.
+/// Group, container, position. Groups: page count, new and edited pages, placed changes,
+/// renames, pins.
 fn sort_key(
     c: &Change,
     pos_before: &HashMap<PageKey, usize>,
@@ -524,6 +536,7 @@ fn sort_key(
     match c {
         Change::PageCount { .. } => (0, 0, 0, 0, 0, 0),
         Change::PageAdded { index, .. } => (1, 0, 0, 0, *index, 0),
+        Change::PageEdited { index, .. } => (1, 0, 0, 0, *index, 1),
         Change::Moved { to: p, .. }
         | Change::ToLibrary { from: p, .. }
         | Change::FromLibrary { to: p, .. }

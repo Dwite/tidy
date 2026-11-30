@@ -27,6 +27,8 @@ pub enum Shape {
     Folder(Vec<usize>),
     /// A bare string, not a dictionary: decode keeps no tile for it, and the page locks.
     Bare,
+    /// A list that holds a dictionary `{x, y}`: decode keeps no tile for it, and the page locks.
+    Nested,
     /// The app of the item before it once more: when that item is an app, decode gives both
     /// copies an anonymous id.
     Twin,
@@ -109,6 +111,10 @@ fn item(shape: &Shape, n: &mut u32) -> Value {
             dict(pairs)
         }
         Shape::Bare => s("bare"),
+        Shape::Nested => Value::Array(vec![dict(vec![
+            ("x", Value::Integer(1.into())),
+            ("y", Value::Integer(2.into())),
+        ])]),
         Shape::Twin => {
             let id = format!("com.example.app{n}");
             dict(vec![

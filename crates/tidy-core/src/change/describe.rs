@@ -335,6 +335,9 @@ impl Change {
                 format!("Change the page count from {from} to {to}")
             }
             Change::PageAdded { index, .. } => format!("Add page {}", index + 1),
+            Change::PageEdited { index, .. } => {
+                format!("Change data tidy does not show on page {}", index + 1)
+            }
             Change::Pinned { item, page, cell } => format!(
                 "Pin {} to {}",
                 names.item(item),

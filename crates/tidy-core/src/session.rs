@@ -566,7 +566,7 @@ mod tests {
 
     #[test]
     fn replay_sees_another_key_order_on_a_locked_page() {
-        use crate::change::{Conflict, Lost, Part};
+        use crate::change::{Change, Conflict, Lost};
         use crate::layout::Page;
         let read = |r: &RawReply| {
             Session::read(r, Arc::new(Grid::default()))
@@ -594,10 +594,48 @@ mod tests {
         );
         assert_ne!(draft, base);
         let r = replay(&base, &draft, &base).unwrap();
+        // `diff` sees it too, so the conflict names the change.
         assert_eq!(
             r.conflicts,
             vec![Conflict {
-                lost: Lost::Part(Part::Page(p2)),
+                lost: Lost::Change(Change::PageEdited { key: p2, index: 1 }),
+                reason: ConflictReason::Locked(p2),
+            }]
+        );
+        assert_eq!(r.layout, base);
+    }
+
+    /// Review round 7, finding 2: a page with no modeled tile (one nested list) comes back with
+    /// a nested dictionary in another key order. `diff` names it, as `replay` sees it.
+    #[test]
+    fn diff_sees_another_key_order_on_a_page_with_no_tile() {
+        use crate::change::{Change, Conflict, Lost, diff};
+        let nested = |d: &str| {
+            RawReply::parse(crate::raw::xml_body_to_binary(&format!(
+                "<array><array/><array>{}</array><array><array><dict>{d}</dict></array></array></array>",
+                app(1)
+            )))
+            .unwrap()
+        };
+        let grid = || Arc::new(Grid::default());
+        let (mut s, _) = Session::read(&nested(XY), grid()).unwrap();
+        let base = s.base().clone();
+        assert_eq!(base.pages()[1].tiles(), []);
+        s.reread(&nested(YX), grid()).unwrap();
+        let p2 = base.pages()[1].key();
+        assert_eq!(s.base().pages()[1].key(), p2);
+        let edited = Change::PageEdited { key: p2, index: 1 };
+        assert_eq!(
+            diff(&base, s.base()).changes(),
+            std::slice::from_ref(&edited)
+        );
+        // A draft that holds the other key order loses it to a phone that kept the first: the
+        // conflict names the change, not the bare part.
+        let r = replay(&base, s.base(), &base).unwrap();
+        assert_eq!(
+            r.conflicts,
+            vec![Conflict {
+                lost: Lost::Change(edited),
                 reason: ConflictReason::Locked(p2),
             }]
         );

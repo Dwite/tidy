@@ -234,6 +234,24 @@ impl Page {
         self.lock.as_ref()
     }
 
+    /// The page's entries as the phone sent them, when decode did not fully model the page (see
+    /// [`Page::lock`]). `None` for a page decode modeled whole.
+    pub fn raw_entries(&self) -> Option<&[Value]> {
+        self.exact.as_ref().map(|e| &*e.entries)
+    }
+
+    /// No one changed what the page holds apart from its tiles and pins: the same lock, and the
+    /// same raw entries ([`Exact::unchanged`]) when decode did not fully model it. A page with
+    /// no modeled tile can differ here only. `diff` and `replay` both use this.
+    pub(crate) fn same_untiled(&self, other: &Self) -> bool {
+        self.lock == other.lock
+            && match (&self.exact, &other.exact) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.unchanged(b),
+                _ => false,
+            }
+    }
+
     /// No items at all. A locked page is never empty: it holds the item that locked it, even
     /// when that item has no tile (a bare string, say).
     pub(crate) fn is_empty(&self) -> bool {

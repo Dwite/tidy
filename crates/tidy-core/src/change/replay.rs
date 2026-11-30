@@ -98,6 +98,7 @@ impl Part {
             }
             Change::PageCount { .. } => vec![Part::Pages],
             Change::PageAdded { key, .. } => vec![Part::Pages, Part::Page(*key)],
+            Change::PageEdited { key, .. } => vec![Part::Page(*key)],
             Change::Pinned { page, .. } | Change::Unpinned { page, .. } => vec![Part::Page(*page)],
         }
     }
@@ -566,12 +567,7 @@ fn same(a: Option<View<'_>>, b: Option<View<'_>>) -> bool {
             same_entries(x.iter().map(Entry::dock), y.iter().map(Entry::dock))
         }
         (Some(View::Page(x)), Some(View::Page(y))) => {
-            x.lock() == y.lock()
-                && match (&x.exact, &y.exact) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.unchanged(b),
-                    _ => false,
-                }
+            x.same_untiled(y)
                 && sorted_pins(x) == sorted_pins(y)
                 && same_entries(
                     x.tiles().iter().map(Entry::tile),
