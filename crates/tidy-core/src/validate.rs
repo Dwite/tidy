@@ -149,7 +149,7 @@ pub enum Violation {
     FolderPageOverflow(FolderKey),
     /// The page does not place provably (K8): the two placement rules tidy knows, first fit
     /// with back-fill ([`place_page`]) and the order-preserving rule a read implies, disagree,
-    /// or the page holds a widget and is full enough that SpringBoard may move it (P25). Which
+    /// or the page holds a widget beside any other item, which SpringBoard may move (P25). Which
     /// rule the phone uses is inferred, not known `[inf]` (P16), so the page is refused instead
     /// of guessed.
     PlacementUnknown(PageKey),
@@ -956,7 +956,10 @@ impl<'a> Validator<'a> {
             walk_dock(t, &mut |n| self.node(n, &mut f));
             let built;
             let (wire, id) = match t {
-                DockTile::Icon(i) => (i.raw.as_dictionary(), i.id.clone()),
+                DockTile::Icon(i) => {
+                    built = wire_icon(i, self.cx.flags.date_precision);
+                    (&built, i.id.clone())
+                }
                 DockTile::Folder(fo) => {
                     built = self.wire_folder(fo);
                     (&built, fo.id())
@@ -997,7 +1000,10 @@ impl<'a> Validator<'a> {
     fn keep_tile(&self, t: &Tile, f: &mut Facts) {
         let built;
         let wire = match t {
-            Tile::Icon(i) => i.raw.as_dictionary(),
+            Tile::Icon(i) => {
+                built = wire_icon(i, self.cx.flags.date_precision);
+                &built
+            }
             Tile::Opaque(o) => o.raw().as_dictionary(),
             Tile::Widget(w) => {
                 built = wire_widget(w);

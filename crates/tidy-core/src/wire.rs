@@ -120,6 +120,29 @@ pub(crate) fn whole_second_date(d: Date) -> Date {
     Date::from(whole_second(SystemTime::from(d)))
 }
 
+/// `d` is held exactly by every form a date takes on the write path, so the phone keeps the
+/// date that was sent (`selfcheck::Keep` rule K9):
+///
+/// - the XML text tidy writes: RFC 3339 with up to 9 fraction digits, exact for any `SystemTime`;
+/// - a `SystemTime` on Windows, and the storage of the fake SpringBoard: whole 100 ns ticks;
+/// - an `f64` of seconds since 2001: the phone's `CFAbsoluteTime`, a binary write, a binary
+///   read back. Its seconds must be a binary fraction with at most 53 significant bits.
+///
+/// In nanoseconds: a multiple of 100 and of 5^9 (so that the seconds are `m / 2^9`), that is a
+/// whole number of 1/128 s. Whole seconds always pass. In years 0000 to 9999 the count of
+/// 1/128 s fits 53 bits. A date with any other fraction (a phone's `iconModDate`, say) is
+/// refused when it would go out as read; the `iconModDate` of a modeled icon goes out cut to a
+/// whole second ([`DatePrecision::Seconds`]).
+pub(crate) fn date_survives_the_write(d: Date) -> bool {
+    const TICK_NS: i128 = 100;
+    const F64_NS: i128 = 1_953_125; // 5^9
+    let nanos = match SystemTime::from(d).duration_since(UNIX_EPOCH) {
+        Ok(after) => i128::try_from(after.as_nanos()).unwrap_or(i128::MAX),
+        Err(e) => i128::try_from(e.duration().as_nanos()).map_or(i128::MIN, |n| -n),
+    };
+    nanos % TICK_NS == 0 && nanos % F64_NS == 0
+}
+
 /// Set every `Date` in `value` to a whole second (P33), at any depth. Iterative: a deep value
 /// cannot overflow the stack. `build_payload` does not use it: it cuts only the `iconModDate` of
 /// modeled icons (see [`DatePrecision`]). Tests use it to compare reads.

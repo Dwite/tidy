@@ -5,13 +5,19 @@
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
 
+#[path = "common/dates.rs"]
+mod dates;
+
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use plist::{Dictionary, Value};
+use plist::{Date, Dictionary, Value};
+use proptest::prelude::*;
 use sim_kit::{Read, inventory, plan, read, send, uuids};
 use tidy_core::{
-    Cell, DisplayId, Grid, ItemId, KeepRule, RawReply, Session, Violation, WireFlags, build_payload,
+    Cell, DisplayId, Grid, ItemId, KeepRule, RawError, RawMessage, RawReply, Session, Violation,
+    WireFlags, build_payload,
 };
 use tidy_sim::fixture::{folder, packed_page};
 use tidy_sim::{App, Icon, Quirks, SbState, SetOutcome, SimDevice};
@@ -294,6 +300,207 @@ fn r4_f3_a_widget_with_an_app_id_is_refused() {
     // A widget whose id is no installed app's still goes.
     let dev = phone_with(&["x.one", "x.other"], Quirks::ideal());
     assert_eq!(violations(&src, &inventory(&dev)), []);
+}
+
+// ---- 4: no XML construct or date a reader takes two ways ---------------------------------------
+
+fn xml_doc(body: &str) -> Bytes {
+    Bytes::from(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
+    ))
+}
+
+/// Finding 4a: `A<![CDATA[B]]>` read as `A` in tidy and `AB` in Apple's reader. A reply is binary
+/// only, and an XML message with CDATA is refused.
+#[test]
+fn r4_f4a_cdata_is_refused() {
+    let doc = xml_doc(
+        "<array><array/><array><dict><key>bundleIdentifier</key><string>x.one</string>\
+         <key>displayIdentifier</key><string>x.one</string>\
+         <key>displayName</key><string>A<![CDATA[B]]></string></dict></array></array>",
+    );
+    assert_eq!(RawReply::parse(doc.clone()), Err(RawError::NotBinary));
+    assert_eq!(RawMessage::parse(doc), Err(RawError::XmlCdata));
+}
+
+/// Finding 4b: the XML fractions `.1234567891` and `.1234567892` read as one date. Both are
+/// refused: a reply is binary only, and an XML message takes at most 9 fraction digits.
+#[test]
+fn r4_f4b_ten_fraction_digits_are_refused() {
+    for f in ["1234567891", "1234567892"] {
+        let doc = xml_doc(&format!("<date>2026-09-01T10:00:01.{f}Z</date>"));
+        assert_eq!(RawReply::parse(doc.clone()), Err(RawError::NotBinary));
+        assert_eq!(RawMessage::parse(doc), Err(RawError::XmlDate), "{f}");
+    }
+}
+
+/// A binary reply whose one app has `iconModDate` at `secs` seconds since 2001, as raw f64 bits.
+fn binary_dated(secs: f64) -> Bytes {
+    let mut out = Vec::new();
+    let marker = Date::from(UNIX_EPOCH + Duration::from_secs(978_307_201));
+    let state = Value::Array(vec![
+        Value::Array(vec![]),
+        Value::Array(vec![dict(vec![
+            ("bundleIdentifier", s("x.one")),
+            ("displayIdentifier", s("x.one")),
+            ("iconModDate", Value::Date(marker)),
+        ])]),
+    ]);
+    state.to_writer_binary(&mut out).unwrap();
+    let at = out
+        .windows(9)
+        .position(|w| w[0] == 0x33 && w[1..] == 1.0f64.to_be_bytes())
+        .expect("the marker date");
+    out[at + 1..at + 9].copy_from_slice(&secs.to_be_bytes());
+    Bytes::from(out)
+}
+
+fn icon_date(r: &RawReply) -> Value {
+    r.value().as_array().unwrap()[1].as_array().unwrap()[0]
+        .as_dictionary()
+        .unwrap()["iconModDate"]
+        .clone()
+}
+
+proptest! {
+    /// Finding 4b, binary: two binary dates with different bits never read as one value. The
+    /// oracle is the bits on the wire.
+    #[test]
+    fn r4_f4b_distinct_binary_dates_read_as_distinct_values(
+        secs in 0.0f64..1.0e9,
+        steps in 1u64..64,
+    ) {
+        let a = secs;
+        let b = f64::from_bits(secs.to_bits() + steps);
+        if let (Ok(x), Ok(y)) = (RawReply::parse(binary_dated(a)), RawReply::parse(binary_dated(b))) {
+            prop_assert_ne!(icon_date(&x), icon_date(&y));
+        }
+    }
+}
+
+/// A binary source: an app-predictions item alone on page 1, its `futureDate` at `date`, and
+/// `x.one` on page 2. The item is opaque: its date goes out as read.
+fn opaque_dated(date: SystemTime) -> Option<Read> {
+    let item = dict(vec![
+        ("displayIdentifier", s("x.predictions")),
+        ("elementType", s("appPredictions")),
+        ("gridSize", s("medium")),
+        ("futureDate", Value::Date(Date::from(date))),
+    ]);
+    let mut out = Vec::new();
+    Value::Array(vec![
+        Value::Array(vec![]),
+        Value::Array(vec![item]),
+        Value::Array(vec![app("x.one")]),
+    ])
+    .to_writer_binary(&mut out)
+    .unwrap();
+    // A date `SystemTime` here does not keep is refused at the read (see `common/dates.rs`).
+    let reply = RawReply::parse(Bytes::from(out)).ok()?;
+    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    Some(Read { reply, session })
+}
+
+/// The `futureDate` the sim holds after a write.
+fn held_date(dev: &mut SimDevice) -> Option<Value> {
+    let back = Value::from_reader(std::io::Cursor::new(dev.get_icon_state())).unwrap();
+    back.as_array()?
+        .iter()
+        .flat_map(|l| l.as_array().into_iter().flatten())
+        .find_map(|v| v.as_dictionary()?.get("futureDate").cloned())
+}
+
+/// The date read back from a binary plist write of `d`: the form a phone stores (an `f64`).
+fn binary_round_trip(d: &Value) -> Value {
+    let mut out = Vec::new();
+    Value::Array(vec![d.clone()])
+        .to_writer_binary(&mut out)
+        .unwrap();
+    Value::from_reader(std::io::Cursor::new(out))
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .clone()
+}
+
+/// Finding 4c: an opaque date 99 ns past a second went out as read, and the iOS 27.2 sim stored
+/// it as the second. A date goes out only when every form on the write path holds it exactly
+/// (K9): here it is refused.
+#[test]
+fn r4_f4c_a_date_off_the_write_grid_is_refused() {
+    let date = UNIX_EPOCH + Duration::new(978_307_201, 99);
+    let tick = dates::system_time_tick();
+    // Read back where `SystemTime` keeps 1 ns (macOS, Linux); refused at the read on Windows.
+    let Some(src) = opaque_dated(date) else {
+        assert_ne!(tick, 1, "the date reads back where SystemTime steps 1 ns");
+        return;
+    };
+    let dev = phone_with(&["x.one"], Quirks::ios27_2());
+    let v = violations(&src, &inventory(&dev));
+    assert!(not_kept(&v, KeepRule::Date), "{v:?}");
+    // The hazard: the sim stores the date on its 100 ns grid.
+    let mut dev = phone_with(&["x.one"], Quirks::ios27_2());
+    let state = Value::Array(vec![
+        Value::Array(vec![]),
+        src.reply.value().as_array().unwrap()[1].clone(),
+        src.reply.value().as_array().unwrap()[2].clone(),
+    ]);
+    assert!(matches!(
+        dev.set_icon_state(&frame(&state)).outcome,
+        SetOutcome::Applied(_)
+    ));
+    assert_ne!(held_date(&mut dev), Some(Value::Date(Date::from(date))));
+}
+
+/// Finding 4c, the property: a date with any fraction is refused, or goes out and is held
+/// exactly by every sim profile and by a binary plist write (the phone's `f64`). The oracles
+/// are the sim and `plist`, not the code under test.
+#[test]
+fn r4_f4c_an_accepted_date_is_held_exactly() {
+    use proptest::test_runner::TestRunner;
+    let fraction = prop_oneof![
+        (0u32..128).prop_map(|k| k * 7_812_500),
+        // 1/512 s: exact in an f64, and off the 100 ns grid for an odd count.
+        (0u32..512).prop_map(|k| k * 1_953_125),
+        (0u32..10_000_000).prop_map(|k| k * 100),
+        0u32..1_000_000_000,
+    ];
+    let (landed, refused) = (std::cell::Cell::new(0u32), std::cell::Cell::new(0u32));
+    let mut runner = TestRunner::new(ProptestConfig::with_cases(256));
+    runner
+        .run(&(0u64..1_000_000_000, fraction), |(secs, nanos)| {
+            let date = UNIX_EPOCH + Duration::new(978_307_200 + secs, nanos);
+            let Some(src) = opaque_dated(date) else {
+                return Ok(());
+            };
+            let sent = Value::Date(Date::from(date));
+            for (name, quirks) in Quirks::profiles() {
+                let mut dev = phone_with(&["x.one"], quirks);
+                let inv = inventory(&dev);
+                match plan(&src, &inv, src.layout(), WireFlags::default()) {
+                    Ok(v) => {
+                        let built = build_payload(&v, &inv, &mut uuids());
+                        prop_assert!(built.is_ok(), "{name}: {built:?}");
+                        send(&mut dev, &built.unwrap());
+                        prop_assert_eq!(held_date(&mut dev), Some(sent.clone()), "{}", name);
+                        prop_assert_eq!(binary_round_trip(&sent), sent.clone());
+                        landed.set(landed.get() + 1);
+                    }
+                    Err(r) => {
+                        let v = r.into_violations();
+                        prop_assert!(not_kept(&v, KeepRule::Date), "{name}: {v:?}");
+                        refused.set(refused.get() + 1);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (landed, refused) = (landed.get(), refused.get());
+    assert!(
+        landed > 0 && refused > 0,
+        "landed {landed}, refused {refused}"
+    );
 }
 
 // ---- 5: a widget shares its page with nothing ---------------------------------------------------

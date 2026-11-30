@@ -35,10 +35,31 @@ fn source() -> RawReply {
     reply(&dock, &pages)
 }
 
-/// Every app of the synthetic state, as `com.example.appN`, plus 100 that are in the library.
-fn inventory(apps: usize) -> tidy_core::Inventory {
-    let entries = (1..=apps + 100).fold(String::new(), |mut out, n| {
-        let id = format!("com.example.app{n}");
+/// Every app of `layout`, plus 100 that are in the library.
+fn inventory(layout: &Layout) -> tidy_core::Inventory {
+    let mut ids: Vec<String> = Vec::new();
+    let mut icon = |i: &tidy_core::Icon| {
+        if let ItemId::Display(d) = i.id() {
+            ids.push(d.as_str().to_owned());
+        }
+    };
+    for t in layout.dock() {
+        match t {
+            tidy_core::DockTile::Icon(i) => icon(i),
+            tidy_core::DockTile::Folder(f) => f.icons().for_each(&mut icon),
+        }
+    }
+    for p in layout.pages() {
+        for t in p.tiles() {
+            match t {
+                tidy_core::Tile::Icon(i) => icon(i),
+                tidy_core::Tile::Folder(f) => f.icons().for_each(&mut icon),
+                _ => {}
+            }
+        }
+    }
+    ids.extend((1..=100).map(|n| format!("com.example.library{n}")));
+    let entries = ids.iter().fold(String::new(), |mut out, id| {
         let _ = write!(
             out,
             "<key>{id}</key><dict><key>CFBundleIdentifier</key><string>{id}</string>\
@@ -63,8 +84,7 @@ fn bench(c: &mut Criterion) {
         .0;
     let layout = session.base().clone();
     assert_eq!(layout.pages().len(), PAGES);
-    let apps = 4 + PAGES * FOLDERS_PER_PAGE * 3;
-    let inv = inventory(apps);
+    let inv = inventory(&layout);
     let udid = Udid::parse("00000000-0000000000000000").unwrap();
     let grid = Grid::default();
     let flags = WireFlags::default();

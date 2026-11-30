@@ -197,6 +197,10 @@ pub enum KeepRule {
     /// K7: a page is empty, or the dock or the page count is over the cap (P15 to P17).
     #[error("a page is empty, or the dock or the page count is over the cap")]
     PageShape,
+    /// K9: a date that a form on the write path (the XML text, a 100 ns tick, the phone's `f64`
+    /// seconds) would not hold exactly: the phone would keep another date.
+    #[error("a date would not survive the write exactly")]
+    Date,
     /// K8: a page does not place provably: an item of unknown size, a list the two placement
     /// rules put on different cells or out of order, or a widget on a page with any other item,
     /// which SpringBoard may rearrange (P16, P19, P25).

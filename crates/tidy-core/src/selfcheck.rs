@@ -11,7 +11,7 @@
 //!    any depth) are the ids the target implies;
 //! 4. every installed User or System app is on the screen or in `ignored`, and `ignored` names
 //!    nothing else;
-//! 5. the icon state is in the form SpringBoard keeps unchanged: [`Keep`], rules K1 to K8.
+//! 5. the icon state is in the form SpringBoard keeps unchanged: [`Keep`], rules K1 to K9.
 //!
 //! Rules 1 to 4 compare the wire with what tidy meant to send. Rule 5 compares it with what the
 //! phone keeps: a payload can be exactly the target and still lose an item, a page, a key or an
@@ -38,7 +38,7 @@ use crate::payload::{KeepRule, PageUuid, SelfCheckError, wire_icon, wire_widget}
 use crate::place::{Footing, place_page, placement_provable};
 use crate::raw::{RawDict, RawMessage, same_repr_value};
 use crate::validate::{Validated, phone_cells};
-use crate::wire::{DatePrecision, StateForm, WriteLimits};
+use crate::wire::{DatePrecision, StateForm, WriteLimits, date_survives_the_write};
 
 type Fail = SelfCheckError;
 
@@ -612,6 +612,12 @@ fn unkept<T>(rule: KeepRule, id: Option<&str>) -> Result<T, Unkept<'_>> {
 ///   moves widgets (P16, P19, P25; see [`placement_provable`], which keeps the P25 evidence as
 ///   the path to relax this). The sim spills a page that does not fit onto a new page
 ///   (`PageOverflowSpilled`) and reorders the widgets of a full one (`WidgetsReflowed`).
+/// - **K9** Every date, at any depth, is one every form on the write path holds exactly: the
+///   XML text, a 100 ns tick (`SystemTime` on Windows, the sim's storage) and the `f64` seconds
+///   the phone keeps, that is a whole number of 1/128 s (see `date_survives_the_write`). The
+///   sim stores a date on the 100 ns grid, so a date 99 ns past a second read back as the
+///   second; a phone rounds to its `f64`. The `iconModDate` of a modeled icon goes out as a
+///   whole second (P33); any other date goes out as read and must pass on its own.
 ///
 /// One readback change is tolerated, not refused: SpringBoard may drop a stack's
 /// `userSelectedElementIdentifier` (P14, the sim's `StackSelectionReset` on 27.x). It changes
@@ -636,7 +642,7 @@ pub(crate) struct Seen<'v> {
 }
 
 impl Keep<'_> {
-    /// Every rule, K1 to K8, on a whole icon state. `pins[i]` are the pins page `i` goes out
+    /// Every rule, K1 to K9, on a whole icon state. `pins[i]` are the pins page `i` goes out
     /// with; a missing entry is no pin. Returns the ids the walk saw, by kind.
     pub(crate) fn state<'v>(
         &self,
@@ -694,7 +700,7 @@ impl Keep<'_> {
         }
     }
 
-    /// K1, K2 and K4 to K6 on one item and, for a folder, on its icons. Pushes the item's ids
+    /// K1, K2, K4 to K6 and K9 on one item and, for a folder, on its icons. Pushes the item's ids
     /// to `seen` for K3 and K6.
     pub(crate) fn item<'v>(
         &self,
@@ -717,9 +723,16 @@ impl Keep<'_> {
         seen: &mut Seen<'v>,
     ) -> Result<(), Unkept<'v>> {
         if is_folder(d) {
+            // K9 on the folder's own keys; its icons are items of their own.
+            if !dates_survive(d.iter().filter(|(k, _)| *k != "iconLists").map(|(_, v)| v)) {
+                return unkept(KeepRule::Date, None);
+            }
             return self.folder(d, site, seen);
         }
         let id = id_of(d)?;
+        if !dates_survive(d.values()) {
+            return unkept(KeepRule::Date, id);
+        }
         seen.items.extend(id);
         if is_widget_like(d) {
             if site != Site::Page {
@@ -793,6 +806,21 @@ impl Keep<'_> {
         }
         Ok(())
     }
+}
+
+/// K9: every date in `values`, at any depth, survives the write exactly
+/// ([`date_survives_the_write`]).
+fn dates_survive<'v>(values: impl Iterator<Item = &'v Value>) -> bool {
+    let mut work: Vec<&Value> = values.collect();
+    while let Some(v) = work.pop() {
+        match v {
+            Value::Date(d) if !date_survives_the_write(*d) => return false,
+            Value::Array(a) => work.extend(a),
+            Value::Dictionary(d) => work.extend(d.values()),
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Ids that are in `ids` more than once, in order of their second appearance (K3). Validation
