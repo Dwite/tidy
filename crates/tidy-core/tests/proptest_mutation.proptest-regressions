@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 599e3abbaa818551786ad02367e656abab12ad00670f7beaaa894aab1bd50140 # shrinks to t = Target { form: List, dock: [], pages: [[App { extra_date: false }]], clock: 1000000 }, m1 = Mutation { op: ChangeLeaf, a: Index(0), b: Index(0), c: Index(0), d: Index(0) }, m2 = None, absorbed = [(2, Index(0), Index(0)), (0, Index(0), Index(0))]
+cc ba7341775045cf7e2a331af05cfed829d5137dce152b61e13ea5a0f55a5f2f16 # shrinks to t = Target { form: Dict, dock: [], pages: [[App { extra_date: false }]], clock: 1000000 }, m1 = Mutation { op: Shape, a: Index(9223372036854775808), b: Index(0), c: Index(0), d: Index(0) }, m2 = Some(Mutation { op: Shape, a: Index(0), b: Index(0), c: Index(0), d: Index(0) }), absorbed = [(0, Index(0), Index(0))]
+cc 3fe4c97ce47b4411523dd1c888096284a53d71f66e59f8cb28e05354b5ebd45e # shrinks to t = Target { form: List, dock: [], pages: [[App { extra_date: false }]], clock: 1000000 }, m = Mutation { op: AddKey, a: Index(0), b: Index(0), c: Index(4611686018427387904), d: Index(0) }
+cc 851873c853240602985881292e00a55a2bc43db29a53b1f495a05c22c023355d # shrinks to t = Target { form: List, dock: [], pages: [[App { extra_date: false }, Folder { pages: [[false, false], [false, false, false], [false, false]], custom: false }], [App { extra_date: true }, Folder { pages: [[false, false]], custom: false }]], clock: 1000000 }, m1 = Mutation { op: RemoveKey, a: Index(12770822820260458812), b: Index(14757395258967641293), c: Index(0), d: Index(0) }, m2 = None, absorbed = [(0, Index(0), Index(0))]

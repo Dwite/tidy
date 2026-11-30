@@ -1,11 +1,14 @@
 //! Mutation property test of `compare` (O§6): exact by default, tolerance by named transform.
 //!
 //! A generated target holds every kind of entry a phone sends: apps with dates, folders of
-//! several pages with offloaded icons, web-app-shaped items, web clips, single widgets, stacks,
-//! opaque tiles (some with ids inside) and bare strings, in the list form or the dictionary
-//! form. One random mutation of the raw read is never `Match`, unless it is exactly one of the
-//! named transforms; an oracle written here, apart from the crate, decides that. A read that
-//! differs from the target only in volatile fields (`iconModDate`, date values) is `Match`.
+//! several pages with offloaded icons, web-app-shaped items, web clips, single widgets (some
+//! sharing a display id), stacks, opaque tiles (some with ids inside), bare strings, and
+//! malformed folders and docks, in the list form or the dictionary form. One random mutation of
+//! the raw read is never `Match`, unless it is exactly one of the named transforms; an oracle
+//! written here, apart from the crate, decides that. A widget moved on its page is never
+//! `Match` (it is `Inconclusive`). A read that differs from the target only in `iconModDate` is
+//! `Match`. Compound mutations add, on top of one or two mutations no transform may absorb, a
+//! change a transform does absorb: still never `Match`.
 //!
 //! Run more cases with `PROPTEST_CASES=20000`. Failing seeds are saved next to this file.
 //! Synthetic ids only.
@@ -32,10 +35,12 @@ enum K {
     Offloaded,
     WebAppShaped,
     Clip,
-    /// `0`: no id, `1`: `uniqueIdentifier`, `2`: selection only, `3`: both, one id.
+    /// `0`: no id, `1`: `uniqueIdentifier`, `2`: selection only, `3`: both, one id. `dup`: the
+    /// display id of the single widget built before it, if there is one.
     Single {
         ids: u8,
         size: &'static str,
+        dup: bool,
     },
     Stack {
         selected: bool,
@@ -49,6 +54,9 @@ enum K {
         custom: bool,
     },
     Bare,
+    /// A folder decode does not fully model: `0` no `iconLists`, `1` no pages, `2` an empty
+    /// page, `3` a page that is not a list, `4` a bare string in a page, `5` a widget in a page.
+    BadFolder(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,13 +83,14 @@ fn arb_k() -> impl Strategy<Value = K> {
         1 => Just(K::Offloaded),
         1 => Just(K::WebAppShaped),
         1 => Just(K::Clip),
-        2 => (0u8..4, prop::sample::select(vec!["small", "medium"]))
-            .prop_map(|(ids, size)| K::Single { ids, size }),
+        2 => (0u8..4, prop::sample::select(vec!["small", "medium"]), prop::bool::weighted(0.3))
+            .prop_map(|(ids, size, dup)| K::Single { ids, size, dup }),
         1 => any::<bool>().prop_map(|selected| K::Stack { selected }),
         1 => any::<bool>().prop_map(|ids_inside| K::Opaque { ids_inside }),
         2 => (prop::collection::vec(folder_page, 1..4), any::<bool>())
             .prop_map(|(pages, custom)| K::Folder { pages, custom }),
         1 => Just(K::Bare),
+        1 => (0u8..6).prop_map(K::BadFolder),
     ]
 }
 
@@ -90,10 +99,13 @@ fn arb_target() -> impl Strategy<Value = Target> {
         prop::sample::select(vec![Form::List, Form::List, Form::Dict, Form::DictIgnored]),
         prop::collection::vec(
             prop_oneof![
-                4 => any::<bool>().prop_map(|extra_date| K::App { extra_date }),
-                1 => Just(K::Folder { pages: vec![vec![false, true]], custom: true }),
+                8 => any::<bool>().prop_map(|extra_date| K::App { extra_date }),
+                2 => Just(K::Folder { pages: vec![vec![false, true]], custom: true }),
+                1 => Just(K::Bare),
+                1 => (0u8..6).prop_map(K::BadFolder),
+                1 => Just(K::Single { ids: 1, size: "small", dup: false }),
             ],
-            0..4,
+            0..6,
         ),
         prop::collection::vec(prop::collection::vec(arb_k(), 1..7), 1..4),
         1_000_000u64..2_000_000_000,
@@ -126,6 +138,8 @@ fn date(secs: u64, n: u32) -> Value {
 struct Builder {
     n: u32,
     clock: u64,
+    /// The display id of the last single widget built.
+    last_single: Option<String>,
 }
 
 impl Builder {
@@ -179,15 +193,20 @@ impl Builder {
                     ("webClipURL", s(&format!("https://example.test/{n}"))),
                 ])
             }
-            K::Single { ids, size } => {
+            K::Single { ids, size, dup } => {
                 let n = self.next();
+                let display = match (&self.last_single, dup) {
+                    (Some(d), true) => d.clone(),
+                    _ => format!("widget.w{n}"),
+                };
+                self.last_single = Some(display.clone());
                 let mut p = vec![
                     ("elementType", s("widget")),
                     ("iconType", s("custom")),
                     ("bundleIdentifier", s("com.example.ext.widget")),
                     ("containerBundleIdentifier", s("com.example.ext")),
                     ("widgetIdentifier", s("example.kind")),
-                    ("displayIdentifier", s(&format!("widget.w{n}"))),
+                    ("displayIdentifier", s(&display)),
                     ("gridSize", s(size)),
                 ];
                 let u = s(&format!("U{n}"));
@@ -269,6 +288,32 @@ impl Builder {
                 let n = self.next();
                 s(&format!("com.example.bare{n}"))
             }
+            K::BadFolder(kind) => {
+                let n = self.next();
+                let mut p = vec![
+                    ("displayName", s(&format!("Bad {n}"))),
+                    ("listType", s("folder")),
+                ];
+                let page = match kind {
+                    0 => None,
+                    1 => Some(vec![]),
+                    2 => Some(vec![Value::Array(vec![])]),
+                    3 => Some(vec![s("not a page")]),
+                    4 => Some(vec![Value::Array(vec![
+                        self.app(false),
+                        s(&format!("com.example.loose{n}")),
+                    ])]),
+                    _ => Some(vec![Value::Array(vec![self.item(&K::Single {
+                        ids: 1,
+                        size: "small",
+                        dup: false,
+                    })])]),
+                };
+                if let Some(pages) = page {
+                    p.push(("iconLists", Value::Array(pages)));
+                }
+                dict(p)
+            }
         }
     }
 }
@@ -277,6 +322,7 @@ fn tree(t: &Target) -> Value {
     let mut b = Builder {
         n: 0,
         clock: t.clock,
+        last_single: None,
     };
     let dock = Value::Array(t.dock.iter().map(|k| b.item(k)).collect());
     let pages: Vec<Value> = t
@@ -342,14 +388,12 @@ fn verdict(read: &Value, target: &Value) -> Verdict {
 
 // ---- an independent normal form -------------------------------------------------------------
 
-/// The value with dictionary keys sorted, `iconModDate` and date-valued fields left out, and a
-/// date in a list as a marker. Two values with one normal form differ only in what a readback
-/// leaves out.
+/// The value with dictionary keys sorted and `iconModDate` (any type) left out. Two values with
+/// one normal form differ only in what a readback leaves out. Every other date counts.
 #[derive(Debug, PartialEq)]
 enum Norm {
     Dict(BTreeMap<String, Norm>),
     List(Vec<Norm>),
-    Date,
     Leaf(String),
 }
 
@@ -357,12 +401,12 @@ fn norm(v: &Value) -> Norm {
     match v {
         Value::Dictionary(d) => Norm::Dict(
             d.iter()
-                .filter(|(k, x)| *k != "iconModDate" && !matches!(x, Value::Date(_)))
+                .filter(|(k, _)| *k != "iconModDate")
                 .map(|(k, x)| (k.clone(), norm(x)))
                 .collect(),
         ),
         Value::Array(a) => Norm::List(a.iter().map(norm).collect()),
-        Value::Date(_) => Norm::Date,
+        Value::Date(d) => Norm::Leaf(format!("t{:?}", SystemTime::from(*d))),
         Value::Real(r) => Norm::Leaf(format!("r{}", r.to_bits())),
         other => Norm::Leaf(format!("{other:?}")),
     }
@@ -394,7 +438,8 @@ fn get_mut<'a>(v: &'a mut Value, path: &[Step]) -> &'a mut Value {
     })
 }
 
-/// Every list, every dictionary and every non-volatile leaf, by path.
+/// Every list, every dictionary and every leaf not under `iconModDate`, by path. Dates are
+/// leaves.
 #[derive(Default)]
 struct Sites {
     lists: Vec<Path>,
@@ -421,7 +466,6 @@ fn sites(v: &Value) -> Sites {
                     path.pop();
                 }
             }
-            Value::Date(_) => {}
             _ if volatile => {}
             _ => out.leaves.push(path.clone()),
         }
@@ -442,6 +486,8 @@ enum Op {
     Swap,
     MoveAcross,
     Shape,
+    /// The value of a field takes another type.
+    Retype,
 }
 
 #[derive(Clone, Debug)]
@@ -468,6 +514,8 @@ fn arb_mutation() -> impl Strategy<Value = Mutation> {
             Op::Swap,
             Op::MoveAcross,
             Op::Shape,
+            Op::Retype,
+            Op::Retype,
         ]),
         any::<Index>(),
         any::<Index>(),
@@ -527,9 +575,52 @@ fn changed_leaf(v: &Value) -> Value {
             d.push(1);
             Value::Data(d)
         }
+        Value::Date(d) => Value::Date((SystemTime::from(*d) + Duration::from_secs(1)).into()),
         other => other.clone(),
     }
 }
+
+/// `v` as another type.
+fn retyped(v: &Value) -> Value {
+    match v {
+        Value::String(x) => date(1_000 + x.len() as u64, 0),
+        Value::Date(_) => s("2023-11-14T22:13:20Z"),
+        Value::Dictionary(d) => Value::Array(d.values().cloned().collect()),
+        Value::Array(a) => {
+            let mut d = Dictionary::new();
+            for (i, x) in a.iter().enumerate() {
+                d.insert(i.to_string(), x.clone());
+            }
+            Value::Dictionary(d)
+        }
+        Value::Integer(_) => Value::Real(1.5),
+        Value::Real(_) => Value::Integer(1.into()),
+        Value::Boolean(b) => Value::Integer(i64::from(*b).into()),
+        Value::Data(_) => s("data"),
+        other => Value::Boolean(matches!(other, Value::Uid(_))),
+    }
+}
+
+/// The value an added key takes: some types a phone sends.
+fn added_value(n: usize) -> Value {
+    match n % 4 {
+        0 => s("added"),
+        1 => date(1, 0),
+        2 => Value::Boolean(false),
+        _ => Value::Array(vec![]),
+    }
+}
+
+/// Added keys: unknown ones, and ones that change how an entry classifies.
+const ADDED_KEYS: [&str; 7] = [
+    "zz0",
+    "zz1",
+    "elementType",
+    "webClipURL",
+    "iconType",
+    "gridSize",
+    "listType",
+];
 
 /// Apply `m` to a copy of `t`. `None` when it does not apply to this tree.
 fn mutate(t: &Value, m: &Mutation) -> Option<(Value, Did)> {
@@ -554,7 +645,11 @@ fn mutate(t: &Value, m: &Mutation) -> Option<(Value, Did)> {
             let Value::Dictionary(d) = get_mut(&mut v, &p) else {
                 unreachable!()
             };
-            d.insert(format!("zz{}", m.b.index(3)), s("added"));
+            let key = ADDED_KEYS[m.b.index(ADDED_KEYS.len())];
+            if d.contains_key(key) {
+                return None;
+            }
+            d.insert(key.into(), added_value(m.c.index(4)));
             Did::Other
         }
         Op::RemoveKey => {
@@ -562,11 +657,7 @@ fn mutate(t: &Value, m: &Mutation) -> Option<(Value, Did)> {
             let Value::Dictionary(d) = get_mut(&mut v, &p) else {
                 unreachable!()
             };
-            let keys: Vec<String> = d
-                .iter()
-                .filter(|(k, x)| *k != "iconModDate" && !matches!(x, Value::Date(_)))
-                .map(|(k, _)| k.clone())
-                .collect();
+            let keys: Vec<String> = d.keys().filter(|k| *k != "iconModDate").cloned().collect();
             if keys.is_empty() {
                 return None;
             }
@@ -653,7 +744,33 @@ fn mutate(t: &Value, m: &Mutation) -> Option<(Value, Did)> {
             b.insert(j, x);
             Did::Other
         }
+        Op::Retype => {
+            let p = pick(&st.dicts, &m.a)?;
+            let Value::Dictionary(d) = get_mut(&mut v, &p) else {
+                unreachable!()
+            };
+            let keys: Vec<String> = d.keys().filter(|k| *k != "iconModDate").cloned().collect();
+            if keys.is_empty() {
+                return None;
+            }
+            let key = keys[m.b.index(keys.len())].clone();
+            let x = d.get_mut(&key).unwrap();
+            *x = retyped(x);
+            Did::Field { at: p, key }
+        }
         Op::Shape => {
+            // Only from a top level in a form a phone sends (an earlier mutation may break it).
+            let modeled = match &v {
+                Value::Array(a) => !a.is_empty(),
+                Value::Dictionary(d) => {
+                    d.contains_key("buttonBar")
+                        && d.get("iconLists").and_then(Value::as_array).is_some()
+                }
+                _ => false,
+            };
+            if !modeled {
+                return None;
+            }
             v = match (&v, m.a.index(4)) {
                 (Value::Array(a), 0) => shaped(Form::Dict, a[0].clone(), a[1..].to_vec()),
                 (Value::Array(_), 1) => Value::Array(vec![v.clone()]),
@@ -736,7 +853,47 @@ fn is_widget(v: &Value) -> bool {
     is_single(v) || is_stack(v)
 }
 
-/// The tolerances, as the design states them, checked on the mutation.
+/// How many times `x` occurs as a string value or a key anywhere in `v`.
+fn occurrences(v: &Value, x: &str) -> usize {
+    match v {
+        Value::String(y) => usize::from(y == x),
+        Value::Array(a) => a.iter().map(|y| occurrences(y, x)).sum(),
+        Value::Dictionary(d) => d
+            .iter()
+            .map(|(k, y)| usize::from(k == x) + occurrences(y, x))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// A widget whose display id occurs only inside it, in the target and in the read.
+fn unique_widget(target: &Value, read: &Value, at: &[Step]) -> bool {
+    let Some(d) = text(get(target, at), "displayIdentifier") else {
+        return false;
+    };
+    let own = |v: &Value| occurrences(get(v, at), d);
+    occurrences(target, d) == own(target) && occurrences(read, d) == own(read)
+}
+
+/// P25: entries of one page moved, and the entries that are not widgets keep their order.
+/// Never a match: where a widget lands is inferred, not measured.
+fn widgets_moved(target: &Value, read: &Value, did: &Did) -> bool {
+    let Did::Reordered { at } = did else {
+        return false;
+    };
+    let rest = |v: &Value| -> Vec<Value> {
+        get(v, at)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| !is_widget(x))
+            .cloned()
+            .collect()
+    };
+    is_page(target, at) && rest(target) == rest(read)
+}
+
+/// The tolerances that may give a `Match`, as the design states them, checked on the mutation.
 fn tolerable(target: &Value, read: &Value, did: &Did) -> bool {
     match did {
         // G8, C7: a fresh web clip or a fresh app (the inventory is empty) on a page. P17: an
@@ -756,30 +913,24 @@ fn tolerable(target: &Value, read: &Value, did: &Did) -> bool {
                 };
             (fresh && is_page(target, at)) || empty_page
         }
-        // P25: on a page, the non-widget entries keep their order.
-        Did::Reordered { at } if is_page(target, at) => {
-            let rest = |v: &Value| -> Vec<Value> {
-                get(v, at)
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|x| !is_widget(x))
-                    .cloned()
-                    .collect()
-            };
-            rest(target) == rest(read)
-        }
         // P26: a single widget lost an id field. P14: a stack's selection changed or went away.
-        Did::Field { at, key } if !at.is_empty() && is_page(target, &at[..at.len() - 1]) => {
+        // Only for a widget whose display id is nowhere else.
+        Did::Field { at, key }
+            if !at.is_empty()
+                && is_page(target, &at[..at.len() - 1])
+                && unique_widget(target, read, at) =>
+        {
             let (t, r) = (get(target, at), get(read, at));
             let removed = !r.as_dictionary().unwrap().contains_key(key);
             let names_an_element = || {
-                let sel = text(r, key);
+                let Some(sel) = text(r, key) else {
+                    return false;
+                };
                 r.as_dictionary().unwrap()["elements"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|e| text(e, "uniqueIdentifier") == sel)
+                    .any(|e| text(e, "uniqueIdentifier") == Some(sel))
             };
             (is_single(t)
                 && removed
@@ -795,7 +946,7 @@ fn tolerable(target: &Value, read: &Value, did: &Did) -> bool {
     }
 }
 
-/// Every date and `iconModDate` changed, some `iconModDate` keys dropped, some added.
+/// Every `iconModDate` changed (sometimes to another type), some dropped, some added.
 fn shift_volatile(v: &Value, seed: u64) -> Value {
     fn walk(v: &Value, seed: &mut u64) -> Value {
         *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -807,8 +958,12 @@ fn shift_volatile(v: &Value, seed: u64) -> Value {
                     if k == "iconModDate" && seed.is_multiple_of(5) {
                         continue;
                     }
-                    let x = if matches!(x, Value::Date(_)) || k == "iconModDate" {
-                        date(*seed % 2_000_000_000, u32::try_from(*seed >> 40).unwrap())
+                    let x = if k == "iconModDate" {
+                        if seed.is_multiple_of(3) {
+                            s("now")
+                        } else {
+                            date(*seed % 2_000_000_000, u32::try_from(*seed >> 40).unwrap())
+                        }
                     } else {
                         walk(x, seed)
                     };
@@ -848,7 +1003,8 @@ proptest! {
     }
 
     /// One mutation of the read is never `Match`, unless it is exactly a named transform. A
-    /// named transform is a `Match` with a tolerance.
+    /// named transform is a `Match` with a tolerance. Widgets moved on their page are
+    /// `Inconclusive`.
     #[test]
     fn one_mutation_is_never_a_match_unless_it_is_a_named_transform(
         t in arb_target(), m in arb_mutation(),
@@ -862,8 +1018,98 @@ proptest! {
                 matches!(&v, Verdict::Match { tolerated, .. } if !tolerated.is_empty()),
                 "{:?} ({:?}) gave {:?}", m, did, v
             );
+        } else if widgets_moved(&target, &read, &did) {
+            prop_assert!(matches!(&v, Verdict::Inconclusive { .. }), "{:?} ({:?}) gave {:?}", m, did, v);
         } else {
             prop_assert!(!v.holds_target(), "{:?} ({:?}) gave {:?}", m, did, v);
         }
     }
+
+    /// One or two mutations no transform may absorb, plus one or two that a transform does
+    /// absorb: never `Match`. The absorbed ones alone are a `Match` with a tolerance.
+    #[test]
+    fn an_absorbed_change_never_hides_another(
+        t in arb_target(),
+        m1 in arb_mutation(),
+        m2 in prop::option::of(arb_mutation()),
+        absorbed in prop::collection::vec((0u8..3, any::<Index>(), any::<Index>()), 1..3),
+    ) {
+        let target = tree(&t);
+
+        // The absorbed changes alone.
+        let only = absorb(&target, &absorbed);
+        let v = verdict(&only, &target);
+        prop_assert!(
+            matches!(&v, Verdict::Match { tolerated, .. } if !tolerated.is_empty()),
+            "{:?} gave {:?}", absorbed, v
+        );
+
+        // On top of changes that no transform may absorb.
+        let Some((r1, d1)) = mutate(&target, &m1) else { return Ok(()); };
+        prop_assume!(!tolerable(&target, &r1, &d1));
+        let mut read = r1;
+        if let Some(m2) = &m2 {
+            let Some((r2, d2)) = mutate(&read, m2) else { return Ok(()); };
+            // Two edits of one field can add up to one a transform absorbs.
+            let same_field = matches!((&d1, &d2), (
+                Did::Field { at: a1, key: k1 }, Did::Field { at: a2, key: k2 }
+            ) if a1 == a2 && k1 == k2);
+            prop_assume!(!same_field && !tolerable(&read, &r2, &d2));
+            read = r2;
+        }
+        prop_assume!(norm(&read) != norm(&target));
+        let read = absorb(&read, &absorbed);
+        let v = verdict(&read, &target);
+        prop_assert!(!v.holds_target(), "{:?} {:?} + {:?} gave {:?}", m1, m2, absorbed, v);
+    }
+}
+
+/// Changes a transform absorbs: `0` a fresh web clip on a page, `1` a fresh app on a page, `2`
+/// an empty page. Each id is used once. Empty pages go in last, so no entry lands on one. A
+/// tree whose pages cannot be found is left as it is.
+fn absorb(v: &Value, changes: &[(u8, Index, Index)]) -> Value {
+    let mut v = v.clone();
+    let mut changes: Vec<(usize, &(u8, Index, Index))> = changes.iter().enumerate().collect();
+    changes.sort_by_key(|(_, (kind, _, _))| *kind == 2);
+    for (n, (kind, page, at)) in changes {
+        let pl = page_list(&v);
+        let Some(Value::Array(pages)) = pl.iter().try_fold(&mut v, |v, s| match (v, s) {
+            (Value::Dictionary(d), Step::Key(k)) => d.get_mut(k.as_str()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        // In the list form the dock is entry 0.
+        let first = usize::from(pl.is_empty());
+        if pages.len() <= first {
+            continue;
+        }
+        let i = first + page.index(pages.len() - first);
+        let entry = match kind {
+            0 => dict(vec![
+                ("displayIdentifier", s(&format!("clip.absorbed{n}"))),
+                (
+                    "webClipURL",
+                    s(&format!("https://example.test/absorbed{n}")),
+                ),
+            ]),
+            1 => {
+                let id = format!("com.example.absorbed{n}");
+                dict(vec![
+                    ("bundleIdentifier", s(&id)),
+                    ("displayIdentifier", s(&id)),
+                ])
+            }
+            _ => {
+                pages.insert(i, Value::Array(vec![]));
+                continue;
+            }
+        };
+        let Value::Array(p) = &mut pages[i] else {
+            continue;
+        };
+        let j = at.index(p.len() + 1);
+        p.insert(j, entry);
+    }
+    v
 }

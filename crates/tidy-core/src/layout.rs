@@ -212,11 +212,14 @@ pub enum ReadOnly {
 /// A layout breaks a limit. See [`Layout::new`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    /// Zero columns, zero rows, zero folder page slots, or more than 32 cells.
-    #[error("grid {cols} x {rows} with {folder_page_slots} folder slots is not usable")]
+    /// Zero columns, zero rows, zero dock slots, zero folder page slots, or more than 32 cells.
+    #[error(
+        "grid {cols} x {rows} with {dock_slots} dock and {folder_page_slots} folder slots is not usable"
+    )]
     BadGrid {
         cols: u8,
         rows: u8,
+        dock_slots: u8,
         folder_page_slots: u8,
     },
     #[error("dock has {found} items, the grid allows {max} (P16)")]
@@ -372,12 +375,13 @@ impl Layout {
     }
 }
 
-fn check_grid(g: &Grid) -> Result<(), LayoutError> {
+pub(crate) fn check_grid(g: &Grid) -> Result<(), LayoutError> {
     let cells = g.cells();
-    if g.cols == 0 || g.rows == 0 || g.folder_page_slots == 0 || cells > 32 {
+    if g.cols == 0 || g.rows == 0 || g.dock_slots == 0 || g.folder_page_slots == 0 || cells > 32 {
         return Err(LayoutError::BadGrid {
             cols: g.cols,
             rows: g.rows,
+            dock_slots: g.dock_slots,
             folder_page_slots: g.folder_page_slots,
         });
     }

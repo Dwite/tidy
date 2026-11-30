@@ -23,8 +23,8 @@
 //! - A folder key holds the folder name (`displayName`, else `""`) and the keys of its pages. A
 //!   folder without a `displayName` and one named `""` have the same key, as in IS.
 //! - An item with no usable display id has an [`ItemId::Anon`] id, which is a hash of its raw
-//!   dictionary. The hash leaves out `iconModDate` and every date-valued field, so the phone's
-//!   new dates keep the id. Every raw hash here leaves them out the same way.
+//!   dictionary. The hash leaves out `iconModDate`, so the phone's new `iconModDate` keeps the
+//!   id. Every raw hash here leaves it out the same way, and keeps every other date.
 //! - A single widget keys on the id it answers to (RJ): `uniqueIdentifier`, else
 //!   `userSelectedElementIdentifier`. A stack keys on its elements, never on its selection (P14).
 //!   A single widget and a stack with no elements are different keys.
@@ -119,8 +119,9 @@ pub enum WidgetKey {
     },
 }
 
-/// The canonical form of a layout: the dock and every non-empty page, in order.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// The canonical form of a layout: the dock and every non-empty page, in order. The default is
+/// the form of an empty layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Canon {
     top: Option<u128>,
     dock: Vec<CanonKey>,

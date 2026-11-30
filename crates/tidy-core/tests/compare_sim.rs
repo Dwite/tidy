@@ -243,8 +243,7 @@ fn a_correct_change_matches_on_every_profile() {
                 assert!(
                     matches!(
                         t,
-                        Tolerance::WidgetsReflowed { .. }
-                            | Tolerance::WebClipsAdded(_)
+                        Tolerance::WebClipsAdded(_)
                             | Tolerance::SingleWidgetIdMissing(_)
                             | Tolerance::StackSelectionReset(_)
                     ),

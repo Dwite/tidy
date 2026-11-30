@@ -314,10 +314,10 @@ impl RawDict {
     /// no usable display id, and the raw content a readback compares exactly (O§6).
     ///
     /// Dictionary keys are sorted, so key order does not matter. Value types matter: integer
-    /// and real, string and data hash differently. Volatile fields are left out at any depth:
-    /// `iconModDate` and every field whose value is a date. The phone sets them on a write and
-    /// may cut a date's fraction, and no user sees them. Stable across runs, platforms and Rust
-    /// versions. Not a security hash.
+    /// and real, string and data hash differently. `iconModDate` is left out at any depth, with
+    /// a value of any type: the phone sets it on a write and may cut its fraction, and no user
+    /// sees it. Every other date counts, to the nanosecond. Stable across runs, platforms and
+    /// Rust versions. Not a security hash.
     pub(crate) fn content_hash(&self) -> u128 {
         let mut h = Fnv128(Fnv128::OFFSET);
         let mut work = Vec::new();
@@ -335,7 +335,7 @@ pub(crate) fn entries_hash(entries: &[Value]) -> u128 {
     h.0
 }
 
-/// [`RawDict::content_hash`] of any value: dictionary keys sorted, volatile fields left out.
+/// [`RawDict::content_hash`] of any value: dictionary keys sorted, `iconModDate` left out.
 /// Equal under [`same_content`] means equal here. A bucket key, never a proof of equality.
 pub(crate) fn value_hash(v: &Value) -> u128 {
     let mut h = Fnv128(Fnv128::OFFSET);
@@ -343,18 +343,19 @@ pub(crate) fn value_hash(v: &Value) -> u128 {
     h.0
 }
 
-/// A field a write may change and no user sees: `iconModDate`, and every field whose value is
-/// a date. These are the only fields a readback leaves out (O§6).
-pub(crate) fn volatile(key: &str, v: &Value) -> bool {
-    key == "iconModDate" || matches!(v, Value::Date(_))
+/// The one field a write may change and no user sees: `iconModDate`, by key, with a value of
+/// any type. It is the only field a readback leaves out (O§6). A real phone read showed no
+/// other date field, so every other date compares exactly.
+pub(crate) fn volatile(key: &str) -> bool {
+    key == "iconModDate"
 }
 
 /// The readback equality (O§6): every key, every value and the order of every list must be
-/// equal. Only dictionary key order and volatile fields (see [`volatile`]) do not count. A date
-/// in a list counts by its place only. Reals compare by bit pattern, integers by value, and
-/// two different value types never match. Iterative, so a deep value cannot overflow the stack.
+/// equal. Only dictionary key order and the volatile field (see [`volatile`]) do not count.
+/// Reals compare by bit pattern, integers by value, dates exactly, and two different value
+/// types never match. Iterative, so a deep value cannot overflow the stack.
 pub(crate) fn same_content(left: &Value, right: &Value) -> bool {
-    let kept = |d: &Dictionary| d.iter().filter(|(k, v)| !volatile(k, v)).count();
+    let kept = |d: &Dictionary| d.keys().filter(|k| !volatile(k)).count();
     let mut work: Vec<(&Value, &Value)> = vec![(left, right)];
     while let Some(pair) = work.pop() {
         let same = match pair {
@@ -362,9 +363,9 @@ pub(crate) fn same_content(left: &Value, right: &Value) -> bool {
                 kept(da) == kept(db)
                     && da
                         .iter()
-                        .filter(|(k, v)| !volatile(k, v))
+                        .filter(|(k, _)| !volatile(k))
                         .all(|(k, va)| match db.get(k) {
-                            Some(vb) if !volatile(k, vb) => {
+                            Some(vb) => {
                                 work.push((va, vb));
                                 true
                             }
@@ -375,7 +376,7 @@ pub(crate) fn same_content(left: &Value, right: &Value) -> bool {
                 work.extend(xa.iter().zip(xb));
                 xa.len() == xb.len()
             }
-            (Value::Date(_), Value::Date(_)) => true,
+            (Value::Date(ta), Value::Date(tb)) => ta == tb,
             (Value::Real(ra), Value::Real(rb)) => ra.to_bits() == rb.to_bits(),
             (Value::Integer(ia), Value::Integer(ib)) => ia == ib,
             (Value::Boolean(ba), Value::Boolean(bb)) => ba == bb,
@@ -389,6 +390,15 @@ pub(crate) fn same_content(left: &Value, right: &Value) -> bool {
         }
     }
     true
+}
+
+/// Nanoseconds from the Unix epoch, negative before it. Two equal dates give one number.
+fn date_nanos(t: plist::Date) -> i128 {
+    let t = std::time::SystemTime::from(t);
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
+        Err(e) => i128::try_from(e.duration().as_nanos()).map_or(i128::MIN, |n| -n),
+    }
 }
 
 struct Fnv128(u128);
@@ -427,8 +437,7 @@ impl Fnv128 {
                 }
                 Work::Val(Value::Boolean(b)) => self.tagged(b'b', &[u8::from(*b)]),
                 Work::Val(Value::Data(d)) => self.tagged(b'd', d),
-                // A date in a list, not a field: only its place counts.
-                Work::Val(Value::Date(_)) => self.tagged(b't', &[]),
+                Work::Val(Value::Date(t)) => self.tagged(b't', &date_nanos(*t).to_be_bytes()),
                 Work::Val(Value::Real(r)) => self.tagged(b'r', &r.to_bits().to_be_bytes()),
                 Work::Val(Value::Integer(i)) => {
                     let wide: i128 = i
@@ -447,7 +456,7 @@ impl Fnv128 {
 
     fn open_dict<'a>(&mut self, d: &'a Dictionary, work: &mut Vec<Work<'a>>) {
         let mut entries: Vec<(&'a String, &'a Value)> =
-            d.iter().filter(|(k, v)| !volatile(k, v)).collect();
+            d.iter().filter(|(k, _)| !volatile(k)).collect();
         self.tagged(b'D', &(entries.len() as u64).to_be_bytes());
         entries.sort_by(|a, b| a.0.cmp(b.0));
         for (k, v) in entries.into_iter().rev() {
@@ -702,15 +711,31 @@ mod tests {
     }
 
     #[test]
-    fn content_hash_leaves_out_volatile_fields_and_keeps_types() {
+    fn content_hash_leaves_out_icon_mod_date_and_keeps_types() {
         let base = raw(&[("displayName", Value::String("x".into()))]);
-        let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        let at = |ms| {
+            Value::Date(
+                (std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms)).into(),
+            )
+        };
         let dated = raw(&[
             ("displayName", Value::String("x".into())),
-            ("iconModDate", Value::Date(at.into())),
-            ("seenAt", Value::Date(at.into())),
+            ("iconModDate", at(1000)),
         ]);
         assert_eq!(base.content_hash(), dated.content_hash());
+        // Every other date counts, to the fraction.
+        let seen = |ms| {
+            raw(&[
+                ("displayName", Value::String("x".into())),
+                ("seenAt", at(ms)),
+            ])
+        };
+        assert_ne!(base.content_hash(), seen(1000).content_hash());
+        assert_ne!(seen(1000).content_hash(), seen(1001).content_hash());
+        assert_eq!(seen(1000).content_hash(), seen(1000).content_hash());
+        let seen_v = |ms| Value::Dictionary(dict(&[("seenAt", at(ms))]));
+        assert!(!same_content(&seen_v(1000), &seen_v(1001)));
+        assert!(same_content(&seen_v(1000), &seen_v(1000)));
         let mod_date_as_int = raw(&[
             ("iconModDate", Value::from(5)),
             ("displayName", Value::String("x".into())),

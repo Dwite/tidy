@@ -8,19 +8,20 @@
 //! It compares raw trees, never a model of them. The target is the tree the write sends,
 //! in the top-level form of the read it came from (see `target`). Two trees are equal when every
 //! key, every value, the order of every list and the top-level shape are equal. Only two things
-//! do not count: volatile fields (`iconModDate` and every date-valued field) and the order of
-//! keys in a dictionary.
+//! do not count: the volatile field `iconModDate` (by key, any value type) and the order of
+//! keys in a dictionary. Every other date compares exactly.
 //!
 //! The order of the checks is part of the contract:
 //!
 //! 1. `read` equals the target: [`Verdict::Match`] with no tolerance.
 //! 2. `read` equals `before`: [`Verdict::Unchanged`] (G9). This comes before every tolerance.
 //! 3. The named transforms (see `transform`) rewrite the read where each one's precondition
-//!    holds exactly, and the trees are compared again. If they are equal and `before` is not
-//!    equal to the target under the same transforms: [`Verdict::Match`] with the transforms
-//!    listed as [`Tolerance`]s.
-//! 4. If `before` is also equal under them (G9), or the read is equal only when a widget pairing
-//!    is guessed: [`Verdict::Inconclusive`]. The tolerance is no evidence the write landed.
+//!    holds exactly, and the trees are compared again. If they are equal, no widget had to move,
+//!    and `before` is not equal to the target under the same transforms: [`Verdict::Match`] with
+//!    the transforms listed as [`Tolerance`]s.
+//! 4. If `before` is also equal under them (G9), the read is equal only once widgets move on
+//!    their page, or only when a widget pairing is guessed: [`Verdict::Inconclusive`] with an
+//!    [`Unproven`] reason. The tolerance is no evidence the write landed.
 //! 5. Anything else: [`Verdict::Mismatch`], with a [`PitfallHint`] where the signature is known.
 //!
 //! A tree whose top level is not a list of lists, or a dictionary with a list `buttonBar` and a
@@ -81,7 +82,7 @@ impl WriteFacts {
         &self.inventory
     }
 
-    fn is_ignored(&self, id: &str) -> bool {
+    pub(crate) fn is_ignored(&self, id: &str) -> bool {
         BundleId::parse(id).is_ok_and(|b| self.ignored.contains(&b))
     }
 }
@@ -125,12 +126,12 @@ pub enum Verdict {
     },
     /// `read` equals `before`: the write did not land (yet).
     Unchanged,
-    /// `read` is within a tolerance of the target, but `before` is too (G9), or two widgets with
-    /// one display id can pair up more than one way. The read is no evidence that the write
-    /// landed. Poll again. At the last attempt treat it as `Unchanged`. Never roll back on it
-    /// and never call it verified.
+    /// `read` is within a tolerance of the target, but `reason` says why that proves nothing.
+    /// Poll again. At the last attempt treat it as `Unchanged`. Never roll back on it and never
+    /// call it verified.
     Inconclusive {
         tolerated: Vec<Tolerance>,
+        reason: Unproven,
     },
     Mismatch(Vec<Mismatch>),
 }
@@ -155,13 +156,26 @@ impl Verdict {
     }
 }
 
+/// Why a read within the tolerances of the target is [`Verdict::Inconclusive`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unproven {
+    /// G9: `before` is within the same tolerances of the target.
+    BeforeToo,
+    /// P25: the read is equal only once widgets take other places on their page. Where
+    /// SpringBoard puts a widget is inferred, not measured, so the move is no evidence.
+    WidgetsMoved,
+    /// Two widgets with one display id can pair up more than one way.
+    AmbiguousWidgets,
+}
+
 /// Proof that [`Session::compare_readback`](crate::Session::compare_readback) matched one
 /// reply against one draft of one session.
 ///
 /// In a `Match` the pages and folders of the read correspond to the target's by position: the
 /// page count and the dock are exact, folders keep their order on a page, and a tolerance only
-/// adds icons or moves widgets. A tolerated page can still differ in its members (a stray web
-/// clip), so matching keys by members could give it a new key.
+/// adds icons or fills widget ids (a moved widget is never a `Match`). A tolerated page can
+/// still differ in its members (a stray web clip), so matching keys by members could give it a
+/// new key.
 /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) takes the keys by
 /// position instead. So the proof binds the exact inputs: the SHA-256 of the reply bytes, the
 /// grid, the session, and the draft revision. The revision goes up on every edit, undo, redo
@@ -208,7 +222,8 @@ impl TargetHeld {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tolerance {
     /// P25. `page` is the 0-based position among non-empty pages. `ids` are the widgets that sit
-    /// at another position in the read.
+    /// at another position in the read. Only ever in [`Verdict::Inconclusive`], never in a
+    /// `Match`: see [`Unproven::WidgetsMoved`].
     WidgetsReflowed { page: usize, ids: Vec<DisplayId> },
     /// P25, G8. Not in `expect`, not in `before`, nowhere else in the read.
     WebClipsAdded(Vec<DisplayId>),
@@ -239,6 +254,9 @@ pub enum Unverifiable {
 pub enum Site {
     /// The top level: its form, or a top-level entry that is not the dock or a page (G3).
     TopLevel,
+    /// The readback grid is not the grid the draft was laid out on. Only
+    /// [`Session::compare_readback`](crate::Session::compare_readback) reports it.
+    Grid,
     Dock,
     /// 0-based position among non-empty pages.
     Page(usize),
@@ -312,20 +330,19 @@ pub fn compare(
         used,
         policy: p,
     };
+    // G9: if `before` is also within the tolerances of the target, a read within them proves
+    // nothing.
+    let before_too = || {
+        Split::of(b)
+            .is_some_and(|bs| !matches!(cx.reconcile(&bs, &cx.before_census), Outcome::Differs(_)))
+    };
+    let unproven = |tolerated, reason| Verdict::Inconclusive { tolerated, reason };
     match cx.reconcile(&rs, &Census::of(r)) {
-        Outcome::Equal(tolerated) => {
-            // G9: if `before` is also within the tolerances of the target, this read proves
-            // nothing.
-            let before_too = Split::of(b).is_some_and(|bs| {
-                !matches!(cx.reconcile(&bs, &cx.before_census), Outcome::Differs(_))
-            });
-            if before_too {
-                Verdict::Inconclusive { tolerated }
-            } else {
-                matched(tolerated)
-            }
-        }
-        Outcome::Ambiguous(tolerated) => Verdict::Inconclusive { tolerated },
+        Outcome::Equal(tolerated) if before_too() => unproven(tolerated, Unproven::BeforeToo),
+        Outcome::Equal(tolerated) => matched(tolerated),
+        Outcome::Moved(tolerated) if before_too() => unproven(tolerated, Unproven::BeforeToo),
+        Outcome::Moved(tolerated) => unproven(tolerated, Unproven::WidgetsMoved),
+        Outcome::Ambiguous(tolerated) => unproven(tolerated, Unproven::AmbiguousWidgets),
         Outcome::Differs(after) => {
             let report = Report {
                 cx: &cx,
@@ -410,13 +427,9 @@ impl Report<'_, '_> {
     /// `after` is the read after the transforms that applied.
     fn mismatches(&self, after: &Split) -> Vec<Mismatch> {
         let t = self.cx.target;
-        let empty = canon(
-            &Layout::new(self.expect.grid().clone(), Arc::default(), Vec::new())
-                .expect("an empty layout is valid"),
-        );
-        let rc = self.read.as_ref().map_or_else(|| empty.clone(), canon);
+        let rc = self.read.as_ref().map(canon).unwrap_or_default();
         let ec = canon(self.expect);
-        let bc = self.before.as_ref().map_or(empty, canon);
+        let bc = self.before.as_ref().map(canon).unwrap_or_default();
         let hx = HintCx {
             used: self.cx.used,
             rc: &rc,
@@ -429,11 +442,10 @@ impl Report<'_, '_> {
             before_census: &self.cx.before_census,
             last_read_page: rc.pages().len().checked_sub(1),
         };
-        let pinned = |i: usize| {
-            non_empty(self.expect)
-                .nth(i)
-                .is_some_and(|p| !p.pins().is_empty())
-        };
+        let pinned: Vec<bool> = non_empty(self.expect)
+            .map(|p| !p.pins().is_empty())
+            .collect();
+        let pinned = |i: usize| pinned.get(i).copied().unwrap_or(false);
         let keys = |c: &Canon, i: usize| c.pages().get(i).map_or(&[][..], Vec::as_slice).to_vec();
 
         let mut out = Vec::new();
@@ -505,7 +517,7 @@ impl HintCx<'_, '_> {
     ) -> Option<PitfallHint> {
         let cx = self;
         match at {
-            Site::TopLevel => return None,
+            Site::TopLevel | Site::Grid => return None,
             Site::PageCount { .. } => {
                 let truncated = cx.rc.pages().len() < cx.ec.pages().len()
                     && cx.ec.pages().starts_with(cx.rc.pages());

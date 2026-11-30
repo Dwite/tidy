@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime};
 use plist::Value;
 use tidy_core::{
     AddedApps, BundleId, DecodeError, DisplayId, Grid, ItemId, Mismatch, PageKey, PitfallHint,
-    ReadbackPolicy, Session, Site, Tolerance, Unverifiable, Verdict, WriteFacts, canon, compare,
-    fingerprint,
+    ReadbackPolicy, Session, Site, Tolerance, Unproven, Unverifiable, Verdict, WriteFacts, canon,
+    compare, fingerprint,
 };
 
 use common::xml::{
@@ -64,7 +64,7 @@ fn run_with(
 
 fn tolerated(v: &Verdict) -> &[Tolerance] {
     match v {
-        Verdict::Match { tolerated, .. } | Verdict::Inconclusive { tolerated } => tolerated,
+        Verdict::Match { tolerated, .. } | Verdict::Inconclusive { tolerated, .. } => tolerated,
         other => panic!("expected a match, got {other:?}"),
     }
 }
@@ -235,7 +235,8 @@ fn before_also_within_tolerance_is_inconclusive() {
                     ids: vec![did("widget.w2"), did("widget.w1")],
                 },
                 Tolerance::WebClipsAdded(vec![did("clip.c9")]),
-            ]
+            ],
+            reason: Unproven::BeforeToo,
         }
     );
 }
@@ -293,7 +294,9 @@ fn reflow_expect() -> Spec {
 }
 
 #[test]
-fn widgets_may_sit_elsewhere_on_their_page() {
+fn widgets_that_sit_elsewhere_on_their_page_are_inconclusive() {
+    // Where SpringBoard puts a widget is inferred, not measured (P25): the pairing holds, but a
+    // moved widget proves nothing.
     let r = spec(vec![
         vec![
             app("a1"),
@@ -306,14 +309,14 @@ fn widgets_may_sit_elsewhere_on_their_page() {
     ]);
     let v = run(&r, &reflow_expect(), &reflow_before(), &none());
     assert_eq!(
-        matched(&v),
-        (
-            vec![Tolerance::WidgetsReflowed {
+        v,
+        Verdict::Inconclusive {
+            tolerated: vec![Tolerance::WidgetsReflowed {
                 page: 0,
                 ids: vec![did("widget.w1"), did("widget.w2")],
             }],
-            vec![Unverifiable::HiddenPages]
-        )
+            reason: Unproven::WidgetsMoved,
+        }
     );
 }
 
@@ -1269,4 +1272,209 @@ fn a_proof_works_only_for_its_read_and_its_draft() {
     );
     assert_eq!(session.layout(), &undone);
     assert!(session.can_redo());
+}
+
+// ---- review round 4 --------------------------------------------------------------------------
+
+#[test]
+fn a_moved_widget_is_never_a_match_even_with_other_tolerances() {
+    // The read drops an empty page, holds a stray clip, and swaps two widgets. Each transform
+    // alone has an exact precondition, but where SpringBoard puts a widget is inferred, not
+    // measured: a moved widget is no evidence that the write landed.
+    let b = spec(vec![
+        vec![app("a1"), widget("w1", "small"), widget("w2", "small")],
+        vec![app("p1")],
+    ]);
+    let e = spec(vec![vec![
+        widget("w1", "small"),
+        widget("w2", "small"),
+        app("a1"),
+    ]]);
+    let r = spec(vec![
+        vec![],
+        vec![
+            clip("c9"),
+            widget("w2", "small"),
+            widget("w1", "small"),
+            app("a1"),
+        ],
+    ]);
+    let v = run(&r, &e, &b, &none());
+    assert!(
+        matches!(
+            v,
+            Verdict::Inconclusive {
+                reason: Unproven::WidgetsMoved,
+                ..
+            }
+        ),
+        "{v:?}"
+    );
+}
+
+fn ignored_lookalike(url: Value) -> It {
+    raw(dict(vec![
+        ("bundleIdentifier", s("com.example.lib1")),
+        ("displayIdentifier", s("com.example.lib1")),
+        ("webClipURL", url),
+    ]))
+}
+
+#[test]
+fn an_extra_entry_with_an_ignored_id_is_never_a_stray() {
+    let f = facts(&["lib1"], &[]);
+    for url in [Value::Boolean(false), s("https://example.test/")] {
+        for p in [ReadbackPolicy::strict(), ReadbackPolicy::default()] {
+            let v = installed(&with_extra(ignored_lookalike(url.clone())), &f, p);
+            assert!(matches!(v, Verdict::Mismatch(_)), "{v:?}");
+        }
+    }
+}
+
+#[test]
+fn a_web_clip_needs_a_url_string_and_the_web_clip_shape() {
+    let lookalikes = [
+        dict(vec![
+            ("displayIdentifier", s("clip.c9")),
+            ("webClipURL", Value::Boolean(false)),
+        ]),
+        dict(vec![
+            ("displayIdentifier", s("clip.c9")),
+            ("webClipURL", s("")),
+        ]),
+        dict(vec![
+            ("displayIdentifier", s("clip.c9")),
+            ("webClipURL", Value::Array(vec![s("https://example.test/")])),
+        ]),
+        // A web clip has no bundle id.
+        dict(vec![
+            ("bundleIdentifier", s("com.example.c9")),
+            ("displayIdentifier", s("clip.c9")),
+            ("webClipURL", s("https://example.test/")),
+        ]),
+    ];
+    for l in lookalikes {
+        let r = clip_read(|r| r.pages[0].push(raw(l.clone())));
+        let v = run_with(
+            &r,
+            &clip_expect(),
+            &clip_before(),
+            &none(),
+            ReadbackPolicy::strict(),
+        );
+        assert!(matches!(v, Verdict::Mismatch(_)), "{l:?} gave {v:?}");
+    }
+}
+
+fn dated_app(n: &str, extra: Vec<(&str, Value)>) -> It {
+    let id = format!("com.example.{n}");
+    let mut p = vec![("bundleIdentifier", s(&id)), ("displayIdentifier", s(&id))];
+    p.extend(extra);
+    raw(dict(p))
+}
+
+fn at(millis: u64) -> Value {
+    Value::Date((SystemTime::UNIX_EPOCH + Duration::from_millis(millis)).into())
+}
+
+#[test]
+fn only_icon_mod_date_is_volatile() {
+    let b = spec(vec![vec![app("a1"), app("a2")], vec![app("p1")]]);
+    let e = |x: It| spec(vec![vec![x], vec![app("p1"), app("a2")]]);
+    let base = || dated_app("a1", vec![("installDate", at(1_700_000_000_250))]);
+    let target = e(base());
+
+    // A date-valued field that a decode would see, added or changed: not a match.
+    let added_type = dated_app(
+        "a1",
+        vec![
+            ("installDate", at(1_700_000_000_250)),
+            ("elementType", at(1)),
+        ],
+    );
+    let changed = dated_app("a1", vec![("installDate", at(1_700_000_000_000))]);
+    let dropped = dated_app("a1", vec![]);
+    let retyped = dated_app("a1", vec![("installDate", s("2023-11-14"))]);
+    for x in [added_type, changed, dropped, retyped] {
+        let v = run(&e(x.clone()), &target, &b, &none());
+        assert!(!v.holds_target(), "{:?} gave {v:?}", value(&x));
+    }
+
+    // `iconModDate`, of any type, never counts.
+    for mod_date in [at(1_800_000_000_000), s("now"), Value::from(5)] {
+        let x = dated_app(
+            "a1",
+            vec![
+                ("installDate", at(1_700_000_000_250)),
+                ("iconModDate", mod_date),
+            ],
+        );
+        assert!(run(&e(x), &target, &b, &none()).holds_target());
+    }
+}
+
+#[test]
+fn a_readback_on_another_grid_is_a_mismatch() {
+    let grid = Arc::new(Grid::default());
+    let b = spec(vec![apps(&["a1", "a2", "a3"])]);
+    let (mut session, _) = Session::read(&b.reply(), grid.clone()).unwrap();
+    let a3 = ItemId::Display(did("com.example.a3"));
+    session.move_to_new_page(&a3, 1).unwrap();
+    let r = spec(vec![apps(&["a1", "a2"]), apps(&["a3"])]);
+    let wide = Arc::new(Grid {
+        cols: 5,
+        ..Grid::default()
+    });
+    let v = session
+        .compare_readback(
+            &r.reply(),
+            wide,
+            &b.reply(),
+            &none(),
+            &ReadbackPolicy::default(),
+        )
+        .unwrap();
+    assert!(matches!(v, Verdict::Mismatch(_)), "{v:?}");
+    assert!(v.held().is_none());
+    assert!(readback(&session, &b, &r).holds_target());
+}
+
+#[test]
+fn a_degenerate_grid_is_rejected() {
+    let b = spec(vec![apps(&["a1", "a2", "a3"])]);
+    let degenerate = [
+        Grid {
+            cols: 0,
+            ..Grid::default()
+        },
+        Grid {
+            rows: 0,
+            ..Grid::default()
+        },
+        Grid {
+            dock_slots: 0,
+            ..Grid::default()
+        },
+        Grid {
+            folder_page_slots: 0,
+            ..Grid::default()
+        },
+    ];
+    let (mut session, _) = Session::read(&b.reply(), Arc::new(Grid::default())).unwrap();
+    for g in degenerate {
+        let g = Arc::new(g);
+        assert!(Session::read(&b.reply(), g.clone()).is_err(), "{g:?}");
+        assert!(session.reread(&b.reply(), g.clone()).is_err(), "{g:?}");
+        // A readback on it is a mismatch, and reporting it does not panic.
+        let v = session
+            .compare_readback(
+                &b.reply(),
+                g,
+                &b.reply(),
+                &none(),
+                &ReadbackPolicy::default(),
+            )
+            .unwrap();
+        assert!(!v.holds_target(), "{v:?}");
+    }
 }

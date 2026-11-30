@@ -7,12 +7,13 @@
 //!
 //! 1. `EmptyPagesDropped` (P17): a page that is `[]` is removed.
 //! 2. `WebClipsAdded` (G8) and `AppInstalledDuringWrite` (C7): an entry of a page is removed when
-//!    the read and the target have the same page count, the entry classifies as a web clip, or as
-//!    an app not in the inventory of the write (and the policy allows it), and each of its ids
-//!    (`displayIdentifier`, `bundleIdentifier`) occurs nowhere else in the read, nowhere in the
-//!    target and nowhere in `before`. Ids are counted over every string of the whole tree:
-//!    values and keys, at any depth, in opaque tiles, stacks and unknown dictionaries too. Never
-//!    in the dock or a folder.
+//!    the read and the target have the same page count, none of its ids (`displayIdentifier`,
+//!    `bundleIdentifier`) is in the write's `ignored`, the entry is a web clip (a non-empty string
+//!    `displayIdentifier` and `webClipURL`, no `bundleIdentifier`) or an app not in the inventory
+//!    of the write (and the policy allows it), and each of its ids occurs nowhere else in the
+//!    read, nowhere in the target and nowhere in `before`. Ids are counted over every string of
+//!    the whole tree: values and keys, at any depth, in opaque tiles, stacks and unknown
+//!    dictionaries too. Never in the dock or a folder.
 //! 3. `SingleWidgetIdMissing` (P26, P12, P14): a single widget of a page whose display id occurs
 //!    once in the read and once in the target (nowhere else in either tree) pairs with that
 //!    target widget. When both are equal without `uniqueIdentifier` and
@@ -23,7 +24,9 @@
 //!    is absent or names one of the stack's elements, the read takes the target's.
 //! 5. `WidgetsReflowed` (P25): on one page, when the non-widget entries are equal in order and
 //!    every read widget pairs with a target widget (exactly, or by 3 or 4), the read's widgets
-//!    take the target's places.
+//!    take the target's places. Where SpringBoard puts a widget is inferred, not measured, so
+//!    a read equal only through this transform is [`Outcome::Moved`] (`Inconclusive`), never a
+//!    match.
 //!
 //! A widget that needs 3 or 4 but whose display id occurs more than once in either tree is
 //! ambiguous: the pairing would be a guess. If the trees are equal once the two id fields of
@@ -152,8 +155,10 @@ impl<'a> Census<'a> {
 /// What a read became under the transforms.
 #[derive(Debug)]
 pub(crate) enum Outcome {
-    /// Equal to the target, after the listed transforms.
+    /// Equal to the target, after the listed transforms. None of them is `WidgetsReflowed`.
     Equal(Vec<Tolerance>),
+    /// Equal only once widgets take other places on their page. Never a match.
+    Moved(Vec<Tolerance>),
     /// Equal only if an ambiguous widget pairing is guessed. Never a match.
     Ambiguous(Vec<Tolerance>),
     /// Not equal. The read after the transforms that applied, for the mismatch report.
@@ -200,6 +205,13 @@ impl Found {
 enum Stray {
     WebClip(DisplayId),
     App(BundleId),
+}
+
+/// A web clip as a phone sends it: a non-empty string `displayIdentifier` and `webClipURL`,
+/// and no `bundleIdentifier`.
+fn web_clip_shape(d: &plist::Dictionary) -> bool {
+    let text = |k| matches!(d.get(k), Some(Value::String(s)) if !s.is_empty());
+    text("displayIdentifier") && text("webClipURL") && !d.contains_key("bundleIdentifier")
 }
 
 /// What kind of widget an entry is, with its display id.
@@ -317,7 +329,13 @@ impl Cx<'_> {
         }
 
         if r.same(t) {
-            return Outcome::Equal(found.into_tolerances());
+            let moved = !found.reflowed.is_empty();
+            let tolerated = found.into_tolerances();
+            return if moved {
+                Outcome::Moved(tolerated)
+            } else {
+                Outcome::Equal(tolerated)
+            };
         }
         if !found.ambiguous.is_empty() && self.loosely_same(&r, &found.ambiguous) {
             return Outcome::Ambiguous(found.into_tolerances());
@@ -338,6 +356,10 @@ impl Cx<'_> {
                 _ => None,
             })
             .collect();
+        if ids.iter().any(|s| self.used.is_ignored(s)) {
+            // P1, P2: the write hid this app. Never a stray, whatever its shape.
+            return None;
+        }
         let own = Census::of(e);
         let fresh = |s: &str| {
             census.count(s) == own.count(s)
@@ -349,7 +371,9 @@ impl Cx<'_> {
             return None;
         }
         match kind {
-            IconKind::WebClip => DisplayId::parse(first).ok().map(Stray::WebClip),
+            IconKind::WebClip if web_clip_shape(d) => {
+                DisplayId::parse(first).ok().map(Stray::WebClip)
+            }
             IconKind::App { bundle }
                 if self.policy.added_apps == AddedApps::InstalledDuringWrite
                     && !self.used.inventory().contains(&bundle) =>

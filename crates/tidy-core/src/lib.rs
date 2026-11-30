@@ -34,8 +34,8 @@ mod transform;
 
 pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};
 pub use compare::{
-    AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, TargetHeld, Tolerance, Unverifiable,
-    Verdict, WriteFacts, compare,
+    AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, TargetHeld, Tolerance, Unproven,
+    Unverifiable, Verdict, WriteFacts, compare,
 };
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope};
 pub use device::{

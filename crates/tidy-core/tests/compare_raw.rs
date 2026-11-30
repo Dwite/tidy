@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use plist::Value;
 use tidy_core::{
-    DisplayId, Grid, ItemId, RawReply, ReadbackPolicy, Session, Site, Tolerance, Verdict,
+    DisplayId, Grid, ItemId, RawReply, ReadbackPolicy, Session, Site, Tolerance, Unproven, Verdict,
     WriteFacts, compare,
 };
 
@@ -269,7 +269,8 @@ fn widget_page(
 fn r3_6_widget_reflow_is_linear() {
     let b = reply_of(&Value::Array(vec![Value::Array(vec![])]));
 
-    // Widgets with their own ids, read in reverse, every other one without its id: a match.
+    // Widgets with their own ids, read in reverse, every other one without its id. Every
+    // widget pairs, but they moved: inconclusive, never a match.
     let n = 3000;
     let own = |i: usize| format!("widget.w{i}");
     let e = widget_page(n, false, own, |i| Some(format!("u{i}")));
@@ -277,7 +278,11 @@ fn r3_6_widget_reflow_is_linear() {
         i.is_multiple_of(2).then(|| format!("u{i}"))
     });
     let v = run(&r, &e, &b);
-    let Verdict::Match { tolerated, .. } = &v else {
+    let Verdict::Inconclusive {
+        tolerated,
+        reason: Unproven::WidgetsMoved,
+    } = &v
+    else {
         panic!("{v:?}");
     };
     assert!(matches!(&tolerated[0], Tolerance::WidgetsReflowed { page: 0, ids } if ids.len() == n));

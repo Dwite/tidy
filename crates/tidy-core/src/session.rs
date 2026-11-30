@@ -20,7 +20,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::compare::{ReadbackPolicy, TargetHeld, Verdict, WriteFacts, compare};
+use crate::compare::{Mismatch, ReadbackPolicy, Site, TargetHeld, Verdict, WriteFacts, compare};
 use crate::decode::{DecodeError, DecodeNote, Prev, decode, error_envelope};
 use crate::edit::{EditError, Place};
 use crate::history::History;
@@ -87,6 +87,9 @@ impl Session {
     /// [`Session::readback_after_apply`]. It binds this reply's bytes, `grid`, this session and
     /// the draft's current revision. Nothing in the session changes. An error envelope from
     /// SpringBoard is `Err` (G4).
+    ///
+    /// The draft was laid out on its own grid. A `grid` that is not equal to it cannot prove
+    /// the draft: the verdict is a [`Verdict::Mismatch`] at [`Site::Grid`].
     pub fn compare_readback(
         &self,
         reply: &RawReply,
@@ -97,6 +100,14 @@ impl Session {
     ) -> Result<Verdict, DecodeError> {
         if let Some(msg) = error_envelope(reply) {
             return Err(DecodeError::DeviceSaid(msg));
+        }
+        if *grid != **self.layout().grid() {
+            return Ok(Verdict::Mismatch(vec![Mismatch {
+                at: Site::Grid,
+                expected: Vec::new(),
+                actual: Vec::new(),
+                hint: None,
+            }]));
         }
         Ok(match compare(reply, self.layout(), before, used, p) {
             Verdict::Match {

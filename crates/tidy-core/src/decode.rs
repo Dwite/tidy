@@ -20,7 +20,9 @@ use crate::item::{
     classify, icon_display_id, widget_display_id,
 };
 use crate::keys::{Score, Side, unambiguous_matches};
-use crate::layout::{Exact, Grid, Layout, Page, PageLock, Pins, ReadOnly, TopForm};
+use crate::layout::{
+    Exact, Grid, Layout, LayoutError, Page, PageLock, Pins, ReadOnly, TopForm, check_grid,
+};
 use crate::nonempty::NonEmptyVec;
 use crate::place::place_page;
 use crate::raw::{RawDict, RawReply};
@@ -40,6 +42,10 @@ pub enum DecodeError {
     /// draft other than the pair [`compare`](crate::compare()) matched. Nothing changed.
     #[error("the reply or the draft is not the pair the readback matched")]
     NotVerified,
+    /// The grid has no cell, no dock slot or no folder slot, or more than 32 cells. Nothing
+    /// decodes against it.
+    #[error(transparent)]
+    BadGrid(LayoutError),
 }
 
 /// The layout a read takes its page and folder keys from.
@@ -595,6 +601,7 @@ pub(crate) fn decode(
     if let Some(msg) = error_envelope(reply) {
         return Err(DecodeError::DeviceSaid(msg));
     }
+    check_grid(&grid).map_err(DecodeError::BadGrid)?;
     let mut notes = Vec::new();
     let top = split_top_level(reply.value(), &mut notes);
     let mut cx = Cx {
