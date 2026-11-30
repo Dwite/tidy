@@ -187,7 +187,7 @@ struct DraftPage {
 struct Cx<'g> {
     grid: &'g Grid,
     notes: Vec<DecodeNote>,
-    /// Hands out placeholder folder keys. Real keys come from the caller's `KeyAlloc`.
+    /// Hands out placeholder folder keys. Real keys come from the session's `KeyAlloc`.
     tmp: KeyAlloc,
 }
 
@@ -480,9 +480,6 @@ fn assign_folder_keys(
                 .collect()
         })
         .unwrap_or_default();
-    for (k, _, _) in &old_info {
-        keys.reserve_folder(*k);
-    }
     let matches = unambiguous_matches(new_info.len(), old_info.len(), |i, j| {
         let s = Score::of(
             &new_info[i].2,
@@ -524,9 +521,10 @@ fn page_lock(tiles: &[Tile], non_model: bool, grid: &Grid) -> (Option<PageLock>,
 
 /// Decode a reply. See the module docs for what is lenient and what is not.
 ///
-/// `prev` and `keys` carry folder and page identity across reads (G5). Pass the previous
-/// layout of the same phone, and one `KeyAlloc` for the whole session.
-pub fn decode(
+/// `prev` and `keys` carry folder and page identity across reads (G5): a key of `prev` is
+/// reused, or a fresh one comes from `keys`. Only [`Session`](crate::Session) calls this, with
+/// its current layout and its own allocator.
+pub(crate) fn decode(
     reply: &RawReply,
     grid: Arc<Grid>,
     prev: Option<&Layout>,
@@ -637,9 +635,6 @@ fn build_pages(
     let old_pages = prev.map(Layout::pages).unwrap_or_default();
     let old_members: Vec<HashSet<ItemId>> =
         old_pages.iter().map(|p| page_members(p.tiles())).collect();
-    for p in old_pages {
-        keys.reserve_page(p.key());
-    }
     let matches = unambiguous_matches(drafts.len(), old_pages.len(), |i, j| {
         let s = Score::of(&new_members[i], &old_members[j], false);
         s.strong_overlap().then_some(s)

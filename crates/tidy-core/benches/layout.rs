@@ -24,7 +24,8 @@ fn mixed_page() -> (Vec<Tile>, Pins) {
         Shape::App,
         Shape::App,
     ];
-    let (layout, _) = state(&[], &[page]);
+    let session = state(&[], &[page]);
+    let layout = session.layout();
     let tiles = layout.pages()[0].tiles().to_vec();
     // Pin three apps so that placement has to route around them: the medium widget cannot
     // take row 0, and the small one cannot take columns 1 and 2 of rows 0 and 1.
@@ -50,7 +51,9 @@ fn fifteen_pages() -> Layout {
             v
         })
         .collect();
-    let layout = state(&[Shape::App, Shape::App, Shape::App], &pages).0;
+    let layout = state(&[Shape::App, Shape::App, Shape::App], &pages)
+        .layout()
+        .clone();
     assert_eq!(layout.pages().len(), 15);
     assert!(layout.read_only().is_none());
     assert!(layout.pages().iter().all(|p| p.lock().is_none()));
@@ -65,7 +68,7 @@ fn bench(c: &mut Criterion) {
         b.iter(|| place_page(black_box(&grid), black_box(&tiles), black_box(&pins)));
     });
     let full: Vec<Tile> = state(&[], &[(0..24).map(|_| Shape::App).collect()])
-        .0
+        .layout()
         .pages()[0]
         .tiles()
         .to_vec();

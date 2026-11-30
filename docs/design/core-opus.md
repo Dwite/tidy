@@ -164,10 +164,16 @@ Encode rebuilds an item only for the transforms in spec §7.2. All other items g
 - Duplicate display ids in one read (should not happen `[inf]`) get `Anon` ids with an occurrence index and a `DecodeNote::DuplicateId`.
 - `FolderKey` and `PageKey` are assigned at decode by matching against the previous `Layout` of the same UDID: folders by (same name, max member Jaccard), then by member Jaccard >= 0.5, else new key; pages by max member overlap. Greedy, sorted by score, deterministic. Reason: annotations and the change list must survive an apply-and-reread.
 
+- One `Session` per phone owns the only key allocator (crate-private `KeyAlloc`), the current `Layout` and the undo stack. Reads and the edits that make a page or a folder go through it, so a key is handed out once per session. Undo does not rewind the allocator, and a re-read reuses only keys of the current layout. A key that undo, an edit or a re-read removed never comes back on other content.
+
 ```rust
-pub struct KeyAlloc { next_folder: u32, next_page: u32 }
-pub fn decode(reply: &RawReply, grid: Arc<Grid>, prev: Option<&Layout>, keys: &mut KeyAlloc)
-    -> Result<(Layout, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply
+pub struct Session { /* keys: KeyAlloc, history: undo + redo stacks of Layout */ }
+impl Session {
+    pub fn read(reply: &RawReply, grid: Arc<Grid>)
+        -> Result<(Session, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply
+    pub fn reread(&mut self, reply: &RawReply, grid: Arc<Grid>)
+        -> Result<Vec<DecodeNote>, DecodeError>;   // prev = current layout; clears undo and redo
+}
 pub struct Snapshot { pub udid: Udid, pub device: DeviceInfo, pub read_at: UnixMillis,
                       pub reply: RawReply, pub layout: Layout, pub fingerprint: Fingerprint }
 ```

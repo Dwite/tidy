@@ -6,8 +6,8 @@ mod common;
 use std::sync::Arc;
 
 use tidy_core::{
-    Cell, Container, DecodeNote, DisplayId, Grid, ItemId, KeyAlloc, Layout, NoteSite, PageLock,
-    Place, ReadOnly, Tile, decode,
+    Cell, Container, DecodeNote, DisplayId, Grid, ItemId, Layout, NoteSite, PageLock, Place,
+    ReadOnly, Session, Tile,
 };
 
 use common::xml_reply;
@@ -32,19 +32,12 @@ fn folder(lists: &str) -> String {
     )
 }
 
-/// Decode a list-form reply: the dock, then one entry per page.
-fn decoded(dock: &str, pages: &[String]) -> (Layout, Vec<DecodeNote>, KeyAlloc) {
+/// Read a list-form reply: the dock, then one entry per page.
+fn decoded(dock: &str, pages: &[String]) -> (Layout, Vec<DecodeNote>, Session) {
     let pages = pages.join("</array><array>");
     let body = format!("<array><array>{dock}</array><array>{pages}</array></array>");
-    let mut keys = KeyAlloc::new();
-    let (l, notes) = decode(
-        &xml_reply(&body),
-        Arc::new(Grid::default()),
-        None,
-        &mut keys,
-    )
-    .unwrap();
-    (l, notes, keys)
+    let (s, notes) = Session::read(&xml_reply(&body), Arc::new(Grid::default())).unwrap();
+    (s.layout().clone(), notes, s)
 }
 
 fn cell(n: u8) -> Cell {
@@ -52,12 +45,12 @@ fn cell(n: u8) -> Cell {
 }
 
 /// Page 0 holds two apps. Page 1 holds only a bare string, so it has no typed tile.
-fn with_bare_string_page() -> (Layout, KeyAlloc) {
-    let (l, _, keys) = decoded("", &[app(1) + &app(2), "<string>x</string>".to_owned()]);
+fn with_bare_string_page() -> (Layout, Session) {
+    let (l, _, session) = decoded("", &[app(1) + &app(2), "<string>x</string>".to_owned()]);
     assert_eq!(l.pages().len(), 2);
     assert_eq!(l.pages()[1].lock(), Some(&PageLock::DoesNotFitModel));
     assert_eq!(l.pages()[1].tiles(), &[]);
-    (l, keys)
+    (l, session)
 }
 
 #[test]
@@ -70,8 +63,8 @@ fn a_bare_string_page_survives_a_pin_on_another_page() {
 
 #[test]
 fn a_bare_string_page_survives_a_move_to_a_new_page() {
-    let (l, mut keys) = with_bare_string_page();
-    let out = l.move_to_new_page(&id(1), 0, &mut keys).unwrap();
+    let (l, mut session) = with_bare_string_page();
+    let out = session.move_to_new_page(&id(1), 0).unwrap();
     assert_eq!(out.pages().len(), 3);
     assert!(Arc::ptr_eq(&l.pages()[1], &out.pages()[2]));
 }

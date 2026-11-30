@@ -21,9 +21,9 @@
 //! - The App Library is not part of the layout. `to_library` hands the removed icon to the
 //!   caller, and `from_library` takes an icon from the caller. Whether an app is installed is a
 //!   later check (O§4).
-//! - Fresh page and folder keys come from the caller's [`KeyAlloc`], the one `decode` uses. An op
-//!   first reserves every key of the source layout, so a new page never takes the key of a
-//!   page the same op removed.
+//! - The ops that make a page or a folder (`move_to_new_page`, `from_library_to_new_page`,
+//!   `create_folder`) take the session's key allocator, so they are public only through
+//!   [`Session`](crate::Session). Every other op is public on `Layout` too.
 
 use std::sync::Arc;
 
@@ -155,22 +155,6 @@ impl Work {
 
     fn finish(self) -> Result<Layout, EditError> {
         Layout::new(self.grid, self.dock, self.pages).map_err(EditError::Invalid)
-    }
-
-    fn reserve(&self, keys: &mut KeyAlloc) {
-        for p in &self.pages {
-            keys.reserve_page(p.key());
-            for t in p.tiles() {
-                if let Tile::Folder(f) = t {
-                    keys.reserve_folder(f.key());
-                }
-            }
-        }
-        for t in self.dock.iter() {
-            if let DockTile::Folder(f) = t {
-                keys.reserve_folder(f.key());
-            }
-        }
     }
 
     fn find(&self, id: &ItemId) -> Option<Loc> {
@@ -408,8 +392,7 @@ impl Work {
         Ok(())
     }
 
-    /// Insert a one-tile page at `index` (counted after empty pages are gone). Call
-    /// [`Work::reserve`] before anything leaves the layout, so no key of the source is reused.
+    /// Insert a one-tile page at `index` (counted after empty pages are gone).
     fn insert_page(&mut self, tile: Tile, index: u8, keys: &mut KeyAlloc) -> Result<(), EditError> {
         self.drop_empty_pages();
         let index = usize::from(index);
@@ -463,7 +446,7 @@ impl Layout {
     ///
     /// This is the drop target past the last page, or between pages. `index` counts pages after
     /// the item left its old page, so a one-tile page that is emptied does not count.
-    pub fn move_to_new_page(
+    pub(crate) fn move_to_new_page(
         &self,
         item: &ItemId,
         index: u8,
@@ -474,7 +457,6 @@ impl Layout {
             .find(item)
             .ok_or_else(|| EditError::NoSuchItem(item.clone()))?;
         w.check_unlocked(loc.page())?;
-        w.reserve(keys);
         let tile = w
             .take(loc, item)
             .ok_or_else(|| EditError::NoSuchItem(item.clone()))?;
@@ -512,7 +494,8 @@ impl Layout {
     }
 
     /// Put an app from the App Library on a new page of its own, at page position `index`.
-    pub fn from_library_to_new_page(
+    #[allow(clippy::wrong_self_convention)] // "from" names the App Library, as in `from_library`
+    pub(crate) fn from_library_to_new_page(
         &self,
         icon: Icon,
         index: u8,
@@ -522,7 +505,6 @@ impl Layout {
         if !icon.is_library_app() {
             return Err(EditError::NotAnApp(icon.id));
         }
-        w.reserve(keys);
         w.insert_page(Tile::Icon(icon), index, keys)?;
         w.finish()
     }
@@ -530,7 +512,7 @@ impl Layout {
     /// Drop `dragged` onto `onto`: both go into a new folder called `name`, at the place of
     /// `onto`, `onto` first. `onto` must be an icon on a page or in the dock. `dragged` must be an
     /// icon anywhere, a folder child included.
-    pub fn create_folder(
+    pub(crate) fn create_folder(
         &self,
         dragged: &ItemId,
         onto: &ItemId,
@@ -555,7 +537,6 @@ impl Layout {
         if matches!(b, Loc::InFolder { .. }) || w.icon_at(b).is_none() {
             return Err(EditError::CannotMakeFolder(onto.clone()));
         }
-        w.reserve(keys);
         let Some(Tile::Icon(dragged_icon)) = w.take(a, dragged) else {
             return Err(EditError::CannotMakeFolder(dragged.clone()));
         };
@@ -858,7 +839,7 @@ mod tests {
         );
     }
 
-    fn with_folder() -> (Layout, FolderKey) {
+    fn with_folder() -> (Layout, FolderKey, KeyAlloc) {
         let mut k = KeyAlloc::new();
         let f = folder(&mut k, &[&[10, 11], &[12]]);
         let key = f.key();
@@ -869,12 +850,12 @@ mod tests {
                 page(&mut k, vec![icon(3)]),
             ],
         );
-        (l, key)
+        (l, key, k)
     }
 
     #[test]
     fn move_into_and_out_of_a_folder() {
-        let (l, key) = with_folder();
+        let (l, key, _) = with_folder();
         let inside = l
             .move_item(&id(1), at(Container::Folder { key, page: 0 }, 1))
             .unwrap();
@@ -887,7 +868,7 @@ mod tests {
 
     #[test]
     fn move_between_pages_of_a_folder_and_to_a_new_folder_page() {
-        let (l, key) = with_folder();
+        let (l, key, _) = with_folder();
         let a = l
             .move_item(&id(10), at(Container::Folder { key, page: 1 }, 0))
             .unwrap();
@@ -914,7 +895,7 @@ mod tests {
 
     #[test]
     fn a_folder_page_goes_when_its_last_icon_leaves_and_the_folder_with_it() {
-        let (l, key) = with_folder();
+        let (l, key, _) = with_folder();
         let a = l.move_item(&id(12), at(page_at(&l, 1), 0)).unwrap();
         assert_eq!(show(&a), "dock[90] p[1 F1(10 11) 2] p[12 3]");
         let b = a.move_item(&id(10), at(page_at(&a, 1), 0)).unwrap();
@@ -1057,7 +1038,7 @@ mod tests {
         assert_eq!(show(&b), "dock[F1(1) 10]");
     }
 
-    fn locked_layout() -> Layout {
+    fn locked_layout() -> (Layout, KeyAlloc) {
         let mut k = KeyAlloc::new();
         let weird = locked(
             &page(&mut k, vec![icon(50), icon(51)]),
@@ -1067,7 +1048,7 @@ mod tests {
             &page(&mut k, vec![icon(60)]),
             PageLock::UnknownFootprint(id(60)),
         );
-        layout(
+        let l = layout(
             dock(&[90]),
             vec![
                 page(&mut k, vec![icon(1), icon(2)]),
@@ -1075,17 +1056,16 @@ mod tests {
                 sized,
                 page(&mut k, vec![icon(3)]),
             ],
-        )
+        );
+        (l, k)
     }
 
     #[test]
     fn locked_pages_refuse_every_op() {
-        let l = locked_layout();
+        let (l, mut keys) = locked_layout();
         let lk = l.pages()[1].key();
         let open = page_at(&l, 0);
         let on_locked = page_at(&l, 1);
-        let mut keys = KeyAlloc::new();
-        let mut keys2 = KeyAlloc::new();
         // Out of a locked page.
         assert_eq!(
             l.move_item(&id(50), at(open, 0)),
@@ -1114,7 +1094,7 @@ mod tests {
             Err(EditError::Locked(_))
         ));
         assert!(matches!(
-            l.create_folder(&id(50), &id(1), "x", &mut keys2),
+            l.create_folder(&id(50), &id(1), "x", &mut keys),
             Err(EditError::Locked(_))
         ));
         assert!(matches!(
@@ -1130,13 +1110,12 @@ mod tests {
 
     #[test]
     fn edits_beside_a_locked_page_keep_it_as_it_was() {
-        let l = locked_layout();
+        let (l, mut k) = locked_layout();
         let out = l.move_item(&id(1), at(page_at(&l, 3), 0)).unwrap();
         assert_eq!(show(&out), "dock[90] p[2] p[50 51] p[60] p[1 3]");
         assert!(Arc::ptr_eq(&l.pages()[1], &out.pages()[1]));
         assert!(Arc::ptr_eq(&l.pages()[2], &out.pages()[2]));
         // A page added around it does not touch it either.
-        let mut k = KeyAlloc::new();
         let out = l.move_to_new_page(&id(1), 1, &mut k).unwrap();
         assert!(Arc::ptr_eq(&l.pages()[1], &out.pages()[2]));
     }
@@ -1181,16 +1160,6 @@ mod tests {
     }
 
     #[test]
-    fn new_page_key_never_collides_even_from_a_stale_allocator() {
-        let (l, _) = two_pages();
-        let mut fresh = KeyAlloc::new();
-        let out = l.move_to_new_page(&id(1), 2, &mut fresh).unwrap();
-        let keys: Vec<u32> = out.pages().iter().map(|p| p.key().get()).collect();
-        assert_eq!(keys.len(), 3);
-        assert!(keys[2] > keys[0] && keys[2] > keys[1]);
-    }
-
-    #[test]
     fn a_new_page_never_takes_the_key_of_the_page_its_tile_left() {
         let mut k = KeyAlloc::new();
         let l = layout(
@@ -1198,7 +1167,7 @@ mod tests {
             vec![apps_page(&mut k, 1, 2), apps_page(&mut k, 3, 1)],
         );
         let old: Vec<PageKey> = l.pages().iter().map(|p| p.key()).collect();
-        let out = l.move_to_new_page(&id(3), 0, &mut KeyAlloc::new()).unwrap();
+        let out = l.move_to_new_page(&id(3), 0, &mut k).unwrap();
         assert_eq!(show(&out), "dock[] p[3] p[1 2]");
         assert!(!old.contains(&out.pages()[0].key()));
     }
@@ -1239,7 +1208,7 @@ mod tests {
 
     #[test]
     fn to_library_from_dock_folder_and_with_emptied_containers() {
-        let (l, key) = with_folder();
+        let (l, key, _) = with_folder();
         let (a, _) = l.to_library(&id(90)).unwrap();
         assert_eq!(show(&a), "dock[] p[1 F1(10 11/12) 2] p[3]");
         let (b, _) = l.to_library(&id(12)).unwrap();
@@ -1319,8 +1288,7 @@ mod tests {
 
     #[test]
     fn create_a_folder_from_a_folder_child() {
-        let (l, _) = with_folder();
-        let mut k = KeyAlloc::new();
+        let (l, _, mut k) = with_folder();
         // The folder's last icon on page 2 leaves, the folder page goes, the target stays.
         let out = l.create_folder(&id(12), &id(2), "x", &mut k).unwrap();
         assert_eq!(show(&out), "dock[90] p[1 F1(10 11) F2(2 12)] p[3]");
@@ -1343,8 +1311,7 @@ mod tests {
 
     #[test]
     fn create_a_folder_errors() {
-        let (l, _) = with_folder();
-        let mut k = KeyAlloc::new();
+        let (l, _, mut k) = with_folder();
         let fid = ItemId::Folder(match &l.pages()[0].tiles()[1] {
             Tile::Folder(f) => f.key(),
             _ => unreachable!(),
@@ -1383,23 +1350,8 @@ mod tests {
     }
 
     #[test]
-    fn folder_keys_stay_fresh_even_with_a_stale_allocator() {
-        let (l, _) = with_folder();
-        let mut fresh = KeyAlloc::new();
-        let out = l.create_folder(&id(1), &id(2), "x", &mut fresh).unwrap();
-        let mut keys = Vec::new();
-        for t in out.pages()[0].tiles() {
-            if let Tile::Folder(f) = t {
-                keys.push(f.key().get());
-            }
-        }
-        assert_eq!(keys.len(), 2);
-        assert_ne!(keys[0], keys[1]);
-    }
-
-    #[test]
     fn rename_a_folder() {
-        let (l, key) = with_folder();
+        let (l, key, _) = with_folder();
         let out = l.rename_folder(key, "Work").unwrap();
         let Tile::Folder(f) = &out.pages()[0].tiles()[1] else {
             panic!()
@@ -1419,7 +1371,7 @@ mod tests {
 
     #[test]
     fn dissolve_a_folder() {
-        let (l, key) = with_folder();
+        let (l, key, _) = with_folder();
         let out = l.dissolve_folder(key).unwrap();
         assert_eq!(show(&out), "dock[90] p[1 10 11 12 2] p[3]");
     }

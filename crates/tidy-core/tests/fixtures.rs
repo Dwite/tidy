@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plist::Value;
 use tidy_core::{
-    BundleId, DecodeError, DecodeNote, DockTile, FolderName, Grid, IconKind, ItemId, KeyAlloc,
-    NoteSite, PageLock, ReadOnly, Shape, Tile, WidgetBody, WidgetSize, decode,
+    BundleId, DecodeError, DecodeNote, DockTile, FolderName, IconKind, ItemId, NoteSite, PageLock,
+    ReadOnly, Shape, Tile, WidgetBody, WidgetSize,
 };
 
 use common::*;
@@ -282,7 +282,7 @@ fn unknown_top_level_key_makes_the_layout_view_only() {
 #[test]
 fn error_envelope_is_a_distinct_error() {
     let r = load("error_envelope.xml");
-    let e = decode(&r, Arc::new(Grid::default()), None, &mut KeyAlloc::new()).unwrap_err();
+    let e = read_layout(&r).unwrap_err();
     assert_eq!(e, DecodeError::DeviceSaid(Arc::from("SynthesizedFailure")));
     assert_eq!(
         tidy_core::error_envelope(&r).as_deref(),
@@ -400,8 +400,7 @@ fn non_dictionary_items_lock_the_page_and_the_dock() {
 #[test]
 fn fractional_dates_are_not_truncated_in_xml_or_binary() {
     let xml = load("fractional_dates.xml");
-    let (from_xml, _) =
-        decode(&xml, Arc::new(Grid::default()), None, &mut KeyAlloc::new()).unwrap();
+    let (from_xml, _) = read_layout(&xml).unwrap();
     let alpha = icon_of(&page(&from_xml, 0).tiles()[0]);
     let Value::Date(d) = get(alpha.raw(), "iconModDate") else {
         panic!("date expected")
@@ -417,13 +416,7 @@ fn fractional_dates_are_not_truncated_in_xml_or_binary() {
     xml.value().to_writer_binary(&mut bin).unwrap();
     assert!(bin.starts_with(b"bplist00"));
     let bin_reply = tidy_core::RawReply::parse(bytes::Bytes::from(bin)).unwrap();
-    let (from_bin, _) = decode(
-        &bin_reply,
-        Arc::new(Grid::default()),
-        None,
-        &mut KeyAlloc::new(),
-    )
-    .unwrap();
+    let (from_bin, _) = read_layout(&bin_reply).unwrap();
     for i in 0..2 {
         let (a, b) = (
             icon_of(&page(&from_xml, 0).tiles()[i]),

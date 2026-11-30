@@ -2,6 +2,10 @@
 //! edits on locked pages never change them. States are synthetic and go through `decode`, so
 //! locked pages and view-only layouts come up too: items with no footprint, bare strings,
 //! folders without pages. Full pages and layouts at the page limit come up as well.
+//!
+//! Every op goes through one `Session`: edits, undo, redo and re-reads. Across the whole run no
+//! page or folder key is handed out twice (G5): a key that appears is either in the layout just
+//! before or one no layout of the run has held. Undo and redo only bring back earlier layouts.
 
 mod common;
 
@@ -11,11 +15,11 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use tidy_core::{
-    Cell, Container, DockTile, EditError, Folder, History, Icon, ItemId, KeyAlloc, Layout, Page,
-    PageKey, Place, Tile,
+    Cell, Container, DockTile, EditError, Folder, FolderKey, Grid, Icon, ItemId, Layout, Page,
+    PageKey, Place, RawReply, Session, Tile,
 };
 
-use common::synth::{Shape, state};
+use common::synth::{Shape, reply, state};
 use common::{all_ids, folders};
 
 // ---- generators --------------------------------------------------------------------------
@@ -123,11 +127,9 @@ enum Op {
         cont: usize,
         index: u8,
     },
-    /// `fresh`: a new `KeyAlloc`, as from a caller that lost the session allocator.
     NewPage {
         item: usize,
         index: u8,
-        fresh: bool,
     },
     ToLibrary {
         item: usize,
@@ -140,7 +142,6 @@ enum Op {
     FromLibraryNewPage {
         slot: usize,
         index: u8,
-        fresh: bool,
     },
     CreateFolder {
         dragged: usize,
@@ -159,6 +160,13 @@ enum Op {
     Unpin {
         item: usize,
     },
+    Undo,
+    Redo,
+    /// Read the phone again: the first state (`alt == false`, the phone never took the edits) or
+    /// a second, unrelated state.
+    Reread {
+        alt: bool,
+    },
 }
 
 fn arb_index() -> impl Strategy<Value = u8> {
@@ -169,15 +177,18 @@ fn arb_op() -> impl Strategy<Value = Op> {
     let n = 0usize..200;
     prop_oneof![
         6 => (n.clone(), n.clone(), arb_index()).prop_map(|(item, cont, index)| Op::Move { item, cont, index }),
-        2 => (n.clone(), arb_index(), any::<bool>()).prop_map(|(item, index, fresh)| Op::NewPage { item, index, fresh }),
+        2 => (n.clone(), arb_index()).prop_map(|(item, index)| Op::NewPage { item, index }),
         2 => n.clone().prop_map(|item| Op::ToLibrary { item }),
         2 => (n.clone(), n.clone(), arb_index()).prop_map(|(slot, cont, index)| Op::FromLibrary { slot, cont, index }),
-        1 => (n.clone(), arb_index(), any::<bool>()).prop_map(|(slot, index, fresh)| Op::FromLibraryNewPage { slot, index, fresh }),
+        1 => (n.clone(), arb_index()).prop_map(|(slot, index)| Op::FromLibraryNewPage { slot, index }),
         2 => (n.clone(), n.clone()).prop_map(|(dragged, onto)| Op::CreateFolder { dragged, onto }),
         1 => n.clone().prop_map(|folder| Op::Rename { folder }),
         1 => n.clone().prop_map(|folder| Op::Dissolve { folder }),
         3 => (n.clone(), 0u8..32).prop_map(|(item, cell)| Op::Pin { item, cell }),
         1 => n.prop_map(|item| Op::Unpin { item }),
+        3 => Just(Op::Undo),
+        1 => Just(Op::Redo),
+        1 => any::<bool>().prop_map(|alt| Op::Reread { alt }),
     ]
 }
 
@@ -237,6 +248,10 @@ fn page_keys(l: &Layout) -> BTreeSet<PageKey> {
     l.pages().iter().map(|p| p.key()).collect()
 }
 
+fn folder_keys(l: &Layout) -> BTreeSet<FolderKey> {
+    folders(l).iter().map(|f| f.key()).collect()
+}
+
 fn leaves(l: &Layout) -> BTreeSet<ItemId> {
     let folder_ids: BTreeSet<ItemId> = folders(l).iter().map(|f| f.id()).collect();
     all_ids(l)
@@ -262,14 +277,16 @@ enum Leaves {
 }
 
 struct Run {
-    h: History,
-    keys: KeyAlloc,
+    session: Session,
+    /// The first state and a second one, for re-reads.
+    replies: [RawReply; 2],
     library: Vec<Icon>,
-    /// Every page key any layout of this run has held.
-    seen_keys: BTreeSet<PageKey>,
-    /// A fresh `KeyAlloc` made a page. The session allocator does not know its key, so from then
-    /// on only keys of the source layout are safe from reuse.
-    stale_keys_used: bool,
+    /// What undo and redo must bring back, kept apart from the session.
+    undo: Vec<Layout>,
+    redo: Vec<Layout>,
+    /// Every key any layout of this run has held.
+    seen_pages: BTreeSet<PageKey>,
+    seen_folders: BTreeSet<FolderKey>,
 }
 
 /// What an op touched, for the checks after it.
@@ -277,8 +294,15 @@ struct Meta {
     touches_locked: bool,
     leaf_rule: Leaves,
     pin_op: bool,
-    /// `Some(fresh)` for an op that adds a page.
-    new_page: Option<bool>,
+    adds: Adds,
+}
+
+/// The key an op adds when it succeeds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Adds {
+    Nothing,
+    Page,
+    Folder,
 }
 
 impl Run {
@@ -289,7 +313,7 @@ impl Run {
         let conts = containers(before);
         let fs = folders(before);
         let (mut touches_locked, mut leaf_rule, mut pin_op) = (false, Leaves::Same, false);
-        let mut new_page = None;
+        let mut adds = Adds::Nothing;
 
         let res: Result<(), EditError> = match op {
             Op::Move { item, cont, index } => {
@@ -301,23 +325,19 @@ impl Run {
                     container: c,
                     index: *index,
                 };
-                self.h.apply(|l| l.move_item(&id, to)).map(|_| ())
+                self.session.move_item(&id, to).map(|_| ())
             }
-            Op::NewPage { item, index, fresh } => {
+            Op::NewPage { item, index } => {
                 let id = pick(&ids, *item)?;
                 touches_locked = locked(page_of(before, &id));
-                new_page = Some(*fresh);
-                let mut stale = KeyAlloc::new();
-                let keys = if *fresh { &mut stale } else { &mut self.keys };
-                self.h
-                    .apply(|l| l.move_to_new_page(&id, *index, keys))
-                    .map(|_| ())
+                adds = Adds::Page;
+                self.session.move_to_new_page(&id, *index).map(|_| ())
             }
             Op::ToLibrary { item } => {
                 let id = pick(&ids, *item)?;
                 touches_locked = locked(page_of(before, &id));
                 leaf_rule = Leaves::Minus;
-                let r = self.h.apply_with(|l| l.to_library(&id));
+                let r = self.session.to_library(&id);
                 r.map(|icon| self.library.push(icon))
             }
             Op::FromLibrary { slot, cont, index } => {
@@ -331,24 +351,19 @@ impl Run {
                     container: c,
                     index: *index,
                 };
-                let r = self
-                    .h
-                    .apply(|l| l.from_library(icon.clone(), to))
-                    .map(|_| ());
+                let r = self.session.from_library(icon.clone(), to).map(|_| ());
                 if r.is_ok() {
                     self.library.retain(|i| i.id() != icon.id());
                 }
                 r
             }
-            Op::FromLibraryNewPage { slot, index, fresh } => {
+            Op::FromLibraryNewPage { slot, index } => {
                 let icon = pick(&self.library, *slot)?;
                 leaf_rule = Leaves::Plus;
-                new_page = Some(*fresh);
-                let mut stale = KeyAlloc::new();
-                let keys = if *fresh { &mut stale } else { &mut self.keys };
+                adds = Adds::Page;
                 let r = self
-                    .h
-                    .apply(|l| l.from_library_to_new_page(icon.clone(), *index, keys))
+                    .session
+                    .from_library_to_new_page(icon.clone(), *index)
                     .map(|_| ());
                 if r.is_ok() {
                     self.library.retain(|i| i.id() != icon.id());
@@ -360,38 +375,35 @@ impl Run {
                     return None;
                 };
                 touches_locked = locked(page_of(before, &a)) || locked(page_of(before, &b));
-                let keys = &mut self.keys;
-                self.h
-                    .apply(|l| l.create_folder(&a, &b, "New", keys))
-                    .map(|_| ())
+                adds = Adds::Folder;
+                self.session.create_folder(&a, &b, "New").map(|_| ())
             }
             Op::Rename { folder } => {
                 let f = pick(&fs, *folder)?;
                 touches_locked = locked(page_of(before, &f.id()));
                 let key = f.key();
-                self.h
-                    .apply(|l| l.rename_folder(key, "Renamed"))
-                    .map(|_| ())
+                self.session.rename_folder(key, "Renamed").map(|_| ())
             }
             Op::Dissolve { folder } => {
                 let f = pick(&fs, *folder)?;
                 touches_locked = locked(page_of(before, &f.id()));
                 let key = f.key();
-                self.h.apply(|l| l.dissolve_folder(key)).map(|_| ())
+                self.session.dissolve_folder(key).map(|_| ())
             }
             Op::Pin { item, cell } => {
                 let id = pick(&ids, *item)?;
                 pin_op = true;
                 touches_locked = is_top_level_tile(before, &id) && locked(page_of(before, &id));
                 let cell = Cell::new(*cell).unwrap();
-                self.h.apply(|l| l.pin(&id, cell)).map(|_| ())
+                self.session.pin(&id, cell).map(|_| ())
             }
             Op::Unpin { item } => {
                 let id = pick(&ids, *item)?;
                 pin_op = true;
                 touches_locked = is_top_level_tile(before, &id) && locked(page_of(before, &id));
-                self.h.apply(|l| l.unpin(&id)).map(|_| ())
+                self.session.unpin(&id).map(|_| ())
             }
+            Op::Undo | Op::Redo | Op::Reread { .. } => return None,
         };
         Some((
             res,
@@ -399,13 +411,82 @@ impl Run {
                 touches_locked,
                 leaf_rule,
                 pin_op,
-                new_page,
+                adds,
             },
         ))
     }
 
     fn step(&mut self, op: &Op) {
-        let before = self.h.layout().clone();
+        let before = self.session.layout().clone();
+        match op {
+            Op::Undo => self.undo_or_redo(true),
+            Op::Redo => self.undo_or_redo(false),
+            Op::Reread { alt } => self.reread(*alt),
+            _ => self.edit(op),
+        }
+        let after = self.session.layout().clone();
+        let restored = matches!(op, Op::Undo | Op::Redo);
+        self.check_keys(&before, &after, restored, op);
+    }
+
+    /// No key is handed out twice in the run. Only undo and redo may bring back a key the
+    /// layout just before did not hold: it belongs to the layout they restore.
+    fn check_keys(&mut self, before: &Layout, after: &Layout, restored: bool, op: &Op) {
+        if !restored {
+            for k in page_keys(after).difference(&page_keys(before)) {
+                assert!(
+                    !self.seen_pages.contains(k),
+                    "{op:?} handed out page key {k:?} again"
+                );
+            }
+            for k in folder_keys(after).difference(&folder_keys(before)) {
+                assert!(
+                    !self.seen_folders.contains(k),
+                    "{op:?} handed out folder key {k:?} again"
+                );
+            }
+        }
+        self.seen_pages.extend(page_keys(after));
+        self.seen_folders.extend(folder_keys(after));
+    }
+
+    fn undo_or_redo(&mut self, undo: bool) {
+        let current = self.session.layout().clone();
+        let (from, to) = if undo {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        let stepped = if undo {
+            self.session.undo()
+        } else {
+            self.session.redo()
+        };
+        assert_eq!(stepped, !from.is_empty());
+        if let Some(expected) = from.pop() {
+            assert_eq!(self.session.layout(), &expected);
+            to.push(current);
+        } else {
+            assert_eq!(self.session.layout(), &current);
+        }
+    }
+
+    fn reread(&mut self, alt: bool) {
+        let r = &self.replies[usize::from(alt)];
+        self.session
+            .reread(r, Arc::new(Grid::default()))
+            .expect("a synthetic state decodes");
+        let l = self.session.layout();
+        if l.read_only().is_none() {
+            assert_eq!(rebuilt(l).as_ref(), Ok(l), "a re-read breaks a limit");
+        }
+        assert!(!self.session.can_undo() && !self.session.can_redo());
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    fn edit(&mut self, op: &Op) {
+        let before = self.session.layout().clone();
         let Some((res, meta)) = self.run_op(op, &before) else {
             return;
         };
@@ -413,14 +494,14 @@ impl Run {
             touches_locked,
             leaf_rule,
             pin_op,
-            new_page,
+            adds,
         } = meta;
         if before.read_only().is_some() {
             assert!(res.is_err(), "a view-only layout accepted {op:?}");
         }
         if let Err(e) = res {
             assert_eq!(
-                self.h.layout(),
+                self.session.layout(),
                 &before,
                 "failed edit changed the layout: {e}"
             );
@@ -438,7 +519,7 @@ impl Run {
             !touches_locked,
             "{op:?} touched a locked page and succeeded"
         );
-        let after = self.h.layout().clone();
+        let after = self.session.layout().clone();
         assert!(before.read_only().is_none());
         assert!(after.read_only().is_none());
         assert_eq!(
@@ -453,26 +534,22 @@ impl Run {
                 .all(|p| p.lock().is_some() || !p.tiles().is_empty()),
             "{op:?} left an empty page"
         );
-        // A new page gets a key no page of the source holds. While only the session allocator
-        // made pages, a key no page of the run has held. Other ops add no key.
-        let added: Vec<PageKey> = page_keys(&after)
-            .difference(&page_keys(&before))
-            .copied()
-            .collect();
-        match new_page {
-            None => assert!(added.is_empty(), "{op:?} added page keys {added:?}"),
-            Some(fresh) => {
-                assert_eq!(added.len(), 1, "{op:?} reused a page key");
-                self.stale_keys_used |= fresh;
-                if !self.stale_keys_used {
-                    assert!(
-                        !self.seen_keys.contains(&added[0]),
-                        "{op:?} reused page key {added:?} of an earlier page"
-                    );
-                }
-            }
-        }
-        self.seen_keys.extend(page_keys(&after));
+        // Only a new-page op adds a page key, and only `create_folder` adds a folder key. That the
+        // key is new to the whole run is checked in `check_keys`.
+        let added_pages = page_keys(&after).difference(&page_keys(&before)).count();
+        let added_folders = folder_keys(&after)
+            .difference(&folder_keys(&before))
+            .count();
+        assert_eq!(
+            added_pages,
+            usize::from(adds == Adds::Page),
+            "{op:?} added page keys"
+        );
+        assert_eq!(
+            added_folders,
+            usize::from(adds == Adds::Folder),
+            "{op:?} added folder keys"
+        );
         for p in before.pages().iter().filter(|p| p.lock().is_some()) {
             let same = after
                 .pages()
@@ -494,10 +571,12 @@ impl Run {
             }
         }
         // Undo and redo are exact.
-        assert!(self.h.undo());
-        assert_eq!(self.h.layout(), &before);
-        assert!(self.h.redo());
-        assert_eq!(self.h.layout(), &after);
+        assert!(self.session.undo());
+        assert_eq!(self.session.layout(), &before);
+        assert!(self.session.redo());
+        assert_eq!(self.session.layout(), &after);
+        self.undo.push(before);
+        self.redo.clear();
     }
 }
 
@@ -514,11 +593,20 @@ proptest! {
     #[test]
     fn edits_keep_every_limit_and_never_touch_locked_pages(
         (dock, pages) in arb_state(),
+        (alt_dock, alt_pages) in arb_state(),
         ops in prop::collection::vec(arb_op(), 1..40),
     ) {
-        let (layout, keys) = state(&dock, &pages);
-        let seen_keys = page_keys(&layout);
-        let mut run = Run { h: History::new(layout), keys, library: Vec::new(), seen_keys, stale_keys_used: false };
+        let session = state(&dock, &pages);
+        let layout = session.layout();
+        let mut run = Run {
+            seen_pages: page_keys(layout),
+            seen_folders: folder_keys(layout),
+            session,
+            replies: [reply(&dock, &pages), reply(&alt_dock, &alt_pages)],
+            library: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
         for op in &ops {
             run.step(op);
         }
@@ -527,10 +615,11 @@ proptest! {
     /// A decode that is not view-only is already a checked layout.
     #[test]
     fn an_editable_decode_passes_layout_new((dock, pages) in arb_state()) {
-        let (layout, _) = state(&dock, &pages);
+        let session = state(&dock, &pages);
+        let layout = session.layout();
         if layout.read_only().is_none() {
-            let r = rebuilt(&layout);
-            prop_assert_eq!(r.as_ref(), Ok(&layout));
+            let r = rebuilt(layout);
+            prop_assert_eq!(r.as_ref(), Ok(layout));
         }
     }
 }
@@ -538,6 +627,6 @@ proptest! {
 #[test]
 fn dock_tile_type_is_exercised() {
     // Keeps the `DockTile` import honest: the generator can put a folder in the dock.
-    let (l, _) = state(&[Shape::Folder(vec![2])], &[vec![Shape::App]]);
-    assert!(matches!(l.dock()[0], DockTile::Folder(_)));
+    let s = state(&[Shape::Folder(vec![2])], &[vec![Shape::App]]);
+    assert!(matches!(s.layout().dock()[0], DockTile::Folder(_)));
 }

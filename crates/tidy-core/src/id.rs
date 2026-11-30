@@ -141,48 +141,36 @@ impl Cell {
 
 /// Hands out fresh [`FolderKey`] and [`PageKey`] values. Keys are never reused within one allocator.
 ///
+/// Crate-private: a [`Session`](crate::Session) owns the only allocator of a session, so no
+/// caller can make a second one that hands out the same keys again.
+///
 /// Keys count up from 1. After `u32::MAX` allocations the counter saturates. That is 4 billion
-/// reads of one phone in a single process, so the case is documented and not handled.
-#[derive(Clone, Debug)]
-pub struct KeyAlloc {
+/// new pages or folders of one phone in a single session, so the case is documented and not
+/// handled.
+#[derive(Debug)]
+pub(crate) struct KeyAlloc {
     next_folder: u32,
     next_page: u32,
 }
 
-impl Default for KeyAlloc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl KeyAlloc {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             next_folder: 1,
             next_page: 1,
         }
     }
 
-    pub fn folder(&mut self) -> FolderKey {
+    pub(crate) fn folder(&mut self) -> FolderKey {
         let n = self.next_folder;
         self.next_folder = n.saturating_add(1);
         FolderKey(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN))
     }
 
-    pub fn page(&mut self) -> PageKey {
+    pub(crate) fn page(&mut self) -> PageKey {
         let n = self.next_page;
         self.next_page = n.saturating_add(1);
         PageKey(NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN))
-    }
-
-    /// Make sure later keys are larger than `key`. Used when a previous layout came from
-    /// another allocator, so a fresh key can never collide with a reused one.
-    pub(crate) fn reserve_folder(&mut self, key: FolderKey) {
-        self.next_folder = self.next_folder.max(key.get().saturating_add(1));
-    }
-
-    pub(crate) fn reserve_page(&mut self, key: PageKey) {
-        self.next_page = self.next_page.max(key.get().saturating_add(1));
     }
 }
 
@@ -205,16 +193,6 @@ mod tests {
         assert_eq!(a.folder().get(), 1);
         assert_eq!(a.folder().get(), 2);
         assert_eq!(a.page().get(), 1);
-    }
-
-    #[test]
-    fn reserve_moves_counter_past_key() {
-        let mut a = KeyAlloc::new();
-        let mut b = KeyAlloc::new();
-        let _ = b.folder();
-        let k = b.folder();
-        a.reserve_folder(k);
-        assert!(a.folder().get() > k.get());
     }
 
     #[test]

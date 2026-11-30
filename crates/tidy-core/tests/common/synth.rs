@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use plist::{Dictionary, Value};
-use tidy_core::{Grid, KeyAlloc, Layout, RawReply, decode};
+use tidy_core::{Grid, RawReply, Session};
 
 #[derive(Clone, Debug)]
 pub enum Shape {
@@ -139,15 +139,9 @@ pub fn reply(dock: &[Shape], pages: &[Vec<Shape>]) -> RawReply {
     RawReply::parse(Bytes::from(bytes)).expect("synthetic reply parses")
 }
 
-/// Decode a synthetic state with the default grid.
-pub fn state(dock: &[Shape], pages: &[Vec<Shape>]) -> (Layout, KeyAlloc) {
-    let mut keys = KeyAlloc::new();
-    let (layout, _) = decode(
-        &reply(dock, pages),
-        Arc::new(Grid::default()),
-        None,
-        &mut keys,
-    )
-    .expect("synthetic state decodes");
-    (layout, keys)
+/// Open a session on a synthetic state with the default grid.
+pub fn state(dock: &[Shape], pages: &[Vec<Shape>]) -> Session {
+    Session::read(&reply(dock, pages), Arc::new(Grid::default()))
+        .expect("synthetic state decodes")
+        .0
 }
