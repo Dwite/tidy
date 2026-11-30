@@ -8,8 +8,9 @@
 //! phone made again under the same name the old folder's key.
 //!
 //! A part is user-changed when the draft's version differs from the base's, and phone-changed
-//! when the fresh version does. Versions compare exactly: item ids, kinds and dictionaries,
-//! except the keys the phone rewrites on its own ([`VOLATILE`](super::VOLATILE)). A part one
+//! when the fresh version does. Versions compare exactly: item ids, kinds, and the dictionaries
+//! and raw entries of a page with key order and value types, except the field the phone
+//! rewrites on its own at any depth ([`volatile`](crate::raw::volatile)). A part one
 //! side does not have is a version too, so a page the phone removed is phone-changed. A change
 //! inside a folder changes the folder and the dock or page that holds it.
 //!
@@ -47,12 +48,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::iter;
 use std::sync::Arc;
 
-use super::{Change, ChangeSet, ItemKind, diff, same_raw};
+use super::{Change, ChangeSet, ItemKind, diff};
 use crate::edit::{Container, EditError};
 use crate::id::{FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, Icon, Tile, anon_hash};
 use crate::layout::{Grid, Layout, Page};
-use crate::raw::RawDict;
+use crate::raw::{RawDict, same_key_order};
 
 /// A part of a layout that the merge takes whole from one side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -534,7 +535,7 @@ impl<'a> Entry<'a> {
         self.id == o.id
             && self.kind == o.kind
             && match (&self.body, &o.body) {
-                (Body::Item(a), Body::Item(b)) => same_raw(a, b),
+                (Body::Item(a), Body::Item(b)) => a.unchanged(b),
                 (Body::Folder(a), Body::Folder(b)) => a.key() == b.key() && same_folder(a, b),
                 _ => false,
             }
@@ -566,7 +567,11 @@ fn same(a: Option<View<'_>>, b: Option<View<'_>>) -> bool {
         }
         (Some(View::Page(x)), Some(View::Page(y))) => {
             x.lock() == y.lock()
-                && x.exact == y.exact
+                && match (&x.exact, &y.exact) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.unchanged(b),
+                    _ => false,
+                }
                 && sorted_pins(x) == sorted_pins(y)
                 && same_entries(
                     x.tiles().iter().map(Entry::tile),
@@ -581,8 +586,8 @@ fn same(a: Option<View<'_>>, b: Option<View<'_>>) -> bool {
 /// Whether two versions of one folder are the same: name, dictionary, key order and pages.
 fn same_folder(x: &Folder, y: &Folder) -> bool {
     x.name() == y.name()
-        && x.key_order() == y.key_order()
-        && same_raw(x.rest(), y.rest())
+        && same_key_order(x.key_order(), y.key_order())
+        && x.rest().unchanged(y.rest())
         && x.pages().len() == y.pages().len()
         && x.pages()
             .iter()

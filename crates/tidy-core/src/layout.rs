@@ -13,14 +13,17 @@ use plist::Value;
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, FolderPage, Tile};
 use crate::place::{PlaceError, place_page};
-use crate::raw::{RawDict, entries_hash};
+use crate::raw::{RawDict, Volatile, entries_hash, same_repr};
 
 /// The raw content of a container that holds something decode does not fully model (a bare
 /// string, a widget-like entry in a folder or the dock, an empty or malformed folder page).
 ///
 /// Such a container is locked or read-only, so no edit changes it, and the draft keeps the
 /// entries of the read it came from. The target of a write holds them as they are (O§6).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// `==` is [`same_repr`] with every key counted: true only when the write path would send the
+/// same bytes. Decode reuses an earlier page only then.
+#[derive(Clone, Debug)]
 pub(crate) struct Exact {
     /// [`entries_hash`] of every entry, in order. Canonical keys (G5) use it.
     pub(crate) hash: u128,
@@ -35,11 +38,31 @@ impl Exact {
             entries: Arc::from(entries),
         }
     }
+
+    /// No one changed it: the same entries, apart from the volatile field at any depth.
+    /// `replay` uses this.
+    pub(crate) fn unchanged(&self, other: &Self) -> bool {
+        self.same(other, Volatile::Skipped)
+    }
+
+    fn same(&self, other: &Self, v: Volatile) -> bool {
+        // The hash leaves out key order and the volatile field, so it is a filter only.
+        Arc::ptr_eq(&self.entries, &other.entries)
+            || (self.hash == other.hash && same_repr(&self.entries, &other.entries, v))
+    }
+}
+
+impl PartialEq for Exact {
+    fn eq(&self, other: &Self) -> bool {
+        self.same(other, Volatile::Counted)
+    }
 }
 
 /// The top-level form of the reply a layout came from (spec §2.2). The target of a write is
 /// compared in this form, so a read in another form is a mismatch (O§6).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// `==` compares a verbatim reply with [`same_repr`], every key counted, as [`Exact`] does.
+#[derive(Clone, Debug)]
 pub(crate) enum TopForm {
     /// `[dock, page, ...]`, the form a phone sends. Also the form of a layout no read made.
     List,
@@ -48,6 +71,21 @@ pub(crate) enum TopForm {
     /// A top level decode does not model (G3). The layout is read-only, and its target is the
     /// whole reply as the phone sent it.
     Verbatim(Arc<Value>),
+}
+
+impl PartialEq for TopForm {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::List, Self::List) => true,
+            (Self::Dict { ignored: a }, Self::Dict { ignored: b }) => a == b,
+            (Self::Verbatim(a), Self::Verbatim(b)) => same_repr(
+                std::slice::from_ref(a),
+                std::slice::from_ref(b),
+                Volatile::Counted,
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// The most entries one container holds, and the most pages one folder has, in a layout tidy

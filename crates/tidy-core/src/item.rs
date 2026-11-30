@@ -526,10 +526,10 @@ pub(crate) fn anon_id(raw: &RawDict) -> ItemId {
     ItemId::Anon(AnonId::from_hash(anon_hash(raw), 0))
 }
 
-/// The content hash an anonymous id comes from. It leaves out the keys the phone rewrites on
-/// its own ([`VOLATILE`](crate::change::VOLATILE)), so such a rewrite keeps the id.
+/// The content hash an anonymous id comes from. It leaves out the field the phone rewrites on
+/// its own at any depth ([`volatile`](crate::raw::volatile)), so such a rewrite keeps the id.
 pub(crate) fn anon_hash(raw: &RawDict) -> u128 {
-    raw.without_keys(crate::change::VOLATILE).content_hash()
+    raw.content_hash()
 }
 
 #[cfg(test)]

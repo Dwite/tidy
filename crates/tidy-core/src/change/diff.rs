@@ -6,12 +6,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Change, ChangeSet, ItemKind, same_raw};
+use super::{Change, ChangeSet, ItemKind};
 use crate::edit::{Container, Place};
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, FolderName, Icon, Tile};
 use crate::layout::Layout;
-use crate::raw::RawDict;
+use crate::raw::{RawDict, same_key_order};
 
 #[derive(Clone, Debug)]
 struct Entry {
@@ -33,7 +33,7 @@ struct FolderInfo {
 impl FolderInfo {
     /// Whether the dictionary or its key order differs, apart from the name and the icons.
     fn edited(&self, other: &Self) -> bool {
-        self.key_order != other.key_order || !same_raw(&self.rest, &other.rest)
+        !same_key_order(&self.key_order, &other.key_order) || !self.rest.unchanged(&other.rest)
     }
 }
 
@@ -328,7 +328,7 @@ fn item_changes(a: &Index, b: &Index, out: &mut Vec<Change>) {
         };
         let same_content = be.kind == ae.kind
             && match (&be.raw, &ae.raw) {
-                (Some(x), Some(y)) => same_raw(x, y),
+                (Some(x), Some(y)) => x.unchanged(y),
                 (None, None) => true,
                 _ => false,
             };

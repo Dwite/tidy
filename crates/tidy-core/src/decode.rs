@@ -736,7 +736,8 @@ fn exact_hash(e: Option<&Exact>) -> Option<u128> {
 /// Give each draft page a lock and a key (G5), and reuse unchanged pages from `prev`.
 ///
 /// A page with no tiles has no members to match on. It reuses a key only when its raw content
-/// (see `Page::exact`) is the same as the old page's.
+/// (see `Page::exact`) hashes the same as the old page's. The hash leaves out key order: it
+/// matches identity, and the page itself is reused only on `==`.
 fn build_pages(
     drafts: Vec<DraftPage>,
     prev: Prev<'_>,
@@ -801,7 +802,9 @@ fn build_pages(
                 lock,
                 exact: d.exact,
             };
-            // `==` compares raw dictionaries with `RawDict::same_repr` (see the dock above).
+            // `==` compares raw dictionaries and the page's raw entries (`Exact`) with
+            // `raw::same_repr`, every key counted: an old page is reused only when a write would
+            // send the same bytes for it (see the dock above).
             Ok(match m {
                 Some(j) if **old_pages[j] == page => old_pages[j].clone(),
                 _ => Arc::new(page),

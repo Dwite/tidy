@@ -484,6 +484,98 @@ mod tests {
         assert_eq!(s.base().pages().len(), 1);
     }
 
+    // ---- raw entries: key order counts (PR 9 review, round 6) -----------------------------
+
+    const XY: &str = "<key>x</key><integer>1</integer><key>y</key><integer>2</integer>";
+    const YX: &str = "<key>y</key><integer>2</integer><key>x</key><integer>1</integer>";
+
+    /// Page 1: apps 1 and 2. Page 2: folder `Work` with `iconLists = [[app 3], {malformed}]`.
+    /// The malformed folder page is kept only in the page's raw entries, and locks the page.
+    fn work_reply(malformed: &str) -> RawReply {
+        RawReply::parse(crate::raw::xml_body_to_binary(&format!(
+            "<array><array/><array>{}{}</array><array><dict>\
+             <key>displayName</key><string>Work</string>\
+             <key>listType</key><string>folder</string>\
+             <key>iconLists</key><array><array>{}</array><dict>{malformed}</dict></array>\
+             </dict></array></array>",
+            app(1),
+            app(2),
+            app(3)
+        )))
+        .unwrap()
+    }
+
+    /// The keys of the malformed folder page in the tree a write of `l` sends.
+    fn malformed_keys(l: &Layout) -> Vec<String> {
+        let tree = crate::target::target_tree(l, &WriteFacts::default());
+        let folder = tree.as_array().unwrap()[2].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap();
+        folder["iconLists"].as_array().unwrap()[1]
+            .as_dictionary()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn a_reread_writes_a_locked_page_in_the_key_order_the_phone_sent() {
+        let mut s = Session::read(&work_reply(XY), Arc::new(Grid::default()))
+            .unwrap()
+            .0;
+        assert!(s.layout().pages()[1].lock().is_some());
+        let p1 = s.layout().pages()[0].key();
+        s.move_item(&id(2), on_page(p1, 0)).unwrap();
+        let (_, conflicts) = s
+            .reread_keeping_edits(&work_reply(YX), Arc::new(Grid::default()))
+            .unwrap();
+        assert_eq!(conflicts, vec![]);
+        assert_eq!(tile_ids(s.layout(), 0), [id(2), id(1)]);
+        assert_eq!(malformed_keys(s.base()), ["y", "x"]);
+        assert_eq!(malformed_keys(s.layout()), ["y", "x"]);
+    }
+
+    #[test]
+    fn replay_sees_another_key_order_on_a_locked_page() {
+        use crate::change::{Conflict, Lost, Part};
+        use crate::layout::Page;
+        let read = |r: &RawReply| {
+            Session::read(r, Arc::new(Grid::default()))
+                .unwrap()
+                .0
+                .layout()
+                .clone()
+        };
+        let (base, other) = (read(&work_reply(XY)), read(&work_reply(YX)));
+        let p2 = base.pages()[1].key();
+        // The draft holds the raw entries of page 2 in the other key order.
+        let mut pages = base.pages().to_vec();
+        pages[1] = Arc::new(Page {
+            exact: other.pages()[1].exact.clone(),
+            ..(*pages[1]).clone()
+        });
+        let draft = Layout::from_decoded(
+            base.grid().clone(),
+            base.dock_arc().clone(),
+            pages,
+            None,
+            None,
+            None,
+            base.form().clone(),
+        );
+        assert_ne!(draft, base);
+        let r = replay(&base, &draft, &base).unwrap();
+        assert_eq!(
+            r.conflicts,
+            vec![Conflict {
+                lost: Lost::Part(Part::Page(p2)),
+                reason: ConflictReason::Locked(p2),
+            }]
+        );
+        assert_eq!(r.layout, base);
+    }
+
     // ---- reread_keeping_edits ------------------------------------------------------------
 
     fn tile_ids(l: &crate::layout::Layout, page: usize) -> Vec<crate::id::ItemId> {

@@ -11,7 +11,8 @@
 //! replaced by a web clip with its display id, web clips without a display id, renames, pages
 //! added and removed, a folder's icons replaced under the same key, a page locked by an item tidy
 //! does not model, the page of a folder locked, an item given another field, a folder given a
-//! field or another key order, and two pages swapped). The user edits include an app put back
+//! field or another key order, two pages swapped, and `iconModDate` rewritten in an item or in
+//! the dictionaries nested in it). The user edits include an app put back
 //! with its id and other data, a folder moved on its page, and an item put next to a folder.
 //! Pins come only from the draft: a read never holds pins (P18). A third property makes the
 //! draft a read too, with the phone edits as the user's, so a draft can hold what no edit op
@@ -31,7 +32,8 @@
 //! the user removed, and no identity shows twice unless it does in `fresh`.
 //!
 //! Liveness: with `fresh == base` replay returns the draft, and with `draft == base` it returns
-//! `fresh`, both without a conflict. A session re-read of the same reply bytes keeps the draft.
+//! `fresh`, both without a conflict. A session re-read of the same reply bytes keeps the draft,
+//! and so does a re-read where the phone only rewrote `iconModDate`, at any depth.
 //!
 //! States are synthetic (`tests/common/synth.rs`) and go through `decode`, so locked pages and
 //! view-only layouts come up. Ids are fictional. The RNG seed is fixed; set `PROPTEST_RNG_SEED`
@@ -53,6 +55,7 @@ use tidy_core::{
     Session, Tile, diff, replay,
 };
 
+use common::dates::portable_date;
 use common::synth::{Shape, state, value};
 use common::{all_ids, display, folders, read_layout};
 
@@ -303,6 +306,13 @@ enum PhoneEdit {
     SwapPages {
         page: usize,
     },
+    /// The phone rewrites `iconModDate` of an item: in its own dictionary, or in every
+    /// dictionary nested in it (a stack's elements, say). Not a change for `diff` or `replay`.
+    ModDate {
+        item: usize,
+        nested: bool,
+        tick: u64,
+    },
 }
 
 fn arb_phone_edit() -> impl Strategy<Value = PhoneEdit> {
@@ -329,8 +339,17 @@ fn arb_phone_edit() -> impl Strategy<Value = PhoneEdit> {
         1 => (n.clone(), 0usize..12).prop_map(|(folder, index)| PhoneEdit::LockFolderPage { folder, index }),
         1 => n.clone().prop_map(|folder| PhoneEdit::FolderField { folder }),
         1 => n.clone().prop_map(|folder| PhoneEdit::FolderKeyOrder { folder }),
-        1 => n.prop_map(|page| PhoneEdit::SwapPages { page }),
+        1 => n.clone().prop_map(|page| PhoneEdit::SwapPages { page }),
+        2 => arb_mod_date(),
     ]
+}
+
+fn arb_mod_date() -> impl Strategy<Value = PhoneEdit> {
+    (0usize..200, any::<bool>(), 0u64..128).prop_map(|(item, nested, tick)| PhoneEdit::ModDate {
+        item,
+        nested,
+        tick,
+    })
 }
 
 fn arb_phone_edits() -> impl Strategy<Value = Vec<PhoneEdit>> {
@@ -720,6 +739,18 @@ fn phone(v: &Value, edits: &[PhoneEdit]) -> RawReply {
                     top.swap(at, at + 1);
                 }
             }
+            PhoneEdit::ModDate { item, nested, tick } => {
+                if let Some((path, i)) = pick(&all, *item)
+                    && let Some(d) = list_mut(&mut v, path).unwrap()[i].as_dictionary_mut()
+                {
+                    let date = portable_date(1_700_000_000, *tick);
+                    if *nested {
+                        stamp_nested(d, &date);
+                    } else {
+                        d.insert("iconModDate".to_owned(), date);
+                    }
+                }
+            }
             PhoneEdit::Flag { item } => {
                 let plain = matching(&v, all, |d| !d.contains_key("iconLists"));
                 if let Some((path, i)) = pick(&plain, *item) {
@@ -734,6 +765,31 @@ fn phone(v: &Value, edits: &[PhoneEdit]) -> RawReply {
     let mut bytes = Vec::new();
     v.to_writer_binary(&mut bytes).unwrap();
     RawReply::parse(Bytes::from(bytes)).unwrap()
+}
+
+/// Set `iconModDate` in every dictionary nested in `d`, at any depth. A folder's `iconLists`
+/// holds other items, so it is left alone.
+fn stamp_nested(d: &mut plist::Dictionary, date: &Value) {
+    let mut work: Vec<&mut Value> = d
+        .iter_mut()
+        .filter(|(k, _)| *k != "iconLists")
+        .map(|(_, x)| x)
+        .collect();
+    while let Some(x) = work.pop() {
+        match x {
+            Value::Dictionary(inner) => {
+                inner.insert("iconModDate".to_owned(), date.clone());
+                work.extend(
+                    inner
+                        .iter_mut()
+                        .filter(|(k, _)| *k != "iconModDate")
+                        .map(|(_, y)| y),
+                );
+            }
+            Value::Array(a) => work.extend(a.iter_mut()),
+            _ => {}
+        }
+    }
 }
 
 /// The items of `all` that are dictionaries for which `pred` holds.
@@ -1067,6 +1123,30 @@ enum Part {
     Folder(FolderKey),
 }
 
+/// `v` without `iconModDate`, at any depth: the field the phone rewrites on its own. Key order
+/// and value types stay.
+fn without_mod_dates(v: &Value) -> Value {
+    match v {
+        Value::Dictionary(d) => Value::Dictionary(
+            d.iter()
+                .filter(|(k, _)| *k != "iconModDate")
+                .map(|(k, x)| (k.clone(), without_mod_dates(x)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(without_mod_dates).collect()),
+        other => other.clone(),
+    }
+}
+
+/// An item's dictionary as the oracle compares it: [`without_mod_dates`]. `RawDict` `==` sees
+/// key order and value types.
+fn kept(raw: &RawDict) -> RawDict {
+    match without_mod_dates(&Value::Dictionary(raw.as_dictionary().clone())) {
+        Value::Dictionary(d) => RawDict::new(d),
+        _ => unreachable!("a dictionary stays one"),
+    }
+}
+
 /// A folder's version: key, name, dictionary, key order and pages.
 #[derive(Clone, Debug, PartialEq)]
 struct FolderVersion {
@@ -1074,19 +1154,24 @@ struct FolderVersion {
     name: FolderName,
     rest: RawDict,
     key_order: Vec<String>,
-    pages: Vec<Vec<Icon>>,
+    pages: Vec<Vec<(ItemId, RawDict)>>,
 }
 
 fn folder_version(f: &Folder) -> FolderVersion {
     FolderVersion {
         key: f.key(),
         name: f.name().clone(),
-        rest: f.rest().clone(),
-        key_order: f.key_order().to_vec(),
+        rest: kept(f.rest()),
+        key_order: f
+            .key_order()
+            .iter()
+            .filter(|k| *k != "iconModDate")
+            .cloned()
+            .collect(),
         pages: f
             .pages()
             .iter()
-            .map(|p| p.icons().cloned().collect())
+            .map(|p| p.icons().map(|i| (i.id().clone(), kept(i.raw()))).collect())
             .collect(),
     }
 }
@@ -1095,15 +1180,18 @@ fn folder_version(f: &Folder) -> FolderVersion {
 /// can give the old key to a folder the phone made again.
 #[derive(Clone, Debug, PartialEq)]
 enum Item {
-    Tile(Tile),
+    Tile(ItemId, ItemKind, RawDict),
     Folder(FolderVersion),
 }
 
 fn item(t: &Tile) -> Item {
-    match t {
-        Tile::Folder(f) => Item::Folder(folder_version(f)),
-        other => Item::Tile(other.clone()),
-    }
+    let raw = match t {
+        Tile::Folder(f) => return Item::Folder(folder_version(f)),
+        Tile::Icon(i) => i.raw(),
+        Tile::Widget(w) => w.raw(),
+        Tile::Opaque(o) => o.raw(),
+    };
+    Item::Tile(t.id(), ItemKind::of(t), kept(raw))
 }
 
 /// One side's version of a part.
@@ -1129,7 +1217,7 @@ fn versions(l: &Layout) -> BTreeMap<Part, Version> {
         .dock()
         .iter()
         .map(|t| match t {
-            DockTile::Icon(i) => Item::Tile(Tile::Icon(i.clone())),
+            DockTile::Icon(i) => item(&Tile::Icon(i.clone())),
             DockTile::Folder(f) => Item::Folder(folder_version(f)),
         })
         .collect();
@@ -1153,7 +1241,7 @@ fn versions(l: &Layout) -> BTreeMap<Part, Version> {
 }
 
 /// What a person sees an item as: its kind and display id, or its kind and whole dictionary
-/// (less `iconModDate`) when it has no display id. A folder is its key. The variants keep a
+/// (less `iconModDate` at any depth) when it has no display id. A folder is its key. The variants keep a
 /// display id apart from a dictionary that reads the same.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Who {
@@ -1165,10 +1253,7 @@ enum Who {
 fn who_raw(kind: ItemKind, raw: &RawDict, shown: Option<&str>) -> Who {
     match shown {
         Some(s) => Who::Shown(kind, s.to_owned()),
-        None => Who::Content(
-            kind,
-            format!("{:?}", raw.without_keys(&["iconModDate"]).as_dictionary()),
-        ),
+        None => Who::Content(kind, format!("{:?}", kept(raw).as_dictionary())),
     }
 }
 
@@ -1606,6 +1691,33 @@ proptest! {
         prop_assert_eq!(s.base(), &a);
         prop_assert_eq!(brief(s.layout()), brief(&b));
         prop_assert_eq!(s.layout(), &b);
+    }
+
+    /// Liveness: a phone that only rewrote `iconModDate`, at any depth, changed nothing. The
+    /// re-read keeps every edit, with no conflict.
+    #[test]
+    fn a_mod_date_rewrite_keeps_every_edit(
+        (dock, pages) in arb_state_with(true),
+        ops in arb_ops(),
+        dates in prop::collection::vec(arb_mod_date(), 1..8),
+    ) {
+        let (mut s, a_value) = (state(&dock, &pages), value(&dock, &pages));
+        let a = s.layout().clone();
+        // Two locked pages with the same raw entries get new keys on any read: not this test.
+        let mut control = state(&dock, &pages);
+        control.reread(&reply_of(&a_value), Arc::new(Grid::default())).unwrap();
+        if a.read_only().is_some() || versions(control.base()) != versions(&a) {
+            return Ok(());
+        }
+        run(&mut s, &mut library_icons(), &ops);
+        let b = s.layout().clone();
+        let (_, conflicts) = s
+            .reread_keeping_edits(&phone(&a_value, &dates), Arc::new(Grid::default()))
+            .unwrap();
+        prop_assert_eq!(&conflicts, &vec![]);
+        prop_assert_eq!(versions(s.base()), versions(&a));
+        prop_assert_eq!(brief(s.layout()), brief(&b));
+        prop_assert_eq!(versions(s.layout()), versions(&b));
     }
 
     /// The phone made its own edits with the edit ops, on the same session.

@@ -784,3 +784,90 @@ fn round_5_finding_6_an_unpin_uses_the_grid_before() {
         "Pin \"com.example.a\" to row 2, column 1 of page 1"
     );
 }
+
+/// Round 6, finding 3. The phone rewrites `iconModDate` at any depth: in a stack's element, and
+/// deeper in an item tidy does not model. That is no phone change, so the user's reorder of the
+/// page is kept.
+#[test]
+fn round_6_finding_3_a_nested_icon_mod_date_is_no_phone_change() {
+    let page = |n: u64| {
+        let date = common::dates::portable_date(1_700_000_000, n);
+        let element = dict(&[
+            ("uniqueIdentifier", s("el1")),
+            ("iconModDate", date.clone()),
+        ]);
+        let stack = dict(&[
+            ("elementType", s("widget")),
+            ("iconType", s("custom")),
+            ("displayIdentifier", s("com.example.stack")),
+            ("gridSize", s("medium")),
+            ("elements", Value::Array(vec![element])),
+        ]);
+        let deep = dict(&[(
+            "config",
+            dict(&[("parts", Value::Array(vec![dict(&[("iconModDate", date)])]))]),
+        )]);
+        let opaque = dict(&[
+            ("elementType", s("appPredictions")),
+            ("displayIdentifier", s("com.example.opaque")),
+            ("gridSize", s("small")),
+            ("extra", deep),
+        ]);
+        vec![app("a"), app("b"), stack, opaque]
+    };
+    let base = reply(vec![], vec![page(1)]);
+    let (session, conflicts) = merge(
+        &base,
+        |s| {
+            let p = s.layout().pages()[0].key();
+            s.move_item(&id("b"), at(Container::Page(p), 0)).unwrap();
+        },
+        &reply(vec![], vec![page(2)]),
+    );
+    assert_eq!(conflicts, vec![]);
+    assert_eq!(page_ids(session.layout(), 0)[..2], [id("b"), id("a")]);
+    assert_ne!(
+        session.base(),
+        &read(&base).layout().clone(),
+        "the dates differ"
+    );
+}
+
+/// Round 6, finding 3. The phone adds `iconModDate` to a folder's dictionary and to an icon in
+/// it. The folder's key order changes only by that key, so the user's move of the folder on its
+/// page is kept.
+#[test]
+fn round_6_finding_3_icon_mod_date_in_a_folder_is_no_phone_change() {
+    let work = |dated: bool| {
+        let mut inner = app("c");
+        let mut f = folder("Work", vec![vec![]]);
+        if dated {
+            let date = common::dates::portable_date(1_700_000_000, 5);
+            inner
+                .as_dictionary_mut()
+                .unwrap()
+                .insert("iconModDate".to_owned(), date.clone());
+            f.as_dictionary_mut()
+                .unwrap()
+                .insert("iconModDate".to_owned(), date);
+        }
+        let lists = f.as_dictionary_mut().unwrap().get_mut("iconLists").unwrap();
+        *lists = Value::Array(vec![Value::Array(vec![inner])]);
+        vec![app("a"), f]
+    };
+    let (session, conflicts) = merge(
+        &reply(vec![], vec![work(false)]),
+        |s| {
+            let p = s.layout().pages()[0].key();
+            let key = folders(s.layout())[0].key();
+            s.move_item(&ItemId::Folder(key), at(Container::Page(p), 0))
+                .unwrap();
+        },
+        &reply(vec![], vec![work(true)]),
+    );
+    assert_eq!(conflicts, vec![]);
+    assert!(matches!(
+        page_ids(session.layout(), 0)[0],
+        ItemId::Folder(_)
+    ));
+}

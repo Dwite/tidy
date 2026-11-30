@@ -19,8 +19,10 @@
 //! `from` is a place in `before`, `to` is a place in `after`.
 //!
 //! An item with one id on both sides and other content is [`Change::Edited`], and a folder with
-//! one key on both sides and another dictionary or key order is [`Change::FolderEdited`]. Not
-//! compared by `diff`: the keys the phone rewrites on its own (`iconModDate`), and the order of
+//! one key on both sides and another dictionary or key order is [`Change::FolderEdited`]. Raw
+//! content compares with [`RawDict::unchanged`](crate::raw::RawDict): key order and value types
+//! count. Not compared by `diff`: the field the phone rewrites on its own (`iconModDate`, at any
+//! depth, see [`volatile`](crate::raw::volatile)), and the order of
 //! the pages that exist on both sides (edits never reorder pages). [`replay`] reports a conflict
 //! for a part the user changed in those ways too.
 
@@ -34,7 +36,6 @@ mod golden;
 use crate::edit::{Container, Place};
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{FolderName, Icon, IconKind, Tile, WidgetBody};
-use crate::raw::RawDict;
 
 pub use describe::{Names, UNTRUSTED_NOTICE};
 pub use diff::diff;
@@ -190,12 +191,4 @@ impl<'a> IntoIterator for &'a ChangeSet {
     fn into_iter(self) -> Self::IntoIter {
         self.changes.iter()
     }
-}
-
-/// Item keys the phone rewrites without a user edit. `diff` and `replay` ignore them.
-pub(crate) const VOLATILE: &[&str] = &["iconModDate"];
-
-/// Whether two item dictionaries are the same, apart from [`VOLATILE`] keys.
-pub(crate) fn same_raw(a: &RawDict, b: &RawDict) -> bool {
-    a == b || a.without_keys(VOLATILE) == b.without_keys(VOLATILE)
 }
