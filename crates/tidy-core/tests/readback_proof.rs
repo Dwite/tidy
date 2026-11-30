@@ -9,8 +9,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use plist::Value;
 use tidy_core::{
-    Cell, DecodeError, DisplayId, Grid, ItemId, Layout, PageKey, RawReply, ReadbackPolicy, Session,
-    Site, TargetHeld, Verdict, WriteFacts,
+    Cell, Container, DecodeError, DisplayId, Grid, ItemId, Layout, PageKey, Place, RawReply,
+    ReadbackPolicy, Session, Site, TargetHeld, Verdict, WriteFacts,
 };
 
 use common::xml::{Spec, app, apps, dict, s, value};
@@ -39,7 +39,7 @@ fn drafted() -> Session {
     s
 }
 
-fn readback(s: &Session, reply: &RawReply) -> Verdict {
+fn readback(s: &mut Session, reply: &RawReply) -> Verdict {
     s.compare_readback(
         reply,
         grid(),
@@ -50,7 +50,7 @@ fn readback(s: &Session, reply: &RawReply) -> Verdict {
     .unwrap()
 }
 
-fn held(s: &Session, reply: &RawReply) -> TargetHeld {
+fn held(s: &mut Session, reply: &RawReply) -> TargetHeld {
     readback(s, reply).held().cloned().expect("a match")
 }
 
@@ -79,7 +79,7 @@ fn a_match_takes_the_draft_keys() {
     let mut s = drafted();
     let draft = keys(s.layout());
     let r = written().reply();
-    let h = held(&s, &r);
+    let h = held(&mut s, &r);
     s.readback_after_apply(&r, grid(), &h).unwrap();
     assert_eq!(keys(s.layout()), draft);
     // A proof works once: the read changed the revision.
@@ -92,7 +92,7 @@ fn a_match_takes_the_draft_keys() {
 #[test]
 fn a_proof_does_not_fit_another_reply() {
     let mut sess = drafted();
-    let h = held(&sess, &written().reply());
+    let h = held(&mut sess, &written().reply());
     let today = dict(vec![("displayIdentifier", s("com.example.today"))]);
     let other = legacy_with(&written(), "today", Value::Array(vec![today]));
     let draft = sess.layout().clone();
@@ -103,7 +103,7 @@ fn a_proof_does_not_fit_another_reply() {
     assert_eq!(sess.layout(), &draft);
     assert!(sess.base().read_only().is_none());
     // That reply is no match on its own either: the top-level key it adds is exact.
-    match readback(&sess, &other) {
+    match readback(&mut sess, &other) {
         Verdict::Mismatch(m) => assert_eq!(m[0].at, Site::TopLevel),
         v => panic!("{v:?}"),
     }
@@ -113,7 +113,7 @@ fn a_proof_does_not_fit_another_reply() {
 fn a_proof_does_not_fit_another_grid() {
     let mut s = drafted();
     let r = written().reply();
-    let h = held(&s, &r);
+    let h = held(&mut s, &r);
     let wide = Arc::new(Grid {
         cols: 5,
         ..Grid::default()
@@ -127,7 +127,7 @@ fn a_proof_does_not_fit_another_grid() {
 #[test]
 fn a_proof_does_not_fit_another_session() {
     let r = written().reply();
-    let h = held(&drafted(), &r);
+    let h = held(&mut drafted(), &r);
     let mut twin = drafted();
     assert_eq!(
         twin.readback_after_apply(&r, grid(), &h),
@@ -139,7 +139,7 @@ fn a_proof_does_not_fit_another_session() {
 fn a_proof_dies_with_an_edit_the_canonical_form_does_not_see() {
     let mut s = drafted();
     let r = written().reply();
-    let h = held(&s, &r);
+    let h = held(&mut s, &r);
     // A pin leaves the canonical form as it was (P18).
     s.pin(&id("a1"), Cell::new(0).unwrap()).unwrap();
     assert_eq!(
@@ -152,7 +152,7 @@ fn a_proof_dies_with_an_edit_the_canonical_form_does_not_see() {
 fn a_proof_dies_with_undo_and_the_same_edit_again() {
     let mut s = drafted();
     let r = written().reply();
-    let h = held(&s, &r);
+    let h = held(&mut s, &r);
     let old = keys(s.layout());
     assert!(s.undo());
     s.move_to_new_page(&id("a3"), 1).unwrap();
@@ -162,7 +162,7 @@ fn a_proof_dies_with_undo_and_the_same_edit_again() {
         Err(DecodeError::NotVerified)
     );
     // Redo after undo is another revision too.
-    let h = held(&s, &r);
+    let h = held(&mut s, &r);
     assert!(s.undo());
     assert!(s.redo());
     assert_eq!(
@@ -177,7 +177,7 @@ fn a_rejected_reply_takes_no_key() {
     let mut extra = written();
     extra.pages.push(vec![app("x1")]);
     let mut tried = drafted();
-    let h = held(&tried, &r);
+    let h = held(&mut tried, &r);
     assert_eq!(
         tried.readback_after_apply(&extra.reply(), grid(), &h),
         Err(DecodeError::NotVerified)
@@ -200,4 +200,45 @@ fn the_pure_compare_gives_no_proof() {
     );
     assert!(v.holds_target());
     assert_eq!(v.held(), None);
+}
+
+/// Review round 7, finding 1: a proof is for the last look at the phone. A later readback that
+/// does not match shows the phone moved on, so the older match proves nothing any more.
+#[test]
+fn a_later_readback_voids_an_older_proof_whatever_its_verdict() {
+    let ab = Spec::new(Vec::new(), vec![apps(&["a", "b"])]);
+    let ba = Spec::new(Vec::new(), vec![apps(&["b", "a"])]);
+    let ac = Spec::new(Vec::new(), vec![apps(&["a", "c"])]);
+    let (mut s, _) = Session::read(&ab.reply(), grid()).unwrap();
+    let page = s.layout().pages()[0].key();
+    s.move_item(
+        &id("b"),
+        Place {
+            container: Container::Page(page),
+            index: 0,
+        },
+    )
+    .unwrap();
+    let compare = |s: &mut Session, r: &RawReply| {
+        s.compare_readback(
+            r,
+            grid(),
+            &ab.reply(),
+            &WriteFacts::default(),
+            &ReadbackPolicy::default(),
+        )
+        .unwrap()
+    };
+    let h = compare(&mut s, &ba.reply())
+        .held()
+        .cloned()
+        .expect("a match");
+    assert!(matches!(compare(&mut s, &ac.reply()), Verdict::Mismatch(_)));
+    let draft = s.layout().clone();
+    assert_eq!(
+        s.readback_after_apply(&ba.reply(), grid(), &h),
+        Err(DecodeError::NotVerified)
+    );
+    assert_eq!(s.layout(), &draft);
+    assert!(s.can_undo(), "the history stays");
 }

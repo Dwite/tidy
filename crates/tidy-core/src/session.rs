@@ -14,8 +14,12 @@
 //! draft, and only with the [`TargetHeld`] proof that [`Session::compare_readback`] gives for the
 //! exact reply it matched against this draft.
 //!
-//! A read changes nothing until it succeeds: decode runs on a copy of the key allocator, and the
-//! session keeps the copy only on `Ok`.
+//! A proof is for the last look at the phone. Every reply the session is handed (a read, a
+//! re-read, a readback compare or a readback taken after an apply) is a new look, whatever comes
+//! of it, so a proof made before it never fits after it ([`Session::observe`]).
+//!
+//! A read changes no layout until it succeeds: decode runs on a copy of the key allocator, and
+//! the session keeps the copy only on `Ok`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,8 +59,8 @@ impl Source {
 pub struct Session {
     /// Unique in the process. A proof of another session never fits this one.
     id: u64,
-    /// Goes up by one on every change of the draft or the base, and never goes down. A proof
-    /// fits only the revision it was made for.
+    /// Goes up by one on every change of the draft and on every look at the phone, and never goes
+    /// down. A proof fits only the revision it was made for.
     revision: u64,
     keys: KeyAlloc,
     /// The last layout read from the phone. Re-reads match keys against it.
@@ -91,8 +95,21 @@ impl Session {
     /// handed out. The draft does not take part: edits not yet written are not on the phone.
     ///
     /// The phone is the new base and the new draft, so the edits, undo and redo are dropped. To
-    /// keep the edits, use [`Session::reread_keeping_edits`]. On `Err` nothing changes.
+    /// keep the edits, use [`Session::reread_keeping_edits`]. On `Err` the layouts, the history
+    /// and the keys do not change. The reply is a look at the phone all the same, so a proof
+    /// made before it no longer fits.
     pub fn reread(
+        &mut self,
+        reply: &RawReply,
+        grid: Arc<Grid>,
+    ) -> Result<Vec<DecodeNote>, DecodeError> {
+        self.observe();
+        self.decode_base(reply, grid)
+    }
+
+    /// Decode `reply` as the new base, keys matched against the old base. On `Ok` it is the new
+    /// draft too, with no undo or redo.
+    fn decode_base(
         &mut self,
         reply: &RawReply,
         grid: Arc<Grid>,
@@ -101,7 +118,7 @@ impl Session {
         let (layout, notes) = self
             .keys
             .attempt(|keys| decode(reply, grid.clone(), Prev::Matched(base), keys))?;
-        self.land_read(Some((layout, Source::new(reply, grid, &notes))));
+        self.land_read(layout, Source::new(reply, grid, &notes));
         Ok(notes)
     }
 
@@ -124,22 +141,23 @@ impl Session {
     ///
     /// A reply with the same bytes as the base's, read with the same grid, is the base: the base,
     /// the draft and the history stay, and the notes are the base's. A decode of it could give
-    /// two pages with the same raw items new keys, and that would look like a phone change. It
-    /// is still a read, so a proof made before it no longer fits.
+    /// two pages with the same raw items new keys, and that would look like a phone change.
     ///
-    /// On `Err` (the reply does not decode) nothing changes, and the draft is kept.
+    /// On `Err` (the reply does not decode) the layouts, the history and the keys do not change,
+    /// and the draft is kept. Whatever the outcome, the reply is a look at the phone, so a proof
+    /// made before it no longer fits.
     pub fn reread_keeping_edits(
         &mut self,
         reply: &RawReply,
         grid: Arc<Grid>,
     ) -> Result<(Vec<DecodeNote>, Vec<Conflict>), DecodeError> {
+        self.observe();
         if *reply.bytes() == self.source.bytes && *grid == *self.source.grid {
-            self.land_read(None);
             return Ok((self.source.notes.clone(), Vec::new()));
         }
         let old = self.base.clone();
         let draft = self.history.layout().clone();
-        let notes = self.reread(reply, grid)?;
+        let notes = self.decode_base(reply, grid)?;
         let conflicts = match replay(&old, &draft, &self.base) {
             Ok(r) => {
                 if r.layout != self.base {
@@ -159,19 +177,22 @@ impl Session {
     ///
     /// A [`Verdict::Match`] carries the [`TargetHeld`] proof for
     /// [`Session::readback_after_apply`]. It binds this reply's bytes, `grid`, this session and
-    /// the draft's current revision. Nothing in the session changes. An error envelope from
+    /// the revision of this look at the phone. The layouts and the history do not change, but
+    /// the compare is a look at the phone whatever its verdict, so a proof made before it no
+    /// longer fits: only the proof of the last compare can apply. An error envelope from
     /// SpringBoard is `Err` (G4).
     ///
     /// The draft was laid out on its own grid. A `grid` that is not equal to it cannot prove
     /// the draft: the verdict is a [`Verdict::Mismatch`] at [`Site::Grid`].
     pub fn compare_readback(
-        &self,
+        &mut self,
         reply: &RawReply,
         grid: Arc<Grid>,
         before: &RawReply,
         used: &WriteFacts,
         p: &ReadbackPolicy,
     ) -> Result<Verdict, DecodeError> {
+        self.observe();
         if let Some(msg) = error_envelope(reply) {
             return Err(DecodeError::DeviceSaid(msg));
         }
@@ -204,37 +225,44 @@ impl Session {
     ///
     /// For any read without a `Match`, the phone may not hold the draft: use
     /// [`Session::reread`]. The phone is the new base and the new draft, so undo and redo are
-    /// cleared. On `Err` nothing changes, the key allocator included.
+    /// cleared. On `Err` the layouts, the history and the key allocator do not change, but the
+    /// proof is spent: the reply is a look at the phone.
     /// [`DecodeError::NotVerified`]: `held` is not for this reply, this grid, this session or
-    /// this draft revision. Any edit, undo, redo or read since the match changes the revision.
+    /// this revision. Any edit, undo or redo, and any other look at the phone (a read or a
+    /// compare, whatever its verdict) since the match changes the revision.
     pub fn readback_after_apply(
         &mut self,
         reply: &RawReply,
         grid: Arc<Grid>,
         held: &TargetHeld,
     ) -> Result<Vec<DecodeNote>, DecodeError> {
-        if !held.is_for(reply, &grid, self.id, self.revision) {
+        let last = self.observe();
+        if !held.is_for(reply, &grid, self.id, last) {
             return Err(DecodeError::NotVerified);
         }
         let draft = self.history.layout();
         let (layout, notes) = self
             .keys
             .attempt(|keys| decode(reply, grid.clone(), Prev::Held(draft), keys))?;
-        self.land_read(Some((layout, Source::new(reply, grid, &notes))));
+        self.land_read(layout, Source::new(reply, grid, &notes));
         Ok(notes)
     }
 
-    /// Every successful read ends here, and only here does a read count: the revision goes up
-    /// even when the read changes nothing, so a proof made before a read never fits after it.
-    /// `Some` is the new base, and the new draft with no undo or redo. `None` keeps the base,
-    /// the draft and the history.
-    fn land_read(&mut self, base: Option<(Layout, Source)>) {
-        if let Some((layout, source)) = base {
-            self.base = layout.clone();
-            self.source = source;
-            self.history = History::new(layout);
-        }
+    /// A look at the phone. Every method handed a reply calls this first, whatever comes of the
+    /// reply: a match, a mismatch, an error or a decode. The revision goes up, so a proof made
+    /// before this look never fits after it. Returns the revision before this look: the one the
+    /// proof of the last look was made for, if nothing changed since.
+    fn observe(&mut self) -> u64 {
+        let last = self.revision;
         self.revision += 1;
+        last
+    }
+
+    /// A successful read: `layout` is the new base, and the new draft with no undo or redo.
+    fn land_read(&mut self, layout: Layout, source: Source) {
+        self.base = layout.clone();
+        self.source = source;
+        self.history = History::new(layout);
     }
 
     /// Count a change of the draft when `changed`, and pass `out` through.

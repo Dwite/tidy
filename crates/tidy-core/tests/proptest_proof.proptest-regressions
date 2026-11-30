@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 21bceeddd34fe79ba4cc8c928c12e01cb46e76402e0f3686bc46e9c6c16433d0 # shrinks to ops = [Swap, Reread(0), Compare { phone: 0, wide: false }, Compare { phone: 0, wide: false }, Apply { proof: 0, own: true, phone: 0 }]

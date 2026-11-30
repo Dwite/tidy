@@ -1172,7 +1172,7 @@ fn dates_do_not_change_an_anonymous_item() {
 // ---- review fixes: a match keeps every draft key -------------------------------------------
 
 /// `Session::compare_readback` of `read` against the draft. `before` is the base's spec.
-fn readback(session: &Session, before: &Spec, read: &Spec) -> Verdict {
+fn readback(session: &mut Session, before: &Spec, read: &Spec) -> Verdict {
     session
         .compare_readback(
             &read.reply(),
@@ -1198,7 +1198,7 @@ fn a_tolerated_match_keeps_every_draft_page_key() {
         apps(&["a1", "a2"]),
         vec![app("a3"), clip("c8"), clip("c9")],
     ]);
-    let v = readback(&session, &b, &r);
+    let v = readback(&mut session, &b, &r);
     assert_eq!(
         tolerated(&v),
         &[Tolerance::WebClipsAdded(vec![
@@ -1233,7 +1233,7 @@ fn a_tolerated_match_keeps_every_draft_folder_key() {
         apps(&["p1"]),
         apps(&["a3"]),
     ]);
-    let v = readback(&session, &b, &r);
+    let v = readback(&mut session, &b, &r);
     assert!(v.holds_target(), "{v:?}");
     session
         .readback_after_apply(&r.reply(), grid, v.held().unwrap())
@@ -1251,7 +1251,7 @@ fn a_proof_works_only_for_its_read_and_its_draft() {
     let a3 = ItemId::Display(did("com.example.a3"));
     session.move_to_new_page(&a3, 1).unwrap();
     let r = spec(vec![apps(&["a1", "a2"]), vec![app("a3"), clip("c9")]]);
-    let v = readback(&session, &b, &r);
+    let v = readback(&mut session, &b, &r);
     let held = v.held().unwrap();
 
     // Another reply.
@@ -1436,7 +1436,7 @@ fn a_readback_on_another_grid_is_a_mismatch() {
         .unwrap();
     assert!(matches!(v, Verdict::Mismatch(_)), "{v:?}");
     assert!(v.held().is_none());
-    assert!(readback(&session, &b, &r).holds_target());
+    assert!(readback(&mut session, &b, &r).holds_target());
 }
 
 #[test]
