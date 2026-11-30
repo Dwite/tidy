@@ -10,14 +10,21 @@ description = "tidy core: pure Home Screen model and lenient SpringBoard icon-st
 [dependencies]
 bytes.workspace = true
 plist.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 criterion.workspace = true
+# A fake SpringBoard that makes real readbacks for `compare` tests. It imports nothing from core.
+tidy-sim = { path = "../tidy-sim" }
 
 [[bench]]
 name = "layout"
+harness = false
+
+[[bench]]
+name = "payload"
 harness = false
 
 [lints]
