@@ -602,7 +602,9 @@ impl Applier<'_> {
             }
         }
         kept_pins.retain(|id, _| icons.iter().any(|i| &i.id == id));
-        self.reflow(&mut icons, out.len());
+        if !explicit && cells.is_empty() {
+            self.reflow(&mut icons, out.len());
+        }
 
         let items: Vec<(Footprint, Option<u8>)> = icons
             .iter()
@@ -658,11 +660,17 @@ impl Applier<'_> {
         }
         let before: Vec<String> = icons.iter().map(|i| i.id.clone()).collect();
         let (mut widgets, others): (Vec<Icon>, Vec<Icon>) =
-            icons.drain(..).partition(Icon::is_widget);
+            icons.iter().cloned().partition(Icon::is_widget);
         widgets.reverse();
         widgets.extend(others);
-        *icons = widgets;
-        if icons.iter().map(|i| &i.id).ne(before.iter()) {
+        // SpringBoard moves a widget only to make room, so skip a reorder that would not fit the page.
+        let grid = self.old.grid;
+        let items: Vec<_> = widgets.iter().map(|i| (i.footprint(), None)).collect();
+        if !place(grid.cols, grid.rows, &items).overflow.is_empty() {
+            return;
+        }
+        if widgets.iter().map(|i| &i.id).ne(before.iter()) {
+            *icons = widgets;
             self.notes.push(SetNote::WidgetsReflowed { page });
         }
     }
@@ -699,8 +707,10 @@ impl Applier<'_> {
                 self.notes.push(SetNote::WebItemLeftScreen(id.clone()));
             }
         }
+        let how = self.q.web_item_returns;
+        let grid = self.old.grid;
+        let mut last_page: Vec<Icon> = Vec::new();
         for (id, dict) in omitted {
-            let how = self.q.web_item_returns;
             let kind = if dict.contains_key("webClipURL") {
                 IconKind::WebClip
             } else {
@@ -711,32 +721,22 @@ impl Applier<'_> {
                 kind,
                 raw: dict,
             };
-            let ok = match how {
-                WebReturn::Gone => false,
-                WebReturn::NewLastPage => self.push_new_page(pages, vec![icon]),
+            match how {
+                WebReturn::Gone => continue,
+                WebReturn::NewLastPage => last_page.push(icon),
                 WebReturn::FirstFreeSpot => {
-                    let grid = self.old.grid;
                     let mut icon = Some(icon);
-                    let fitted = pages
+                    pages
                         .iter_mut()
                         .any(|p| try_insert(p, &mut icon, grid.cols, grid.rows));
-                    match icon {
-                        _ if fitted => true,
-                        Some(i) => self.push_new_page(pages, vec![i]),
-                        None => false,
-                    }
+                    last_page.extend(icon);
                 }
-            };
-            if ok {
-                self.notes.push(SetNote::WebItemReturned { id, how });
             }
+            self.notes.push(SetNote::WebItemReturned { id, how });
         }
-    }
-
-    fn push_new_page(&mut self, pages: &mut Vec<Page>, icons: Vec<Icon>) -> bool {
-        let before = pages.len();
-        self.build_page(icons, None, BTreeMap::new(), pages);
-        pages.len() > before
+        if !last_page.is_empty() {
+            self.build_page(last_page, None, BTreeMap::new(), pages);
+        }
     }
 
     fn readd_apps(&mut self, pages: &mut Vec<Page>, accounted: &BTreeSet<String>, list_form: bool) {
