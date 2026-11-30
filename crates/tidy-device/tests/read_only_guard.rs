@@ -9,8 +9,11 @@
 //! - No write command name or write-capable `idevice` call in the sources.
 //! - `Command` has exactly the read variants, and `command.rs` holds no string literal outside a list of
 //!   read command names, request keys and values.
-//! - Raw sends exist in `usb.rs` only, and framed requests go out from `session.rs` only.
-//! - `idevice` has no feature that adds install, file or profile services.
+//! - Raw sends exist in `usb.rs` only. Framed service requests go out from `session.rs` only, as a
+//!   `Command`. Lockdown requests go out from `usb.rs` only, as a `LockdownRequest`.
+//! - `lockdown.rs` and `mux.rs` hold no string literal outside a list of read and session-setup requests.
+//! - `idevice` has no feature at all beyond TLS, so no service code of its own is compiled in.
+//! - Nothing in the build can print `idevice`'s tracing events.
 //! - The `Device` port has no send method.
 
 use std::path::{Path, PathBuf};
@@ -58,6 +61,8 @@ fn sources() -> Vec<(String, String)> {
         "session.rs",
         "frame.rs",
         "backup.rs",
+        "lockdown.rs",
+        "mux.rs",
         "lib.rs",
     ] {
         assert!(names.contains(&expected), "scan missed {expected}");
@@ -130,6 +135,58 @@ const ALLOWED_COMMAND_LITERALS: &[&str] = &[
     "IsPlaceholder",
     // The panic text of an XML write to a Vec.
     "an XML plist write to a Vec cannot fail",
+];
+
+/// Every string literal `lockdown.rs` may hold: the label, request names, keys and the service names
+/// tidy reads from.
+const ALLOWED_LOCKDOWN_LITERALS: &[&str] = &[
+    "tidy",
+    "Label",
+    "Request",
+    "StartSession",
+    "HostID",
+    "SystemBUID",
+    "GetValue",
+    "Key",
+    "UniqueDeviceID",
+    "StartService",
+    "Service",
+    "Error",
+    "InvalidHostID",
+    "SessionInactive",
+    "EnableSessionSSL",
+    "Value",
+    "Port",
+    "EnableServiceSSL",
+    "an XML plist write to a Vec cannot fail",
+];
+
+/// Every string literal `mux.rs` may hold: usbmuxd message types and keys. No `SavePairRecord`,
+/// `DeletePairRecord` or `Listen`.
+const ALLOWED_MUX_LITERALS: &[&str] = &[
+    "MessageType",
+    "ListDevices",
+    "ReadPairRecord",
+    "PairRecordID",
+    "Connect",
+    "DeviceID",
+    "PortNumber",
+    "ClientVersionString",
+    "ProgName",
+    "kLibUSBMuxVersion",
+    "tidy",
+    "DeviceList",
+    "Properties",
+    "SerialNumber",
+    "ConnectionType",
+    "USB",
+    "PairRecordData",
+    "Number",
+    "USBMUXD_SOCKET_ADDRESS",
+    "/var/run/usbmuxd",
+    "an XML plist write to a Vec cannot fail",
+    "a request is small",
+    "4 bytes",
 ];
 
 /// The string literals of `src`, without escapes handling beyond `\"`. Comments are skipped.
@@ -222,6 +279,32 @@ fn command_literals_are_the_allowed_reads() {
     }
 }
 
+/// The literals of the non-test part of `src`.
+fn code_literals(src: &str) -> Vec<String> {
+    let code = src.split("#[cfg(test)]").next().unwrap();
+    string_literals(code)
+}
+
+#[test]
+fn lockdown_and_mux_literals_are_the_allowed_requests() {
+    for (file, allowed) in [
+        ("lockdown.rs", ALLOWED_LOCKDOWN_LITERALS),
+        ("mux.rs", ALLOWED_MUX_LITERALS),
+    ] {
+        for lit in code_literals(&source(file)) {
+            let ok = allowed.contains(&lit.as_str())
+                || lit.starts_with("lockdown ")
+                || lit.starts_with("usbmuxd ")
+                || lit.starts_with("USBMUXD_SOCKET_ADDRESS is");
+            assert!(
+                ok,
+                "{file} holds the literal {lit:?}. If it is a read or session setup, add it to the list in \
+                 this test. If it changes the phone or a pair record, it does not belong in this PR."
+            );
+        }
+    }
+}
+
 #[test]
 fn raw_io_happens_in_one_place_each() {
     for (name, src) in sources() {
@@ -230,10 +313,15 @@ fn raw_io_happens_in_one_place_each() {
                 assert!(!src.contains(token), "{name} contains `{token}`");
             }
         }
-        if name != "session.rs" && name != "frame.rs" {
+        if !matches!(name.as_str(), "session.rs" | "frame.rs" | "usb.rs") {
             assert!(!src.contains("write_frame("), "{name} calls write_frame");
         }
     }
+    // usb.rs frames lockdown requests only, from one place.
+    let usb = source("usb.rs");
+    assert_eq!(usb.matches("write_frame(").count(), 1);
+    assert!(usb.contains("write_frame(wire, &request.xml())"));
+    assert!(usb.contains("request: &LockdownRequest<'_>"));
     // The one place that frames and writes a request takes a `Command`, never raw bytes of its own.
     let session = source("session.rs");
     assert_eq!(session.matches("write_frame(&mut wire").count(), 1);
@@ -249,6 +337,10 @@ fn idevice_has_no_write_capable_features() {
         .unwrap();
     assert!(line.contains("default-features = false"));
     assert!(line.contains("version = \"=0.1.68\""));
+    assert!(
+        line.contains("features = [\"ring\"]"),
+        "idevice features changed: {line}"
+    );
     for feature in [
         "installation_proxy",
         "installcoordination_proxy",
@@ -267,6 +359,33 @@ fn idevice_has_no_write_capable_features() {
             "idevice feature {feature} enabled"
         );
     }
+}
+
+/// `idevice` logs through `tracing`, and some events carry a UDID or a whole reply. Nothing prints them
+/// unless a subscriber is installed or `tracing` forwards to `log`. This fails when either can happen.
+#[test]
+fn nothing_can_print_idevice_tracing() {
+    let lock = normalize(include_str!("../../../Cargo.lock"));
+    for crate_name in [
+        "tracing-subscriber",
+        "tracing-log",
+        "env_logger",
+        "simple_logger",
+        "fern",
+    ] {
+        assert!(
+            !lock.contains(&format!("name = \"{crate_name}\"")),
+            "{crate_name} is in the build: idevice tracing could reach the user"
+        );
+    }
+    let tracing = lock
+        .split("\n\n")
+        .find(|p| p.contains("name = \"tracing\"\n"))
+        .expect("tracing in Cargo.lock");
+    assert!(
+        !tracing.contains("\"log\""),
+        "tracing forwards to log: idevice tracing could reach the user"
+    );
 }
 
 #[test]

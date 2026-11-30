@@ -29,7 +29,7 @@ mod testkit;
 
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope};
 pub use device::{
-    BadUdid, Device, DeviceError, DeviceInfo, InventoryFault, Op, RawInventory, RawMetrics,
+    BadUdid, Detail, Device, DeviceError, DeviceInfo, InventoryFault, Op, RawInventory, RawMetrics,
     Transport, Udid,
 };
 pub use edit::{Container, ContainerKind, EditError, Place};

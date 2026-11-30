@@ -31,17 +31,17 @@ pub(crate) async fn read_frame<W: Wire>(wire: &mut W, max: u32) -> Result<Vec<u8
     let head: [u8; 4] = head
         .as_slice()
         .try_into()
-        .map_err(|_| DeviceError::Protocol("short frame header".into()))?;
+        .map_err(|_| DeviceError::Protocol("short frame header"))?;
     let len = u32::from_be_bytes(head);
     if len > max {
         return Err(DeviceError::TooLarge(len));
     }
     if len == 0 {
-        return Err(DeviceError::Protocol("empty frame".into()));
+        return Err(DeviceError::Protocol("empty frame"));
     }
     let body = wire.recv(len as usize).await?;
     if body.len() != len as usize {
-        return Err(DeviceError::Protocol("short frame body".into()));
+        return Err(DeviceError::Protocol("short frame body"));
     }
     Ok(body)
 }

@@ -121,6 +121,7 @@ impl RawMetrics {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Op {
+    Discover,
     Connect,
     Identify,
     IconState,
@@ -133,6 +134,7 @@ pub enum Op {
 impl fmt::Display for Op {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Discover => "discover",
             Self::Connect => "connect",
             Self::Identify => "identify",
             Self::IconState => "read icon state",
@@ -144,29 +146,56 @@ impl fmt::Display for Op {
     }
 }
 
+/// Text that a phone or a transport sent. It can name the phone, the owner or an app, so neither
+/// `Display` nor `Debug` shows it. [`Detail::reveal`] gives the text, for a diagnostic the user asks for.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Detail(Arc<str>);
+
+impl Detail {
+    pub fn new(text: impl Into<Arc<str>>) -> Self {
+        Self(text.into())
+    }
+
+    /// The text. Do not log it by default.
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Detail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Detail(<hidden>)")
+    }
+}
+
 /// Why an inventory cannot be used (G7). Every one of these blocks a write.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InventoryFault {
     #[error("no installed User or System apps in the reply")]
     Empty,
+    /// The reason is fixed text from tidy, never text from the phone.
     #[error("reply is partial: {0}")]
-    Partial(Arc<str>),
+    Partial(&'static str),
 }
 
-/// What a device call can fail with. Texts are scrubbed: no UDID and no bundle id.
+/// What a device call can fail with.
+///
+/// `Display` and `Debug` print fixed text only: no UDID, no device name and no bundle id. Text from the
+/// phone or the transport sits in a [`Detail`], which neither prints.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DeviceError {
-    #[error("transport: {0}")]
-    Transport(Arc<str>),
+    #[error("transport failed")]
+    Transport(Detail),
     #[error("timeout during {0}")]
     Timeout(Op),
+    /// The reason is fixed text from tidy, never text from the phone.
     #[error("protocol: {0}")]
-    Protocol(Arc<str>),
-    /// A SpringBoard or Installation Proxy error reply (G4). Not a decode failure.
-    #[error("device said: {0}")]
-    DeviceSaid(Arc<str>),
+    Protocol(&'static str),
+    /// A SpringBoard, Installation Proxy or lockdown error reply (G4). Not a decode failure.
+    #[error("the phone answered with an error")]
+    DeviceSaid(Detail),
     /// The frame length field is over the cap. Nothing was allocated.
     #[error("reply frame of {0} bytes is over the limit")]
     TooLarge(u32),
@@ -250,6 +279,25 @@ mod tests {
         assert_eq!(u.to_string(), "0000…6F70");
         assert_eq!(format!("{u:?}"), "Udid(0000…6F70)");
         assert_eq!(u.as_str(), "00008110-001A2B3C4D5E6F70");
+    }
+
+    #[test]
+    fn errors_never_print_phone_text() {
+        let secret = "com.example.secret on Alice's iPhone 00008110-001A2B3C4D5E6F70";
+        let errors = [
+            DeviceError::Transport(Detail::new(secret)),
+            DeviceError::DeviceSaid(Detail::new(secret)),
+            DeviceError::Protocol("x"),
+            DeviceError::Inventory(InventoryFault::Partial("x")),
+        ];
+        for e in errors {
+            for shown in [e.to_string(), format!("{e:?}")] {
+                for leak in ["com.example.secret", "Alice", "001A2B3C4D5E6F70"] {
+                    assert!(!shown.contains(leak), "{shown}");
+                }
+            }
+        }
+        assert_eq!(Detail::new(secret).reveal(), secret);
     }
 
     #[test]

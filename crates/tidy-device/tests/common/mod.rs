@@ -69,6 +69,8 @@ pub enum Script {
     Serve(Vec<u8>),
     /// The connection opens and then never answers.
     Hang,
+    /// The connection serves these bytes, then never answers again.
+    ServeThenHang(Vec<u8>),
     ConnectFails(DeviceError),
 }
 
@@ -106,7 +108,7 @@ impl Wire for ScriptWire {
     }
 
     async fn recv(&mut self, len: usize) -> Result<Vec<u8>, DeviceError> {
-        if self.hang {
+        if self.hang && self.input.len() < len {
             std::future::pending::<()>().await;
         }
         if self.input.len() < len {
@@ -130,6 +132,11 @@ impl Connector for Scripted {
             }),
             Script::Hang => Ok(ScriptWire {
                 input: VecDeque::new(),
+                hang: true,
+                sent: self.sent.clone(),
+            }),
+            Script::ServeThenHang(bytes) => Ok(ScriptWire {
+                input: bytes.into(),
                 hang: true,
                 sent: self.sent.clone(),
             }),

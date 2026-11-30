@@ -4,6 +4,7 @@
 //! is reused (P22). Every call has a timeout. Every reply is checked for a SpringBoard error envelope
 //! before anything else sees it (G4).
 
+use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -15,8 +16,8 @@ use tidy_core::{
 
 use crate::command::Command;
 use crate::frame::{read_frame, write_frame};
-use crate::inventory;
-use crate::scrub::scrub;
+use crate::inventory::Lookup;
+use crate::scrub::detail;
 use crate::wire::Connector;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -46,11 +47,46 @@ impl Default for Limits {
 }
 
 /// A phone reached through `C`.
-#[derive(Debug)]
 pub struct Session<C> {
     connector: C,
     info: DeviceInfo,
     limits: Limits,
+}
+
+impl<C> fmt::Debug for Session<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `DeviceInfo` prints the UDID redacted. The connector is left out: it may hold transport detail.
+        f.debug_struct("Session")
+            .field("info", &self.info)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How the reply messages of one request are read and when they end.
+pub(crate) trait Replies {
+    type Out;
+
+    /// Takes one checked reply. `Some` ends the exchange; `None` asks for the next message.
+    fn push(&mut self, reply: RawReply) -> Result<Option<Self::Out>, DeviceError>;
+
+    /// The most messages one request may get.
+    fn max_messages(&self) -> usize;
+}
+
+/// One request, one reply.
+struct Single;
+
+impl Replies for Single {
+    type Out = RawReply;
+
+    fn push(&mut self, reply: RawReply) -> Result<Option<RawReply>, DeviceError> {
+        Ok(Some(reply))
+    }
+
+    fn max_messages(&self) -> usize {
+        1
+    }
 }
 
 impl<C: Connector> Session<C> {
@@ -72,18 +108,24 @@ impl<C: Connector> Session<C> {
         &self.limits
     }
 
-    /// One request and one reply on a fresh connection.
-    async fn exchange(
+    /// One request on a fresh connection, and its reply messages until `replies` says the reply is whole.
+    async fn exchange<R: Replies + Send>(
         &self,
         command: &Command,
         op: Op,
         max: u32,
         timeout: Duration,
-    ) -> Result<Vec<u8>, DeviceError> {
+        mut replies: R,
+    ) -> Result<R::Out, DeviceError> {
         let run = async {
             let mut wire = self.connector.connect(command.service()).await?;
             write_frame(&mut wire, &command.xml()).await?;
-            read_frame(&mut wire, max).await
+            for _ in 0..replies.max_messages() {
+                if let Some(out) = replies.push(Self::parse(read_frame(&mut wire, max).await?)?)? {
+                    return Ok(out);
+                }
+            }
+            Err(DeviceError::Protocol("too many reply messages"))
         };
         tokio::time::timeout(timeout, run)
             .await
@@ -93,9 +135,9 @@ impl<C: Connector> Session<C> {
     /// Parse a reply within core's limits and turn an error envelope into `DeviceSaid` (G4).
     fn parse(bytes: Vec<u8>) -> Result<RawReply, DeviceError> {
         let reply = RawReply::parse(Bytes::from(bytes))
-            .map_err(|e| DeviceError::Protocol(scrub(&e.to_string()).into()))?;
+            .map_err(|_| DeviceError::Protocol("reply is not a usable plist"))?;
         if let Some(msg) = error_envelope(&reply) {
-            return Err(DeviceError::DeviceSaid(scrub(&msg).into()));
+            return Err(DeviceError::DeviceSaid(detail(&msg)));
         }
         Ok(reply)
     }
@@ -103,9 +145,7 @@ impl<C: Connector> Session<C> {
     /// The `pngData` of an image reply. `None` when the reply is a dictionary without it.
     fn png(reply: &RawReply) -> Result<Option<Bytes>, DeviceError> {
         let Value::Dictionary(d) = reply.value() else {
-            return Err(DeviceError::Protocol(
-                "image reply is not a dictionary".into(),
-            ));
+            return Err(DeviceError::Protocol("image reply is not a dictionary"));
         };
         match d.get("pngData") {
             None => Ok(None),
@@ -113,8 +153,8 @@ impl<C: Connector> Session<C> {
             Some(Value::Data(data)) if data.starts_with(PNG_SIGNATURE) => {
                 Ok(Some(Bytes::copy_from_slice(data)))
             }
-            Some(Value::Data(_)) => Err(DeviceError::Protocol("pngData is not a PNG".into())),
-            Some(_) => Err(DeviceError::Protocol("pngData is not data".into())),
+            Some(Value::Data(_)) => Err(DeviceError::Protocol("pngData is not a PNG")),
+            Some(_) => Err(DeviceError::Protocol("pngData is not data")),
         }
     }
 }
@@ -132,62 +172,70 @@ impl<C: Connector> Device for Session<C> {
 
     async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
         let l = &self.limits;
-        let bytes = self
-            .exchange(
-                &Command::GetIconState,
-                Op::IconState,
-                l.max_reply,
-                l.timeout,
-            )
-            .await?;
-        Self::parse(bytes)
+        self.exchange(
+            &Command::GetIconState,
+            Op::IconState,
+            l.max_reply,
+            l.timeout,
+            Single,
+        )
+        .await
     }
 
     async fn read_inventory(&self) -> Result<RawInventory, DeviceError> {
         let l = &self.limits;
-        let bytes = self
-            .exchange(&Command::LookupApps, Op::Inventory, l.max_reply, l.timeout)
-            .await?;
-        inventory::check(Self::parse(bytes)?)
+        self.exchange(
+            &Command::LookupApps,
+            Op::Inventory,
+            l.max_reply,
+            l.timeout,
+            Lookup::default(),
+        )
+        .await
     }
 
     async fn read_metrics(&self) -> Result<RawMetrics, DeviceError> {
         let l = &self.limits;
-        let bytes = self
-            .exchange(&Command::GetMetrics, Op::Metrics, l.max_reply, l.timeout)
+        let reply = self
+            .exchange(
+                &Command::GetMetrics,
+                Op::Metrics,
+                l.max_reply,
+                l.timeout,
+                Single,
+            )
             .await?;
-        let reply = Self::parse(bytes)?;
         if !matches!(reply.value(), Value::Dictionary(_)) {
-            return Err(DeviceError::Protocol(
-                "metrics reply is not a dictionary".into(),
-            ));
+            return Err(DeviceError::Protocol("metrics reply is not a dictionary"));
         }
         Ok(RawMetrics::new(reply))
     }
 
     async fn icon_png(&self, id: &BundleId) -> Result<Option<Bytes>, DeviceError> {
         let l = &self.limits;
-        let bytes = self
+        let reply = self
             .exchange(
                 &Command::GetIconPng(id.clone()),
                 Op::IconPng,
                 l.max_image,
                 l.timeout,
+                Single,
             )
             .await?;
-        Self::png(&Self::parse(bytes)?)
+        Self::png(&reply)
     }
 
     async fn wallpaper_png(&self) -> Result<Option<Bytes>, DeviceError> {
         let l = &self.limits;
-        let bytes = self
+        let reply = self
             .exchange(
                 &Command::GetWallpaper,
                 Op::Wallpaper,
                 l.max_image,
                 l.wallpaper_timeout,
+                Single,
             )
             .await?;
-        Self::png(&Self::parse(bytes)?)
+        Self::png(&reply)
     }
 }

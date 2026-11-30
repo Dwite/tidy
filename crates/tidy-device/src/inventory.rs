@@ -1,34 +1,73 @@
-//! Fail-closed check of the Installation Proxy `Lookup` reply (G7).
+//! Fail-closed reading of the Installation Proxy `Lookup` reply (G7).
 //!
 //! An inventory feeds the `ignored` list of a write. A missing app lands on a page (P1 to P3), so an
 //! empty, partial or failed inventory is an error. There is no cache and no fallback.
+//!
+//! The reply can come as several messages. Like libimobiledevice's `instproxy_lookup`, tidy reads messages
+//! until one has `Status` `Complete`. Unlike it, tidy fails closed: the reply is whole only when exactly one
+//! message held a `LookupResult` and a `Complete` status arrived. Every entry must have a matching
+//! `CFBundleIdentifier` and a known `ApplicationType`.
 
 use plist::Value;
-use tidy_core::{DeviceError, InventoryFault, RawInventory, RawReply, error_envelope};
+use tidy_core::{DeviceError, InventoryFault, RawInventory, RawReply};
 
-use crate::scrub::scrub;
+use crate::session::Replies;
 
-/// Accepts a reply that is a complete lookup with at least one User or System app.
-pub(crate) fn check(reply: RawReply) -> Result<RawInventory, DeviceError> {
-    if let Some(msg) = error_envelope(&reply) {
-        return Err(DeviceError::DeviceSaid(scrub(&msg).into()));
-    }
-    let Value::Dictionary(root) = reply.value() else {
-        return Err(DeviceError::Protocol(
-            "inventory reply is not a dictionary".into(),
-        ));
-    };
-    if let Some(status) = root.get("Status") {
-        match status.as_string() {
-            Some("Complete") => {}
-            Some(other) => return Err(partial(&format!("status {other}"))),
-            None => return Err(partial("status is not a string")),
+/// Application types Installation Proxy reports. Anything else is not understood, so it blocks a write.
+const KNOWN_TYPES: [&str; 4] = ["User", "System", "Internal", "Hidden"];
+
+/// The most messages one `Lookup` may get: the result, progress messages and `Complete`.
+const MAX_MESSAGES: usize = 16;
+
+/// Collects the messages of one `Lookup` reply. The caller has turned error envelopes into
+/// `DeviceSaid` before it pushes a message (G4).
+#[derive(Default)]
+pub(crate) struct Lookup {
+    result: Option<RawReply>,
+}
+
+impl Replies for Lookup {
+    type Out = RawInventory;
+
+    fn push(&mut self, reply: RawReply) -> Result<Option<RawInventory>, DeviceError> {
+        let Value::Dictionary(root) = reply.value() else {
+            return Err(DeviceError::Protocol("inventory reply is not a dictionary"));
+        };
+        let status = match root.get("Status") {
+            None => None,
+            Some(Value::String(s)) => Some(s.as_str() == "Complete"),
+            Some(_) => return Err(partial("status is not a string")),
+        };
+        match root.get("LookupResult") {
+            Some(_) if self.result.is_some() => return Err(partial("two lookup results")),
+            Some(apps) => {
+                check_apps(apps)?;
+                self.result = Some(reply.clone());
+            }
+            None if status.is_none() => {
+                return Err(partial("a message has no Status and no LookupResult"));
+            }
+            None => {}
+        }
+        if status != Some(true) {
+            return Ok(None);
+        }
+        match self.result.take() {
+            Some(result) => Ok(Some(RawInventory::new(result))),
+            None => Err(DeviceError::Protocol("inventory reply has no LookupResult")),
         }
     }
-    let Some(Value::Dictionary(apps)) = root.get("LookupResult") else {
-        return Err(DeviceError::Protocol(
-            "inventory reply has no LookupResult".into(),
-        ));
+
+    fn max_messages(&self) -> usize {
+        MAX_MESSAGES
+    }
+}
+
+/// Every entry is a dictionary with a matching id and a known type, and at least one is a User or System
+/// app.
+fn check_apps(apps: &Value) -> Result<(), DeviceError> {
+    let Value::Dictionary(apps) = apps else {
+        return Err(partial("LookupResult is not a dictionary"));
     };
     let mut usable = 0usize;
     for (key, entry) in apps {
@@ -39,21 +78,20 @@ pub(crate) fn check(reply: RawReply) -> Result<RawInventory, DeviceError> {
             Some(id) if id == key => {}
             _ => return Err(partial("an entry has no matching CFBundleIdentifier")),
         }
-        if matches!(
-            entry.get("ApplicationType").and_then(Value::as_string),
-            Some("User" | "System")
-        ) {
-            usable += 1;
+        match entry.get("ApplicationType").and_then(Value::as_string) {
+            Some("User" | "System") => usable += 1,
+            Some(t) if KNOWN_TYPES.contains(&t) => {}
+            _ => return Err(partial("an entry has no known ApplicationType")),
         }
     }
     if usable == 0 {
         return Err(DeviceError::Inventory(InventoryFault::Empty));
     }
-    Ok(RawInventory::new(reply))
+    Ok(())
 }
 
-fn partial(why: &str) -> DeviceError {
-    DeviceError::Inventory(InventoryFault::Partial(scrub(why).into()))
+fn partial(why: &'static str) -> DeviceError {
+    DeviceError::Inventory(InventoryFault::Partial(why))
 }
 
 #[cfg(test)]
@@ -87,84 +125,120 @@ mod tests {
         ))
     }
 
+    fn complete() -> RawReply {
+        reply("<dict><key>Status</key><string>Complete</string></dict>")
+    }
+
+    /// Feeds messages in order, as the session does, and returns the first end.
+    fn run(messages: Vec<RawReply>) -> Result<Option<RawInventory>, DeviceError> {
+        let mut l = Lookup::default();
+        for m in messages {
+            if let Some(out) = l.push(m)? {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
+    fn is_partial(r: &Result<Option<RawInventory>, DeviceError>) -> bool {
+        matches!(r, Err(DeviceError::Inventory(InventoryFault::Partial(_))))
+    }
+
     #[test]
     fn complete_reply_with_apps_passes() {
         let r = lookup(
             "Complete",
-            &(app("fake.one", "User") + &app("fake.two", "System")),
+            &(app("fake.one", "User") + &app("fake.two", "System") + &app("fake.three", "Hidden")),
         );
-        assert!(check(r).is_ok());
+        let inv = run(vec![r.clone()]).unwrap().unwrap();
+        assert_eq!(inv.reply(), &r);
     }
 
     #[test]
-    fn missing_status_passes_when_the_result_is_good() {
-        assert!(check(lookup("", &app("fake.one", "User"))).is_ok());
+    fn result_then_a_separate_complete_passes() {
+        let r = lookup("", &app("fake.one", "User"));
+        let inv = run(vec![r.clone(), complete()]).unwrap().unwrap();
+        assert_eq!(inv.reply(), &r);
+    }
+
+    #[test]
+    fn a_result_without_complete_is_not_an_inventory() {
+        // The reviewer's case: one good app, one without ApplicationType, and no Status.
+        let broken = "<key>fake.two</key><dict><key>CFBundleIdentifier</key>\
+                      <string>fake.two</string></dict>";
+        let r = lookup("", &(app("fake.one", "User") + broken));
+        assert!(is_partial(&run(vec![r])));
+        // Valid entries, but the reply ends without Complete: no inventory.
+        assert_eq!(run(vec![lookup("", &app("fake.one", "User"))]), Ok(None));
+    }
+
+    #[test]
+    fn every_entry_needs_a_known_type() {
+        let missing = "<key>fake.two</key><dict><key>CFBundleIdentifier</key>\
+                       <string>fake.two</string></dict>";
+        let r = lookup("Complete", &(app("fake.one", "User") + missing));
+        assert!(is_partial(&run(vec![r])));
+        let odd = lookup(
+            "Complete",
+            &(app("fake.one", "User") + &app("fake.two", "Mystery")),
+        );
+        assert!(is_partial(&run(vec![odd])));
+        let not_string = "<key>fake.two</key><dict><key>CFBundleIdentifier</key>\
+                          <string>fake.two</string><key>ApplicationType</key><integer>1</integer></dict>";
+        let r = lookup("Complete", &(app("fake.one", "User") + not_string));
+        assert!(is_partial(&run(vec![r])));
     }
 
     #[test]
     fn empty_result_is_empty() {
         assert_eq!(
-            check(lookup("Complete", "")),
+            run(vec![lookup("Complete", "")]),
             Err(DeviceError::Inventory(InventoryFault::Empty))
         );
-    }
-
-    #[test]
-    fn only_internal_apps_is_empty() {
         assert_eq!(
-            check(lookup("Complete", &app("fake.one", "Internal"))),
+            run(vec![lookup("Complete", &app("fake.one", "Internal"))]),
             Err(DeviceError::Inventory(InventoryFault::Empty))
         );
     }
 
     #[test]
-    fn status_other_than_complete_is_partial() {
-        assert!(matches!(
-            check(lookup("BrowsingApplications", &app("fake.one", "User"))),
-            Err(DeviceError::Inventory(InventoryFault::Partial(_)))
-        ));
+    fn progress_status_waits_for_complete() {
+        let r = lookup("BrowsingApplications", &app("fake.one", "User"));
+        assert_eq!(run(vec![r.clone()]), Ok(None));
+        assert!(run(vec![r, complete()]).unwrap().is_some());
+    }
+
+    #[test]
+    fn two_results_or_an_empty_message_are_partial() {
+        let r = lookup("", &app("fake.one", "User"));
+        assert!(is_partial(&run(vec![r.clone(), r, complete()])));
+        assert!(is_partial(&run(vec![reply("<dict/>")])));
+        let bad_status = reply("<dict><key>Status</key><integer>1</integer></dict>");
+        assert!(is_partial(&run(vec![bad_status])));
     }
 
     #[test]
     fn entry_without_matching_id_is_partial() {
         let broken =
             "<key>fake.one</key><dict><key>ApplicationType</key><string>User</string></dict>";
-        assert!(matches!(
-            check(lookup("Complete", broken)),
-            Err(DeviceError::Inventory(InventoryFault::Partial(_)))
-        ));
-        let mismatch = "<key>fake.one</key><dict><key>CFBundleIdentifier</key><string>fake.two</string></dict>";
-        assert!(matches!(
-            check(lookup("Complete", mismatch)),
-            Err(DeviceError::Inventory(InventoryFault::Partial(_)))
-        ));
-        assert!(matches!(
-            check(lookup("Complete", "<key>fake.one</key><string>x</string>")),
-            Err(DeviceError::Inventory(InventoryFault::Partial(_)))
-        ));
-    }
-
-    #[test]
-    fn error_reply_is_device_said_with_scrubbed_text() {
-        let r = reply(
-            "<dict><key>Error</key><string>ApplicationLookupFailed com.example.notes</string></dict>",
-        );
-        let Err(DeviceError::DeviceSaid(msg)) = check(r) else {
-            panic!("expected DeviceSaid");
-        };
-        assert_eq!(&*msg, "ApplicationLookupFailed <bundle-id>");
+        assert!(is_partial(&run(vec![lookup("Complete", broken)])));
+        let mismatch = "<key>fake.one</key><dict><key>CFBundleIdentifier</key><string>fake.two</string>\
+                        <key>ApplicationType</key><string>User</string></dict>";
+        assert!(is_partial(&run(vec![lookup("Complete", mismatch)])));
+        assert!(is_partial(&run(vec![lookup(
+            "Complete",
+            "<key>fake.one</key><string>x</string>"
+        )])));
     }
 
     #[test]
     fn wrong_shapes_are_protocol_errors() {
         assert!(matches!(
-            check(reply("<array/>")),
+            run(vec![reply("<array/>")]),
             Err(DeviceError::Protocol(_))
         ));
         assert!(matches!(
-            check(reply(
-                "<dict><key>Status</key><string>Complete</string></dict>"
-            )),
+            run(vec![complete()]),
             Err(DeviceError::Protocol(_))
         ));
     }

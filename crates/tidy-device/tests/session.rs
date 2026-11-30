@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Script, Scripted, binary, dict, framed, info, request_of, tiny_png, xml};
@@ -67,10 +66,10 @@ async fn error_envelope_is_device_said_not_a_value() {
     )]));
     let s = session(Scripted::serving(&reply));
     let err = s.read_icon_state().await.unwrap_err();
-    assert_eq!(
-        err,
-        DeviceError::DeviceSaid(Arc::from("InvalidService <bundle-id>"))
-    );
+    let DeviceError::DeviceSaid(detail) = &err else {
+        panic!("expected DeviceSaid, got {err:?}");
+    };
+    assert_eq!(detail.reveal(), "InvalidService <bundle-id>");
     let reply = xml(&dict(vec![("Error", Value::Integer(5.into()))]));
     let s = session(Scripted::serving(&reply));
     assert!(matches!(
@@ -265,8 +264,14 @@ async fn inventory_fails_closed() {
     );
 
     let partial = dict(vec![
-        ("Status", "BrowsingApplications".into()),
-        ("LookupResult", dict(vec![])),
+        ("Status", "Complete".into()),
+        (
+            "LookupResult",
+            dict(vec![(
+                "fake.one",
+                dict(vec![("CFBundleIdentifier", "fake.one".into())]),
+            )]),
+        ),
     ]);
     let s = session(Scripted::serving(&binary(&partial)));
     assert!(matches!(
@@ -274,12 +279,64 @@ async fn inventory_fails_closed() {
         Err(DeviceError::Inventory(InventoryFault::Partial(_)))
     ));
 
+    // A good result, then the phone hangs up before `Complete`: no inventory.
+    let mut no_status = apps(&[("fake.one", "User")]);
+    no_status.as_dictionary_mut().unwrap().remove("Status");
+    let s = session(Scripted::serving(&binary(&no_status)));
+    assert!(s.read_inventory().await.is_err());
+
     let failed = dict(vec![("Error", "LookupFailed".into())]);
     let s = session(Scripted::serving(&binary(&failed)));
     assert!(matches!(
         s.read_inventory().await,
         Err(DeviceError::DeviceSaid(_))
     ));
+}
+
+#[tokio::test]
+async fn inventory_reads_until_complete() {
+    let mut result = apps(&[("fake.one", "User")]);
+    result.as_dictionary_mut().unwrap().remove("Status");
+    let mut served = framed(&binary(&result));
+    served.extend(framed(&binary(&dict(vec![("Status", "Complete".into())]))));
+    let s = session(Scripted::new(vec![Script::Serve(served)]));
+    let inv = s.read_inventory().await.unwrap();
+    assert_eq!(inv.bytes().as_ref(), binary(&result).as_slice());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_phone_after_the_result_times_out_on_inventory() {
+    let mut result = apps(&[("fake.one", "User")]);
+    result.as_dictionary_mut().unwrap().remove("Status");
+    let served = framed(&binary(&result));
+    let s = session(Scripted::new(vec![Script::ServeThenHang(served)]));
+    assert_eq!(
+        s.read_inventory().await.unwrap_err(),
+        DeviceError::Timeout(Op::Inventory)
+    );
+}
+
+#[tokio::test]
+async fn session_and_errors_print_no_phone_data() {
+    let s = session(Scripted::default());
+    let reply = xml(&dict(vec![(
+        "error",
+        "com.example.secret missing on Alice's iPhone 00008110-001A2B3C4D5E6F70".into(),
+    )]));
+    let err = session(Scripted::serving(&reply))
+        .read_icon_state()
+        .await
+        .unwrap_err();
+    for shown in [format!("{s:?}"), err.to_string(), format!("{err:?}")] {
+        for leak in [
+            "com.example.secret",
+            "Alice",
+            "001A2B3C4D5E6F70",
+            common::FAKE_UDID,
+        ] {
+            assert!(!shown.contains(leak), "{shown} shows {leak}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

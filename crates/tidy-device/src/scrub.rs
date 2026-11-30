@@ -5,6 +5,8 @@
 
 use std::borrow::Cow;
 
+use tidy_core::Detail;
+
 const MAX_CHARS: usize = 200;
 
 /// First label of a reverse-DNS name that has only one dot (`com.example`).
@@ -12,6 +14,12 @@ const TLD_LIKE: &[&str] = &["com", "net", "org", "io", "dev", "app", "co", "me"]
 
 /// A hex run with at least this many digits is a UDID, however it is joined.
 const MIN_UDID_HEX_DIGITS: usize = 20;
+
+/// Scrubbed text in a [`Detail`], which neither `Display` nor `Debug` prints. The scrub is a second line of
+/// defence for a diagnostic that reveals it.
+pub(crate) fn detail(text: &str) -> Detail {
+    Detail::new(scrub(text))
+}
 
 pub(crate) fn scrub(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
