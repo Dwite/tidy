@@ -8,9 +8,16 @@
 //! one of the list's own, with a reason. Locked pages stay as they were, items that no change
 //! names stay in their containers, and an applied change has its effect.
 //!
+//! Different base, after a re-read: the phone `c` is the reply of `a` with random edits of its
+//! own (items gone, copied, brought in from the library, folder pages gone, pages and folder
+//! pages filled), read with `Session::reread_keeping_edits`. A copied app has an anonymous id
+//! on every copy. On top of the checks above: replay never puts an app on screen that is there
+//! already, an applied change puts its item no later than its slot and on the folder page it
+//! names, and a change dropped for a full dock or folder page does not fit with the rest.
+//!
 //! States are synthetic (`tests/common/synth.rs`) and go through `decode`, so locked pages and
 //! view-only layouts come up. `b` and `c` come from random edits on one `Session`, so no page or
-//! folder key is made twice.
+//! folder key is made twice. A few apps start in the App Library, so `FromLibrary` comes up.
 
 mod common;
 
@@ -18,15 +25,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use bytes::Bytes;
+use plist::Value;
 use proptest::prelude::*;
-use proptest::test_runner::FileFailurePersistence;
+use proptest::test_runner::{FileFailurePersistence, TestCaseError};
 use tidy_core::{
     Cell, Change, ChangeSet, ConflictReason, Container, DockTile, EditError, Folder, FolderKey,
-    Icon, ItemId, Layout, Library, Names, PageKey, Place, Session, Tile, diff, replay,
+    Grid, Icon, ItemId, Layout, LayoutError, Library, Names, PageKey, Place, RawReply, Replayed,
+    Session, Tile, diff, replay,
 };
 
-use common::synth::{Shape, state};
-use common::{all_ids, folders};
+use common::synth::{Shape, state, value};
+use common::{all_ids, folders, read_layout};
 
 // ---- generators --------------------------------------------------------------------------
 
@@ -76,16 +86,51 @@ fn arb_state() -> impl Strategy<Value = (Vec<Shape>, Vec<Vec<Shape>>)> {
 
 #[derive(Clone, Debug)]
 enum Op {
-    Move { item: usize, cont: usize, index: u8 },
-    NewPage { item: usize, index: u8 },
-    ToLibrary { item: usize },
-    FromLibrary { slot: usize, cont: usize, index: u8 },
-    FromLibraryNewPage { slot: usize, index: u8 },
-    CreateFolder { dragged: usize, onto: usize },
-    Rename { folder: usize, to: u8 },
-    Dissolve { folder: usize },
-    Pin { item: usize, cell: u8 },
-    Unpin { item: usize },
+    Move {
+        item: usize,
+        cont: usize,
+        index: u8,
+    },
+    /// A move of a folder, so that a folder moves while its icons leave it.
+    MoveFolder {
+        folder: usize,
+        cont: usize,
+        index: u8,
+    },
+    NewPage {
+        item: usize,
+        index: u8,
+    },
+    ToLibrary {
+        item: usize,
+    },
+    FromLibrary {
+        slot: usize,
+        cont: usize,
+        index: u8,
+    },
+    FromLibraryNewPage {
+        slot: usize,
+        index: u8,
+    },
+    CreateFolder {
+        dragged: usize,
+        onto: usize,
+    },
+    Rename {
+        folder: usize,
+        to: u8,
+    },
+    Dissolve {
+        folder: usize,
+    },
+    Pin {
+        item: usize,
+        cell: u8,
+    },
+    Unpin {
+        item: usize,
+    },
 }
 
 fn arb_index() -> impl Strategy<Value = u8> {
@@ -96,6 +141,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
     let n = 0usize..200;
     prop_oneof![
         8 => (n.clone(), n.clone(), arb_index()).prop_map(|(item, cont, index)| Op::Move { item, cont, index }),
+        2 => (n.clone(), n.clone(), arb_index()).prop_map(|(folder, cont, index)| Op::MoveFolder { folder, cont, index }),
         2 => (n.clone(), arb_index()).prop_map(|(item, index)| Op::NewPage { item, index }),
         3 => n.clone().prop_map(|item| Op::ToLibrary { item }),
         3 => (n.clone(), n.clone(), arb_index()).prop_map(|(slot, cont, index)| Op::FromLibrary { slot, cont, index }),
@@ -110,6 +156,198 @@ fn arb_op() -> impl Strategy<Value = Op> {
 
 fn arb_ops() -> impl Strategy<Value = Vec<Op>> {
     prop::collection::vec(arb_op(), 0..14)
+}
+
+/// An edit made on the phone, on the reply's plist. Numbers pick an item or a container.
+#[derive(Clone, Debug)]
+enum PhoneEdit {
+    Remove {
+        item: usize,
+    },
+    /// An icon in a folder goes: a folder can lose its icons on the phone.
+    RemoveInFolder {
+        item: usize,
+    },
+    /// A second copy of an item: the read gives both an anonymous id.
+    Copy {
+        item: usize,
+        cont: usize,
+        index: usize,
+    },
+    /// An app of the library, `com.example.lib1` to `lib3`.
+    Library {
+        app: usize,
+        cont: usize,
+        index: usize,
+    },
+    /// New apps at the end of a container: a full page or folder page comes up.
+    Fill {
+        cont: usize,
+        count: usize,
+    },
+    DropFolderPage {
+        cont: usize,
+    },
+}
+
+fn arb_phone_edit() -> impl Strategy<Value = PhoneEdit> {
+    let n = 0usize..200;
+    prop_oneof![
+        3 => n.clone().prop_map(|item| PhoneEdit::Remove { item }),
+        3 => n.clone().prop_map(|item| PhoneEdit::RemoveInFolder { item }),
+        3 => (n.clone(), n.clone(), 0usize..12).prop_map(|(item, cont, index)| PhoneEdit::Copy { item, cont, index }),
+        3 => (0usize..3, n.clone(), 0usize..12).prop_map(|(app, cont, index)| PhoneEdit::Library { app, cont, index }),
+        2 => (n.clone(), 1usize..12).prop_map(|(cont, count)| PhoneEdit::Fill { cont, count }),
+        2 => n.prop_map(|cont| PhoneEdit::DropFolderPage { cont }),
+    ]
+}
+
+fn arb_phone_edits() -> impl Strategy<Value = Vec<PhoneEdit>> {
+    prop::collection::vec(arb_phone_edit(), 0..8)
+}
+
+// ---- the library and the phone -----------------------------------------------------------
+
+const LIBRARY_APPS: usize = 3;
+
+fn app_dict(id: &str) -> Value {
+    let mut d = plist::Dictionary::new();
+    d.insert("bundleIdentifier".to_owned(), Value::String(id.to_owned()));
+    d.insert("displayIdentifier".to_owned(), Value::String(id.to_owned()));
+    Value::Dictionary(d)
+}
+
+/// Apps in the App Library and not on screen, as a read gives them: `com.example.lib1` and on.
+fn library_icons() -> Vec<Icon> {
+    let apps: Vec<Value> = (1..=LIBRARY_APPS)
+        .map(|k| app_dict(&format!("com.example.lib{k}")))
+        .collect();
+    let mut bytes = Vec::new();
+    Value::Array(vec![Value::Array(vec![]), Value::Array(apps)])
+        .to_writer_xml(&mut bytes)
+        .unwrap();
+    let (l, _) = read_layout(&RawReply::parse(Bytes::from(bytes)).unwrap()).unwrap();
+    l.pages()[0]
+        .tiles()
+        .iter()
+        .filter_map(|t| match t {
+            Tile::Icon(i) => Some(i.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A list of the reply: a top-level list (the dock, a page), or a page of a folder in one.
+type ListPath = (usize, Option<(usize, usize)>);
+
+fn list_paths(v: &Value) -> Vec<ListPath> {
+    let mut out = Vec::new();
+    for (t, top) in v.as_array().into_iter().flatten().enumerate() {
+        out.push((t, None));
+        for (slot, item) in top.as_array().into_iter().flatten().enumerate() {
+            let lists = item
+                .as_dictionary()
+                .and_then(|d| d.get("iconLists"))
+                .and_then(Value::as_array);
+            for page in 0..lists.map_or(0, Vec::len) {
+                out.push((t, Some((slot, page))));
+            }
+        }
+    }
+    out
+}
+
+fn list_mut(v: &mut Value, (t, inner): ListPath) -> Option<&mut Vec<Value>> {
+    let top = v.as_array_mut()?.get_mut(t)?.as_array_mut()?;
+    match inner {
+        None => Some(top),
+        Some((slot, page)) => top
+            .get_mut(slot)?
+            .as_dictionary_mut()?
+            .get_mut("iconLists")?
+            .as_array_mut()?
+            .get_mut(page)?
+            .as_array_mut(),
+    }
+}
+
+fn items(v: &Value) -> Vec<(ListPath, usize)> {
+    let mut out = Vec::new();
+    for path in list_paths(v) {
+        let mut copy = v.clone();
+        let n = list_mut(&mut copy, path).map_or(0, |l| l.len());
+        out.extend((0..n).map(|i| (path, i)));
+    }
+    out
+}
+
+/// The phone after its own edits: the plist of `a` with `edits` applied.
+fn phone(v: &Value, edits: &[PhoneEdit]) -> RawReply {
+    let mut v = v.clone();
+    let mut fresh = 0;
+    for e in edits {
+        let paths = list_paths(&v);
+        let all = items(&v);
+        match e {
+            PhoneEdit::Remove { item } => {
+                if let Some((path, i)) = pick(&all, *item) {
+                    list_mut(&mut v, path).unwrap().remove(i);
+                }
+            }
+            PhoneEdit::RemoveInFolder { item } => {
+                let inside: Vec<(ListPath, usize)> =
+                    all.into_iter().filter(|(p, _)| p.1.is_some()).collect();
+                if let Some((path, i)) = pick(&inside, *item) {
+                    list_mut(&mut v, path).unwrap().remove(i);
+                }
+            }
+            PhoneEdit::Copy { item, cont, index } => {
+                if let (Some((path, i)), Some(to)) = (pick(&all, *item), pick(&paths, *cont)) {
+                    let it = list_mut(&mut v, path).unwrap()[i].clone();
+                    let is_folder = it
+                        .as_dictionary()
+                        .is_some_and(|d| d.contains_key("iconLists"));
+                    if !is_folder {
+                        let l = list_mut(&mut v, to).unwrap();
+                        l.insert((*index).min(l.len()), it);
+                    }
+                }
+            }
+            PhoneEdit::Library { app, cont, index } => {
+                if let Some(to) = pick(&paths, *cont) {
+                    let l = list_mut(&mut v, to).unwrap();
+                    let it = app_dict(&format!("com.example.lib{}", app % LIBRARY_APPS + 1));
+                    l.insert((*index).min(l.len()), it);
+                }
+            }
+            PhoneEdit::Fill { cont, count } => {
+                if let Some(to) = pick(&paths, *cont) {
+                    let l = list_mut(&mut v, to).unwrap();
+                    for _ in 0..*count {
+                        fresh += 1;
+                        l.push(app_dict(&format!("com.example.new{fresh}")));
+                    }
+                }
+            }
+            PhoneEdit::DropFolderPage { cont } => {
+                let inner: Vec<ListPath> = paths.into_iter().filter(|p| p.1.is_some()).collect();
+                if let Some((t, Some((slot, page)))) = pick(&inner, *cont) {
+                    let top = v.as_array_mut().unwrap()[t].as_array_mut().unwrap();
+                    let lists = top[slot]
+                        .as_dictionary_mut()
+                        .unwrap()
+                        .get_mut("iconLists")
+                        .unwrap()
+                        .as_array_mut()
+                        .unwrap();
+                    lists.remove(page);
+                }
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    v.to_writer_xml(&mut bytes).unwrap();
+    RawReply::parse(Bytes::from(bytes)).unwrap()
 }
 
 // ---- running edits -----------------------------------------------------------------------
@@ -145,6 +383,21 @@ fn run(s: &mut Session, library: &mut Vec<Icon>, ops: &[Op]) {
                 if let (Some(id), Some(c)) = (pick(&ids, *item), pick(&conts, *cont)) {
                     let _ = s.move_item(
                         &id,
+                        Place {
+                            container: c,
+                            index: *index,
+                        },
+                    );
+                }
+            }
+            Op::MoveFolder {
+                folder,
+                cont,
+                index,
+            } => {
+                if let (Some(f), Some(c)) = (pick(&fs, *folder), pick(&conts, *cont)) {
+                    let _ = s.move_item(
+                        &f.id(),
                         Place {
                             container: c,
                             index: *index,
@@ -362,6 +615,74 @@ fn whereabouts(l: &Layout) -> BTreeMap<ItemId, Where> {
     out
 }
 
+/// The place of each item: its container and its index there.
+fn places(l: &Layout) -> BTreeMap<ItemId, Place> {
+    let mut out = BTreeMap::new();
+    let at = |container, index: usize| Place {
+        container,
+        index: u8::try_from(index).unwrap(),
+    };
+    let folder = |f: &Folder, out: &mut BTreeMap<ItemId, Place>| {
+        for (page, p) in f.pages().iter().enumerate() {
+            let c = Container::Folder {
+                key: f.key(),
+                page: u8::try_from(page).unwrap(),
+            };
+            for (i, icon) in p.icons().enumerate() {
+                out.insert(icon.id().clone(), at(c, i));
+            }
+        }
+    };
+    for (i, t) in l.dock().iter().enumerate() {
+        out.insert(t.id(), at(Container::Dock, i));
+        if let DockTile::Folder(f) = t {
+            folder(f, &mut out);
+        }
+    }
+    for p in l.pages() {
+        for (i, t) in p.tiles().iter().enumerate() {
+            out.insert(t.id(), at(Container::Page(p.key()), i));
+            if let Tile::Folder(f) = t {
+                folder(f, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// How many items on screen were read with each display id, under any id.
+fn shown(l: &Layout) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    let mut add = |s: Option<&str>| {
+        if let Some(s) = s {
+            *out.entry(s.to_owned()).or_insert(0) += 1;
+        }
+    };
+    let icon = |i: &Icon| {
+        i.raw()
+            .get_str("displayIdentifier")
+            .or_else(|| i.raw().get_str("bundleIdentifier"))
+            .map(str::to_owned)
+    };
+    for t in l.dock() {
+        match t {
+            DockTile::Icon(i) => add(icon(i).as_deref()),
+            DockTile::Folder(f) => f.icons().for_each(|i| add(icon(i).as_deref())),
+        }
+    }
+    for p in l.pages() {
+        for t in p.tiles() {
+            match t {
+                Tile::Icon(i) => add(icon(i).as_deref()),
+                Tile::Folder(f) => f.icons().for_each(|i| add(icon(i).as_deref())),
+                Tile::Widget(w) => add(Some(w.display().as_str())),
+                Tile::Opaque(o) => add(o.raw().get_str("displayIdentifier")),
+            }
+        }
+    }
+    out
+}
+
 fn where_of(c: Container) -> Where {
     match c {
         Container::Dock => Where::Dock,
@@ -397,7 +718,7 @@ proptest! {
     fn replay_of_diff_rebuilds_the_target((dock, pages) in arb_state(), ops in arb_ops()) {
         let mut s = state(&dock, &pages);
         let a = s.layout().clone();
-        run(&mut s, &mut Vec::new(), &ops);
+        run(&mut s, &mut library_icons(), &ops);
         let b = s.layout().clone();
 
         prop_assert!(diff(&a, &a).is_empty());
@@ -446,18 +767,21 @@ proptest! {
     ) {
         let mut s = state(&dock, &pages);
         let a = s.layout().clone();
-        let mut library = Vec::new();
+        let mut library = library_icons();
         run(&mut s, &mut library, &ours);
         let b = s.layout().clone();
         // Back to `a`, then the other edits. Keys are never made twice in one session.
         while s.undo() {}
         prop_assert_eq!(s.layout(), &a);
-        let mut library_c = Vec::new();
+        let mut library_c = library_icons();
         run(&mut s, &mut library_c, &theirs);
         let c = s.layout().clone();
 
         let cs = diff(&a, &b);
-        let lib = lib_of(&[&a, &b, &c]);
+        let mut lib = lib_of(&[&a, &b, &c]);
+        for i in library_icons() {
+            lib.insert_icon(i);
+        }
         let r = replay(&c, &cs, &lib);
         if c.read_only().is_some() {
             prop_assert!(matches!(r, Err(EditError::ReadOnly(_))));
@@ -466,96 +790,250 @@ proptest! {
         let r = r.unwrap();
         let again = replay(&c, &cs, &lib).unwrap();
         prop_assert_eq!(&r, &again, "replay is deterministic");
+        check_changed_base(&c, &cs, &lib, &r)?;
+    }
 
-        let text = cs.describe(&Names::for_layouts(&c, &r.layout));
-        let names = Names::for_layouts(&c, &r.layout);
-
-        // Conflicts are changes of the list, once each, in the order of the list.
-        let mut at = 0;
-        for conflict in &r.conflicts {
-            let found = cs.changes()[at..].iter().position(|ch| *ch == conflict.change);
-            prop_assert!(found.is_some(), "{:?} is not a change of the list", conflict);
-            at += found.unwrap() + 1;
-            prop_assert!(!conflict.describe(&names).contains('\n'));
-        }
-        let conflicted = |ch: &Change| r.conflicts.iter().any(|x| x.change == *ch);
-
-        // Locked pages are never touched.
-        for p in c.pages() {
-            if p.lock().is_some() {
-                prop_assert!(
-                    r.layout.pages().iter().any(|q| Arc::ptr_eq(q, p)),
-                    "locked page {:?} changed\n{}", p.key(), text
-                );
-            }
+    /// The different-base case after a re-read: `c` is what the phone sends, with edits made on
+    /// the phone, and the draft's edits are replayed onto it.
+    #[test]
+    fn reread_keeping_edits_applies_what_applies(
+        (dock, pages) in arb_state(),
+        ours in arb_ops(),
+        theirs in arb_phone_edits(),
+    ) {
+        let (mut s, a_value) = (state(&dock, &pages), value(&dock, &pages));
+        let a = s.layout().clone();
+        let mut library = library_icons();
+        run(&mut s, &mut library, &ours);
+        let b = s.layout().clone();
+        let cs = diff(&a, &b);
+        let mut lib = lib_of(&[&a, &b]);
+        for i in library_icons() {
+            lib.insert_icon(i);
         }
 
-        let before = whereabouts(&c);
-        let after = whereabouts(&r.layout);
-
-        // Items no change names stay in their container (a folder page may shift).
-        let named: BTreeSet<&ItemId> = cs.iter().filter_map(|ch| match ch {
-            Change::Moved { item, .. } | Change::Reordered { item, .. }
-            | Change::ToLibrary { item, .. } | Change::FromLibrary { item, .. }
-            | Change::Removed { item, .. } | Change::Added { item, .. } => Some(item),
-            _ => None,
-        }).collect();
-        for (id, w) in &before {
-            if named.contains(id) {
-                continue;
+        let (_, conflicts) = s
+            .reread_keeping_edits(&phone(&a_value, &theirs), Arc::new(Grid::default()), &lib)
+            .unwrap();
+        let c = s.base().clone();
+        let r = match replay(&c, &cs, &lib) {
+            Ok(r) => r,
+            Err(e) => {
+                prop_assert!(matches!(e, EditError::ReadOnly(_)));
+                prop_assert_eq!(s.layout(), &c);
+                prop_assert_eq!(conflicts.len(), cs.len());
+                return Ok(());
             }
-            let moved_with_folder = matches!(id, ItemId::Folder(_));
-            if !moved_with_folder {
-                prop_assert_eq!(after.get(id), Some(w), "{:?} moved without a change\n{}", id, text);
-            }
-        }
+        };
+        prop_assert_eq!(&conflicts, &r.conflicts);
+        prop_assert_eq!(s.layout(), &r.layout);
+        check_changed_base(&c, &cs, &lib, &r)?;
+    }
+}
 
-        // An applied change has its effect.
-        for ch in cs.iter().filter(|ch| !conflicted(ch)) {
-            match ch {
-                Change::Moved { item, to, .. } | Change::FromLibrary { item, to }
-                | Change::Added { item, to } => {
-                    // A move into a folder page may land on another page when pages emptied.
-                    prop_assert_eq!(after.get(item), Some(&where_of(to.container)), "{:?}\n{}", ch, text);
-                }
-                Change::Reordered { item, within, .. } => {
-                    prop_assert_eq!(after.get(item), Some(&where_of(*within)), "{:?}\n{}", ch, text);
-                }
-                Change::ToLibrary { item, .. } | Change::Removed { item, .. } => {
-                    prop_assert!(!after.contains_key(item), "{:?}\n{}", ch, text);
-                }
-                Change::FolderRenamed { key, to, .. } => {
-                    if let Some(n) = folder_names(&r.layout).get(key) {
-                        prop_assert_eq!(n, to);
-                    }
-                }
-                Change::Pinned { item, page, cell } => {
-                    let p = r.layout.pages().iter().find(|p| p.key() == *page);
-                    prop_assert_eq!(p.and_then(|p| p.pins().get(item)), Some(*cell), "{:?}\n{}", ch, text);
-                }
-                Change::Unpinned { item, .. } => {
-                    for p in r.layout.pages() {
-                        prop_assert!(p.pins().get(item).is_none(), "{:?}\n{}", ch, text);
-                    }
-                }
-                _ => {}
-            }
-        }
+/// The checks of a replay on a base `c` that is not the layout the list came from.
+#[allow(clippy::too_many_lines)] // one check per paragraph
+fn check_changed_base(
+    c: &Layout,
+    cs: &ChangeSet,
+    lib: &Library,
+    r: &Replayed,
+) -> Result<(), TestCaseError> {
+    let text = format!(
+        "{}\nbase:\n{}result:\n{}conflicts: {:?}",
+        cs.describe(&Names::for_layouts(c, &r.layout)),
+        brief(c),
+        brief(&r.layout),
+        r.conflicts
+    );
+    let labels = Names::for_layouts(c, &r.layout);
 
-        // Nothing comes from nowhere: every item is in `c` or in the library.
-        for id in after.keys() {
+    // Conflicts are changes of the list, once each, in the order of the list.
+    let mut at = 0;
+    for conflict in &r.conflicts {
+        let found = cs.changes()[at..]
+            .iter()
+            .position(|ch| *ch == conflict.change);
+        prop_assert!(
+            found.is_some(),
+            "{:?} is not a change of the list",
+            conflict
+        );
+        at += found.unwrap() + 1;
+        prop_assert!(!conflict.describe(&labels).contains('\n'));
+    }
+    let conflicted = |ch: &Change| r.conflicts.iter().any(|x| x.change == *ch);
+
+    // Locked pages are never touched.
+    for p in c.pages() {
+        if p.lock().is_some() {
             prop_assert!(
-                before.contains_key(id)
-                    || matches!(id, ItemId::Folder(_))
-                    || lib.get(id).is_some(),
-                "{:?} appeared", id
+                r.layout.pages().iter().any(|q| Arc::ptr_eq(q, p)),
+                "locked page {:?} changed\n{}",
+                p.key(),
+                text
             );
         }
-        // A conflict has a reason that is not a limit unless the layout was nearly full.
-        for conflict in &r.conflicts {
-            if let ConflictReason::BreaksLimit(_) = conflict.reason {
-                prop_assert!(cs.iter().any(|ch| *ch == conflict.change));
-            }
+    }
+
+    let before = whereabouts(c);
+    let after = whereabouts(&r.layout);
+
+    // Items no change names stay in their container (a folder page may shift).
+    let named: BTreeSet<&ItemId> = cs
+        .iter()
+        .filter_map(|ch| match ch {
+            Change::Moved { item, .. }
+            | Change::Reordered { item, .. }
+            | Change::ToLibrary { item, .. }
+            | Change::FromLibrary { item, .. }
+            | Change::Removed { item, .. }
+            | Change::Added { item, .. } => Some(item),
+            _ => None,
+        })
+        .collect();
+    for (id, w) in &before {
+        if named.contains(id) {
+            continue;
+        }
+        let moved_with_folder = matches!(id, ItemId::Folder(_));
+        if !moved_with_folder {
+            prop_assert_eq!(
+                after.get(id),
+                Some(w),
+                "{:?} moved without a change\n{}",
+                id,
+                text
+            );
         }
     }
+
+    // An applied change has its effect.
+    for ch in cs.iter().filter(|ch| !conflicted(ch)) {
+        match ch {
+            Change::Moved { item, to, .. }
+            | Change::FromLibrary { item, to }
+            | Change::Added { item, to } => {
+                // A move into a folder page may land on another page when pages emptied.
+                prop_assert_eq!(
+                    after.get(item),
+                    Some(&where_of(to.container)),
+                    "{:?}\n{}",
+                    ch,
+                    text
+                );
+            }
+            Change::Reordered { item, within, .. } => {
+                prop_assert_eq!(
+                    after.get(item),
+                    Some(&where_of(*within)),
+                    "{:?}\n{}",
+                    ch,
+                    text
+                );
+            }
+            Change::ToLibrary { item, .. } | Change::Removed { item, .. } => {
+                prop_assert!(!after.contains_key(item), "{:?}\n{}", ch, text);
+            }
+            Change::FolderRenamed { key, to, .. } => {
+                if let Some(n) = folder_names(&r.layout).get(key) {
+                    prop_assert_eq!(n, to);
+                }
+            }
+            Change::Pinned { item, page, cell } => {
+                let p = r.layout.pages().iter().find(|p| p.key() == *page);
+                prop_assert_eq!(
+                    p.and_then(|p| p.pins().get(item)),
+                    Some(*cell),
+                    "{:?}\n{}",
+                    ch,
+                    text
+                );
+            }
+            Change::Unpinned { item, .. } => {
+                for p in r.layout.pages() {
+                    prop_assert!(p.pins().get(item).is_none(), "{:?}\n{}", ch, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Nothing comes from nowhere: every item is in `c` or in the library.
+    for id in after.keys() {
+        prop_assert!(
+            before.contains_key(id) || matches!(id, ItemId::Folder(_)) || lib.get(id).is_some(),
+            "{:?} appeared",
+            id
+        );
+    }
+    // A conflict has a reason that is not a limit unless the layout was nearly full.
+    for conflict in &r.conflicts {
+        if let ConflictReason::BreaksLimit(_) = conflict.reason {
+            prop_assert!(cs.iter().any(|ch| *ch == conflict.change));
+        }
+    }
+    // A conflict has a reason that is not a limit unless the layout was nearly full.
+    for conflict in &r.conflicts {
+        if let ConflictReason::BreaksLimit(_) = conflict.reason {
+            prop_assert!(cs.iter().any(|ch| *ch == conflict.change));
+        }
+    }
+
+    // An applied change puts its item no later than its slot, on the folder page it names.
+    let now = places(&r.layout);
+    for ch in cs.iter().filter(|ch| !conflicted(ch)) {
+        let (item, to) = match ch {
+            Change::Moved { item, to, .. }
+            | Change::FromLibrary { item, to }
+            | Change::Added { item, to } => (item, *to),
+            Change::Reordered {
+                item, within, to, ..
+            } => (
+                item,
+                Place {
+                    container: *within,
+                    index: *to,
+                },
+            ),
+            _ => continue,
+        };
+        let got = now.get(item).copied();
+        prop_assert!(got.is_some(), "{:?} is gone\n{}", ch, text);
+        let got = got.unwrap();
+        if matches!(to.container, Container::Folder { .. }) {
+            prop_assert_eq!(got.container, to.container, "{:?}\n{}", ch, text);
+        }
+        prop_assert!(got.index <= to.index, "{:?} is at {:?}\n{}", ch, got, text);
+    }
+
+    // Replay never puts an app on screen that is there already.
+    let (was, is) = (shown(c), shown(&r.layout));
+    for (id, n) in &is {
+        let allowed = was.get(id).copied().unwrap_or(1);
+        prop_assert!(
+            *n <= allowed,
+            "{} is on screen {} times, was {:?}\n{}",
+            id,
+            n,
+            was.get(id),
+            text
+        );
+    }
+
+    // A change dropped for a full dock or folder page does not fit with the changes that
+    // applied: the limit is the reason, not the order of the retries.
+    let applied: Vec<Change> = cs.iter().filter(|ch| !conflicted(ch)).cloned().collect();
+    for conflict in &r.conflicts {
+        if let ConflictReason::BreaksLimit(
+            LayoutError::DockOverCapacity { .. } | LayoutError::FolderPageOverCapacity { .. },
+        ) = conflict.reason
+        {
+            let mut with = applied.clone();
+            with.push(conflict.change.clone());
+            let again = replay(c, &ChangeSet::from_changes(with), lib).unwrap();
+            prop_assert!(!again.conflicts.is_empty(), "{:?} fits\n{}", conflict, text);
+        }
+    }
+    Ok(())
 }

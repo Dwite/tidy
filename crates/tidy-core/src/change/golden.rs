@@ -5,10 +5,12 @@
 
 #![allow(clippy::many_single_char_names)] // layouts a, b, c, d: the `diff` arguments
 
+use std::sync::Arc;
+
 use super::*;
 use crate::id::{DisplayId, KeyAlloc};
-use crate::item::Tile;
-use crate::layout::Layout;
+use crate::item::{DockTile, Tile};
+use crate::layout::{Layout, LayoutError};
 use crate::testkit::{app, apps_page, dock, folder, icon, id, layout, locked, page, wid};
 use crate::{PageLock, WidgetSize};
 
@@ -555,4 +557,231 @@ fn an_app_that_is_on_screen_already_is_not_added_twice() {
     // Without the library entry the app cannot come in.
     let (_, found) = conflicts(&gone, &draft, &gone, &Library::new());
     assert_eq!(found[0].reason, ConflictReason::NotInLibrary);
+}
+
+// ---- review of PR 9: placement, folders and limits on a changed base ----------------------
+
+fn ids(l: &Layout, page: usize) -> Vec<ItemId> {
+    l.pages()[page].tiles().iter().map(Tile::id).collect()
+}
+
+fn folder_pages(l: &Layout, key: FolderKey) -> Vec<Vec<ItemId>> {
+    let docked = l.dock().iter().filter_map(|t| match t {
+        DockTile::Folder(f) => Some(f),
+        DockTile::Icon(_) => None,
+    });
+    let paged = l.pages().iter().flat_map(|p| {
+        p.tiles().iter().filter_map(|t| match t {
+            Tile::Folder(f) => Some(f),
+            _ => None,
+        })
+    });
+    docked
+        .chain(paged)
+        .find(|f| f.key() == key)
+        .map(|f| {
+            f.pages()
+                .iter()
+                .map(|p| p.icons().map(|i| i.id().clone()).collect())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn an_app_on_screen_in_another_slot_goes_to_the_slot_the_draft_named() {
+    let mut k = KeyAlloc::new();
+    let a = layout(vec![], vec![apps_page(&mut k, 10, 2)]);
+    let p1 = Container::Page(page_key(&a, 0));
+    let draft = a.from_library(app(99), at(p1, 1)).unwrap();
+    // On the phone the app came back too, at the end of the page.
+    let phone = a.from_library(app(99), at(p1, 2)).unwrap();
+    let (out, found) = conflicts(&a, &draft, &phone, &Library::from_layout(&draft));
+    assert_eq!(found, vec![]);
+    assert_eq!(ids(&out, 0), [id(10), id(99), id(11)]);
+}
+
+#[test]
+fn moves_into_a_folder_page_that_is_gone_are_conflicts() {
+    let mut k = KeyAlloc::new();
+    let f = folder(&mut k, &[&[1], &[2], &[3]]);
+    let key = f.key();
+    let a = layout(
+        vec![],
+        vec![page(&mut k, vec![Tile::Folder(f), icon(20), icon(21)])],
+    );
+    let third = |index| at(Container::Folder { key, page: 2 }, index);
+    let draft = mv(&mv(&a, 20, third(1)), 21, third(2));
+    // On the phone the folder lost its second and third page.
+    let phone = a
+        .to_library(&id(2))
+        .unwrap()
+        .0
+        .to_library(&id(3))
+        .unwrap()
+        .0;
+    let (out, found) = conflicts(&a, &draft, &phone, &Library::new());
+    let reasons: Vec<_> = found.iter().map(|c| c.reason.clone()).collect();
+    let gone = ConflictReason::NoSuchFolderPage {
+        folder: key,
+        page: 2,
+    };
+    assert_eq!(reasons, vec![gone.clone(), gone]);
+    assert_eq!(out, phone);
+    assert_eq!(
+        found[0].describe(&Names::for_layouts(&a, &phone)),
+        "Not applied: Move \"com.example.app20\" from page 1, slot 2 to folder \"Folder\", \
+         page 3, slot 2: the folder has no page 3 now"
+    );
+    // With one page missing, both icons land on the new page after the last one: one page.
+    let phone = a.to_library(&id(3)).unwrap().0;
+    let (out, found) = conflicts(&a, &draft, &phone, &Library::new());
+    assert_eq!(found, vec![]);
+    assert_eq!(
+        folder_pages(&out, key),
+        vec![vec![id(1)], vec![id(2)], vec![id(20), id(21)]]
+    );
+}
+
+#[test]
+fn a_moved_folder_that_lost_its_icons_is_a_conflict() {
+    let mut k = KeyAlloc::new();
+    let f = folder(&mut k, &[&[1, 2]]);
+    let key = f.key();
+    let a = layout(
+        vec![DockTile::Folder(f), DockTile::Icon(app(3))],
+        vec![apps_page(&mut k, 10, 2)],
+    );
+    let p1 = Container::Page(page_key(&a, 0));
+    let draft = mv(&a, 1, at(p1, 0));
+    let draft = draft.move_item(&ItemId::Folder(key), at(p1, 1)).unwrap();
+    let renamed = draft.rename_folder(key, "Kept").unwrap();
+    // On the phone app 2 left the folder.
+    let phone = a.to_library(&id(2)).unwrap().0;
+    for (d, expected) in [(&draft, 1), (&renamed, 2)] {
+        let (out, found) = conflicts(&a, d, &phone, &Library::new());
+        let lost: Vec<_> = found
+            .iter()
+            .filter(|c| c.reason == ConflictReason::FolderEmptied)
+            .map(|c| c.change.clone())
+            .collect();
+        assert!(
+            lost.iter()
+                .any(|c| matches!(c, Change::Moved { item, .. } if *item == ItemId::Folder(key))),
+            "{found:?}"
+        );
+        assert_eq!(found.len(), expected, "{found:?}");
+        // App 1 moved as the draft says, and the empty folder is gone.
+        assert_eq!(ids(&out, 0), [id(1), id(10), id(11)]);
+        assert_eq!(folder_pages(&out, key), Vec::<Vec<ItemId>>::new());
+    }
+}
+
+#[test]
+fn a_full_folder_page_drops_only_the_arrival_on_it() {
+    let mut k = KeyAlloc::new();
+    let f = folder(&mut k, &[&[1, 2, 3, 4, 5, 6, 7, 8], &[9]]);
+    let key = f.key();
+    let a = layout(
+        vec![],
+        vec![page(
+            &mut k,
+            vec![Tile::Folder(f), icon(20), icon(21), icon(22)],
+        )],
+    );
+    let fp = |page, index| at(Container::Folder { key, page }, index);
+    let draft = mv(&mv(&a, 20, fp(0, 0)), 21, fp(1, 1));
+    // On the phone app 22 filled the first folder page.
+    let phone = mv(&a, 22, fp(0, 8));
+    let (out, found) = conflicts(&a, &draft, &phone, &Library::new());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(matches!(&found[0].change, Change::Moved { item, .. } if *item == id(20)));
+    assert!(matches!(
+        found[0].reason,
+        ConflictReason::BreaksLimit(LayoutError::FolderPageOverCapacity { .. })
+    ));
+    assert_eq!(folder_pages(&out, key)[1], vec![id(9), id(21)]);
+}
+
+#[test]
+fn a_pin_that_fits_stays_when_an_icon_does_not() {
+    let mut k = KeyAlloc::new();
+    let a = layout(
+        vec![],
+        vec![apps_page(&mut k, 10, 23), apps_page(&mut k, 40, 2)],
+    );
+    let p1 = Container::Page(page_key(&a, 0));
+    let cell = crate::id::Cell::new(5).unwrap();
+    let draft = mv(&a, 40, at(p1, 23)).pin(&id(10), cell).unwrap();
+    // On the phone page 1 got its 24th icon.
+    let phone = a.from_library(app(99), at(p1, 23)).unwrap();
+    let (out, found) = conflicts(&a, &draft, &phone, &Library::new());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(matches!(&found[0].change, Change::Moved { item, .. } if *item == id(40)));
+    assert_eq!(out.pages()[0].pins().get(&id(10)), Some(cell));
+    assert_eq!(out.pages()[0].tiles().len(), 24);
+}
+
+#[test]
+fn many_arrivals_into_a_full_page_drop_together() {
+    let mut k = KeyAlloc::new();
+    let a = layout(
+        vec![],
+        vec![
+            apps_page(&mut k, 100, 4),
+            apps_page(&mut k, 200, 20),
+            apps_page(&mut k, 300, 20),
+        ],
+    );
+    let p1 = Container::Page(page_key(&a, 0));
+    // The draft moves 20 icons onto page 1, 24 in all.
+    let mut draft = a.clone();
+    for n in 0..20 {
+        draft = mv(&draft, 200 + n, at(p1, 4));
+    }
+    // On the phone page 1 is full but for 2 cells.
+    let mut phone = a.clone();
+    for n in 0..18 {
+        phone = mv(&phone, 300 + n, at(p1, 0));
+    }
+    let (out, found) = conflicts(&a, &draft, &phone, &Library::new());
+    assert_eq!(found.len(), 18, "{found:?}");
+    assert!(
+        found
+            .iter()
+            .all(|c| matches!(c.reason, ConflictReason::BreaksLimit(_)))
+    );
+    assert_eq!(out.pages()[0].tiles().len(), 24);
+}
+
+#[test]
+fn diff_of_a_folder_with_the_most_pages_a_place_names_is_empty() {
+    let mut k = KeyAlloc::new();
+    let numbers: Vec<[u32; 1]> = (0..u32::try_from(crate::MAX_PLACES).unwrap())
+        .map(|n| [1000 + n])
+        .collect();
+    let pages: Vec<&[u32]> = numbers.iter().map(<[u32; 1]>::as_slice).collect();
+    let f = folder(&mut k, &pages);
+    let key = f.key();
+    let a = layout(
+        vec![DockTile::Folder(f.clone())],
+        vec![page(&mut k, vec![icon(1), icon(2)])],
+    );
+    // The same layout with pages that are not shared, so `diff` compares them.
+    let copy = |l: &Layout| {
+        Layout::new(
+            l.grid().clone(),
+            Arc::new(l.dock().to_vec()),
+            l.pages().iter().map(|p| Arc::new((**p).clone())).collect(),
+        )
+        .unwrap()
+    };
+    assert!(diff(&a, &copy(&a)).is_empty());
+    // An icon into the last folder page: one change, and replay puts it there.
+    let last = u8::MAX;
+    let b = mv(&a, 1, at(Container::Folder { key, page: last }, 1));
+    let cs = diff(&a, &copy(&b));
+    assert_eq!(cs.len(), 1, "{cs:?}");
+    assert_exact(&a, &b, &Library::new());
+    assert_eq!(folder_pages(&b, key).len(), crate::MAX_PLACES);
 }

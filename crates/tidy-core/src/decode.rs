@@ -20,7 +20,7 @@ use crate::item::{
     classify, icon_display_id, widget_display_id,
 };
 use crate::keys::{Score, unambiguous_matches};
-use crate::layout::{Grid, Layout, Page, PageLock, Pins, ReadOnly};
+use crate::layout::{Grid, Layout, MAX_PLACES, Page, PageLock, Pins, ReadOnly};
 use crate::nonempty::NonEmptyVec;
 use crate::place::place_page;
 use crate::raw::{RawDict, RawReply};
@@ -624,6 +624,8 @@ pub(crate) fn decode(
         dock.len() > usize::from(grid.dock_slots) || pages.len() > usize::from(grid.max_pages);
     let read_only = if top.unknown_top {
         Some(ReadOnly::UnknownTopLevel)
+    } else if too_large(&dock, &pages) {
+        Some(ReadOnly::TooLarge)
     } else if grid_mismatch {
         Some(ReadOnly::GridMismatch)
     } else if dock_model_break {
@@ -633,6 +635,23 @@ pub(crate) fn decode(
     };
 
     Ok((Layout::from_decoded(grid, dock, pages, read_only), notes))
+}
+
+/// Whether a container holds more entries, or a folder more pages, than a place can name.
+fn too_large(dock: &[DockTile], pages: &[Arc<Page>]) -> bool {
+    let folder =
+        |f: &Folder| f.pages().len() > MAX_PLACES || f.pages().iter().any(|p| p.len() > MAX_PLACES);
+    dock.len() > MAX_PLACES
+        || pages.len() > MAX_PLACES
+        || dock
+            .iter()
+            .any(|t| matches!(t, DockTile::Folder(f) if folder(f)))
+        || pages.iter().any(|p| {
+            p.tiles().len() > MAX_PLACES
+                || p.tiles()
+                    .iter()
+                    .any(|t| matches!(t, Tile::Folder(f) if folder(f)))
+        })
 }
 
 /// Give each draft page a lock and a key (G5), and reuse unchanged pages from `prev`.
@@ -720,6 +739,37 @@ mod tests {
             &mut KeyAlloc::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_folder_with_more_pages_than_a_place_can_name_is_view_only() {
+        let folder = |pages: usize| {
+            use std::fmt::Write as _;
+            let mut lists = String::new();
+            for n in 0..pages {
+                let _ = write!(
+                    lists,
+                    "<array><dict><key>bundleIdentifier</key><string>com.example.app{n}</string>\
+                     <key>displayIdentifier</key><string>com.example.app{n}</string></dict></array>"
+                );
+            }
+            format!(
+                "<array><array/><array><dict><key>displayName</key><string>F</string>\
+                 <key>listType</key><string>folder</string>\
+                 <key>iconLists</key><array>{lists}</array></dict></array></array>"
+            )
+        };
+        let pages_of = |l: &Layout| match &l.pages()[0].tiles()[0] {
+            Tile::Folder(f) => f.pages().len(),
+            other => panic!("{other:?}"),
+        };
+        let (at, _) = run(&folder(MAX_PLACES));
+        assert_eq!(at.read_only(), None);
+        assert_eq!(pages_of(&at), MAX_PLACES);
+        // One page more: shown in full, never written (G3).
+        let (over, _) = run(&folder(MAX_PLACES + 1));
+        assert_eq!(over.read_only(), Some(&ReadOnly::TooLarge));
+        assert_eq!(pages_of(&over), MAX_PLACES + 1);
     }
 
     #[test]

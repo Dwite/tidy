@@ -60,7 +60,10 @@ impl Session {
         reply: &RawReply,
         grid: Arc<Grid>,
     ) -> Result<Vec<DecodeNote>, DecodeError> {
-        let (layout, notes) = decode(reply, grid, Some(&self.base), &mut self.keys)?;
+        let base = &self.base;
+        let (layout, notes) = self
+            .keys
+            .attempt(|keys| decode(reply, grid, Some(base), keys))?;
         self.set_base(layout);
         Ok(notes)
     }
@@ -122,7 +125,10 @@ impl Session {
         reply: &RawReply,
         grid: Arc<Grid>,
     ) -> Result<Vec<DecodeNote>, DecodeError> {
-        let (layout, notes) = decode(reply, grid, Some(self.history.layout()), &mut self.keys)?;
+        let draft = self.history.layout();
+        let (layout, notes) = self
+            .keys
+            .attempt(|keys| decode(reply, grid, Some(draft), keys))?;
         self.set_base(layout);
         Ok(notes)
     }
@@ -170,7 +176,7 @@ impl Session {
     pub fn move_to_new_page(&mut self, item: &ItemId, index: u8) -> Result<&Layout, EditError> {
         let keys = &mut self.keys;
         self.history
-            .apply(|l| l.move_to_new_page(item, index, keys))
+            .apply(|l| keys.attempt(|k| l.move_to_new_page(item, index, k)))
     }
 
     /// Returns the removed icon, as data for the caller.
@@ -189,7 +195,7 @@ impl Session {
     ) -> Result<&Layout, EditError> {
         let keys = &mut self.keys;
         self.history
-            .apply(|l| l.from_library_to_new_page(icon, index, keys))
+            .apply(|l| keys.attempt(|k| l.from_library_to_new_page(icon, index, k)))
     }
 
     pub fn create_folder(
@@ -200,7 +206,7 @@ impl Session {
     ) -> Result<&Layout, EditError> {
         let keys = &mut self.keys;
         self.history
-            .apply(|l| l.create_folder(dragged, onto, name, keys))
+            .apply(|l| keys.attempt(|k| l.create_folder(dragged, onto, name, k)))
     }
 
     pub fn rename_folder(&mut self, key: FolderKey, name: &str) -> Result<&Layout, EditError> {
@@ -306,6 +312,9 @@ mod tests {
         );
         assert_eq!(s.layout().pages().len(), 1);
         assert_eq!(s.base().pages().len(), 1);
+        // The failed read handed out no key: the last one is still there for an edit.
+        s.move_to_new_page(&id(2), 1).unwrap();
+        assert_eq!(s.layout().pages()[1].key().get(), u32::MAX);
     }
 
     #[test]
@@ -449,6 +458,53 @@ mod tests {
         // `to_library(3)` then `from_library(3)` leaves app 3 on screen, moved to the front.
         assert_eq!(conflicts, vec![]);
         assert_eq!(tile_ids(s.layout(), 0), [id(3), id(1)]);
+    }
+
+    /// Items on screen that were read with display id `n`, under any id.
+    fn copies_of(l: &crate::layout::Layout, n: u32) -> usize {
+        let want = name(n);
+        l.pages()
+            .iter()
+            .flat_map(|p| p.tiles())
+            .filter(|t| matches!(t, crate::item::Tile::Icon(i) if i.raw().get_str("displayIdentifier") == Some(want.as_str())))
+            .count()
+    }
+
+    #[test]
+    fn an_app_the_phone_shows_twice_is_not_brought_in_or_sent_away() {
+        let mut s = read(&[&[1, 2], &[4]]);
+        let p1 = s.layout().pages()[0].key();
+        let icon = crate::testkit::app(3);
+        s.from_library(
+            icon.clone(),
+            Place {
+                container: crate::edit::Container::Page(p1),
+                index: 1,
+            },
+        )
+        .unwrap();
+        s.to_library(&id(4)).unwrap();
+        let mut lib = Library::new();
+        lib.insert_icon(icon);
+        // The phone shows app 3 twice and app 4 twice. Decode gives each copy an anonymous id.
+        let (_, conflicts) = s
+            .reread_keeping_edits(
+                &reply(&[&[1, 2, 3, 3], &[4, 4]]),
+                Arc::new(Grid::default()),
+                &lib,
+            )
+            .unwrap();
+        let reasons: Vec<_> = conflicts.iter().map(|c| c.reason.clone()).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ConflictReason::Duplicated { copies: 2 },
+                ConflictReason::Duplicated { copies: 2 }
+            ]
+        );
+        assert_eq!(copies_of(s.layout(), 3), 2);
+        assert_eq!(copies_of(s.layout(), 4), 2);
+        assert_eq!(s.layout(), s.base());
     }
 
     #[test]

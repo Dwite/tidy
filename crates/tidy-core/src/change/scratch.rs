@@ -7,9 +7,10 @@ use std::sync::Arc;
 use super::small;
 use crate::edit::{Container, Place};
 use crate::id::{FolderKey, ItemId, PageKey};
-use crate::item::{Folder, FolderName, FolderPage, Icon, Tile};
-use crate::layout::{Layout, Page, Pins};
+use crate::item::{Folder, FolderName, FolderPage, Icon, Shape, Tile};
+use crate::layout::{Grid, Layout, Page, Pins};
 use crate::nonempty::NonEmptyVec;
+use crate::place::{PlaceError, place_by};
 use crate::raw::RawDict;
 
 /// A folder while it is edited. Unlike [`Folder`] it may have no icons on a page, or no page at
@@ -102,6 +103,20 @@ impl Slot {
         }
     }
 
+    pub(super) fn folder(&self) -> Option<&SFolder> {
+        match self {
+            Slot::Folder(f) => Some(f),
+            Slot::Tile(_) => None,
+        }
+    }
+
+    pub(super) fn shape(&self) -> Option<Shape> {
+        match self {
+            Slot::Tile(t) => t.shape(),
+            Slot::Folder(_) => Some(Shape::S1x1),
+        }
+    }
+
     /// The tile, or `None` for a folder that holds no icon.
     pub(super) fn into_tile(self) -> Option<Tile> {
         match self {
@@ -151,6 +166,36 @@ impl SPage {
     pub(super) fn locked(&self) -> bool {
         self.arc.lock().is_some()
     }
+
+    /// Whether the slots for which `keep` holds place on the grid with the page's pins.
+    pub(super) fn fits(&self, grid: &Grid, keep: impl Fn(usize) -> bool) -> Result<(), PlaceError> {
+        let kept: Vec<usize> = (0..self.slots.len()).filter(|&i| keep(i)).collect();
+        place_by(
+            grid,
+            kept.len(),
+            |i| self.slots[kept[i]].shape(),
+            |id| kept.iter().position(|&j| self.slots[j].id() == *id),
+            &self.pins,
+        )
+        .map(|_| ())
+    }
+}
+
+/// The display id an item was read with, before decode made a repeated one anonymous.
+fn shown_id(t: &Tile) -> Option<&str> {
+    match t {
+        Tile::Icon(i) => shown_icon_id(i),
+        Tile::Widget(w) => Some(w.display().as_str()),
+        Tile::Opaque(o) => o.raw().get_str("displayIdentifier"),
+        Tile::Folder(_) => None,
+    }
+}
+
+/// As `icon_display_id`: `displayIdentifier`, else `bundleIdentifier`.
+fn shown_icon_id(i: &Icon) -> Option<&str> {
+    i.raw()
+        .get_str("displayIdentifier")
+        .or_else(|| i.raw().get_str("bundleIdentifier"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -250,6 +295,46 @@ impl Scratch {
             }
         }
         None
+    }
+
+    /// The items on screen under another id that were read with the display id of `item`: the
+    /// copies of an app that a read shows more than once, each with an anonymous id. Empty for
+    /// an id that is not a display id.
+    pub(super) fn copies(&self, item: &ItemId) -> Vec<Loc> {
+        let ItemId::Display(d) = item else {
+            return Vec::new();
+        };
+        let d = d.as_str();
+        let mut out = Vec::new();
+        let tops = std::iter::once(Top::Dock).chain((0..self.pages.len()).map(Top::Page));
+        for top in tops {
+            for (i, s) in self.slots(top).iter().enumerate() {
+                match s {
+                    Slot::Tile(t) if t.id() != *item && shown_id(t) == Some(d) => {
+                        out.push(match top {
+                            Top::Dock => Loc::Dock(i),
+                            Top::Page(page) => Loc::Tile { page, idx: i },
+                        });
+                    }
+                    Slot::Folder(f) => {
+                        for (page, icons) in f.pages.iter().enumerate() {
+                            for (idx, icon) in icons.iter().enumerate() {
+                                if icon.id != *item && shown_icon_id(icon) == Some(d) {
+                                    out.push(Loc::InFolder {
+                                        top,
+                                        folder: i,
+                                        page,
+                                        idx,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Slot::Tile(_) => {}
+                }
+            }
+        }
+        out
     }
 
     pub(super) fn find_folder(&self, key: FolderKey) -> Option<(Top, usize)> {
@@ -357,8 +442,10 @@ impl Scratch {
         }
     }
 
-    /// Put `slot` at `to`. An index past the end goes to the end. `Err` gives the slot back when
-    /// the target is gone or cannot hold it.
+    /// Put `slot` at `to`. An index past the end goes to the end. A folder page is never made
+    /// up: an icon goes to a page that exists, or to a new page right after the last one, and
+    /// the second icon for that page finds it there. `Err` gives the slot back when the target
+    /// is gone, cannot hold it, or is a folder page further on.
     pub(super) fn insert(&mut self, slot: Slot, to: Place) -> Result<(), Slot> {
         let index = usize::from(to.index);
         match to.container {
@@ -386,7 +473,10 @@ impl Scratch {
                 let Some(f) = self.folder_mut(top, fi) else {
                     return Err(Slot::Tile(Tile::Icon(icon)));
                 };
-                let at = usize::from(page).min(f.pages.len());
+                let at = usize::from(page);
+                if at > f.pages.len() {
+                    return Err(Slot::Tile(Tile::Icon(icon)));
+                }
                 if at == f.pages.len() {
                     f.pages.push(vec![icon]);
                 } else {

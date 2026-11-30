@@ -40,7 +40,9 @@ pub use item::{
     DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Shape, Tile, Widget,
     WidgetBody, WidgetSize,
 };
-pub use layout::{Grid, GridSource, Layout, LayoutError, Page, PageLock, Pins, ReadOnly};
+pub use layout::{
+    Grid, GridSource, Layout, LayoutError, MAX_PLACES, Page, PageLock, Pins, ReadOnly,
+};
 pub use nonempty::NonEmptyVec;
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{DecodeLimits, RawDict, RawError, RawReply};

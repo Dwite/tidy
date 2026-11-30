@@ -169,34 +169,130 @@ fn name_text(n: &FolderName) -> String {
 }
 
 /// Characters that are never shown as they are: control characters, line and paragraph
-/// separators, zero-width and bidirectional controls, soft hyphen, tag characters.
+/// separators, and every default-ignorable code point (zero-width and bidirectional controls,
+/// joiners, variation selectors, fillers, tag characters, ...), plus the other format
+/// characters. Each can hide text or change how the text around it reads.
 fn is_hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             u32::from(c),
+            // Default_Ignorable_Code_Point (Unicode 16).
             0x00AD
+                | 0x034F
                 | 0x061C
-                | 0x180E
+                | 0x115F..=0x1160
+                | 0x17B4..=0x17B5
+                | 0x180B..=0x180F
                 | 0x200B..=0x200F
-                | 0x2028..=0x202E
-                | 0x2060..=0x2064
-                | 0x2066..=0x206F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0x3164
+                | 0xFE00..=0xFE0F
                 | 0xFEFF
+                | 0xFFA0
+                | 0xFFF0..=0xFFF8
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0000..=0xE0FFF
+                // Line and paragraph separators, interlinear annotation.
+                | 0x2028..=0x2029
                 | 0xFFF9..=0xFFFB
-                | 0xE0000..=0xE007F
+                // Other format characters.
+                | 0x0600..=0x0605
+                | 0x06DD
+                | 0x070F
+                | 0x0890..=0x0891
+                | 0x08E2
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1345F
         )
+}
+
+/// A character that belongs to the character before it: a combining mark, a joiner, a
+/// variation selector, an emoji modifier, a tag, a Hangul vowel or final consonant.
+fn extends(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981..=0x0983
+            | 0x09BC..=0x09D7
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x1160..=0x11FF
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200C..=0x200D
+            | 0x20D0..=0x20FF
+            | 0x302A..=0x302F
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    matches!(u32::from(c), 0x1F1E6..=0x1F1FF)
+}
+
+/// The start of `s` to keep when it has more than [`MAX_LABEL_CHARS`] characters, or `None`
+/// when it fits. The cut falls where a character as a reader sees it ends: a mark, a joiner and
+/// what it joins, a modifier or the second half of a flag stays with the character before it.
+/// Only one such character that is longer than the limit by itself is cut inside, and then
+/// between two code points.
+fn cut(s: &str) -> Option<&str> {
+    let mut boundary = 0;
+    let mut prev = None;
+    let mut flags = 0usize;
+    for (n, (i, c)) in s.char_indices().enumerate() {
+        let joins = i > 0
+            && (extends(c)
+                || prev == Some('\u{200D}')
+                || (is_regional_indicator(c) && flags % 2 == 1));
+        if !joins {
+            boundary = i;
+        }
+        if n == MAX_LABEL_CHARS {
+            return Some(&s[..if boundary > 0 { boundary } else { i }]);
+        }
+        flags = if is_regional_indicator(c) {
+            flags + 1
+        } else {
+            0
+        };
+        prev = Some(c);
+    }
+    None
 }
 
 /// `s` in double quotes, cut to [`MAX_LABEL_CHARS`], with `\`, `"`, line breaks, tabs and hidden
 /// characters escaped. The result is one line that holds exactly one quoted string.
 pub(crate) fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(MAX_LABEL_CHARS) + 2);
+    let kept = cut(s);
+    let mut out = String::with_capacity(s.len().min(MAX_LABEL_CHARS * 4) + 5);
     out.push('"');
-    for (n, c) in s.chars().enumerate() {
-        if n == MAX_LABEL_CHARS {
-            out.push_str("...");
-            break;
-        }
+    for c in kept.unwrap_or(s).chars() {
         match c {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
@@ -208,6 +304,9 @@ pub(crate) fn quote(s: &str) -> String {
             }
             c => out.push(c),
         }
+    }
+    if kept.is_some() {
+        out.push_str("...");
     }
     out.push('"');
     out
@@ -324,11 +423,17 @@ impl ConflictReason {
                     names.container_in(*at, true)
                 )
             }
+            ConflictReason::Duplicated { copies } => {
+                format!("the phone shows the item {copies} times now")
+            }
             ConflictReason::NotInLibrary => "the item is not in the library".to_owned(),
             ConflictReason::NotAnApp => "the item is not an app".to_owned(),
             ConflictReason::NotRemovable => "a folder cannot be removed".to_owned(),
             ConflictReason::NoSuchPage(k) => format!("{} does not exist now", names.page(*k, true)),
             ConflictReason::NoSuchFolder(k) => format!("folder #{} does not exist now", k.get()),
+            ConflictReason::NoSuchFolderPage { page, .. } => {
+                format!("the folder has no page {} now", u32::from(*page) + 1)
+            }
             ConflictReason::Locked(k) => format!("{} is locked", names.page(*k, true)),
             ConflictReason::CannotHold(_) => "the target cannot hold the item".to_owned(),
             ConflictReason::NameChanged { now } => {
@@ -340,6 +445,7 @@ impl ConflictReason {
             ConflictReason::NotPinnable => "the item cannot be pinned".to_owned(),
             ConflictReason::FolderNotEmpty => "the folder still holds icons".to_owned(),
             ConflictReason::FolderStaysEmpty => "no icon was put in the folder".to_owned(),
+            ConflictReason::FolderEmptied => "no icon is left in the folder".to_owned(),
             ConflictReason::BreaksLimit(_) => "the target is full".to_owned(),
             ConflictReason::BaseRefused(_) => "the layout is view-only".to_owned(),
         }
@@ -376,6 +482,46 @@ mod tests {
         assert_eq!(q, format!("\"{}...\"", "x".repeat(MAX_LABEL_CHARS)));
         let exact = "y".repeat(MAX_LABEL_CHARS);
         assert_eq!(quote(&exact), format!("\"{exact}\""));
+    }
+
+    #[test]
+    fn quote_hides_default_ignorable_characters() {
+        // Combining grapheme joiner, variation selector 16, word joiner, invisible separator,
+        // Hangul filler, a tag character, Mongolian free variation selector, Arabic number sign.
+        let q = quote("a\u{34f}b\u{fe0f}c\u{2060}d\u{2063}e\u{3164}f\u{e0041}g\u{180b}h\u{600}i");
+        assert_eq!(
+            q,
+            r#""a\u{34f}b\u{fe0f}c\u{2060}d\u{2063}e\u{3164}f\u{e0041}g\u{180b}h\u{600}i""#
+        );
+        assert!(q.is_ascii());
+    }
+
+    #[test]
+    fn the_cut_keeps_a_character_whole() {
+        let base = "x".repeat(MAX_LABEL_CHARS - 1);
+        // "e" and a combining acute accent: the accent would be the 65th code point.
+        let q = quote(&format!("{base}e\u{301}tail"));
+        assert_eq!(q, format!("\"{base}...\""));
+        // A flag is two regional indicators. The second would be the 65th code point.
+        let q = quote(&format!("{base}\u{1f1fa}\u{1f1e6}tail"));
+        assert_eq!(q, format!("\"{base}...\""));
+        // A family emoji joined by zero-width joiners stays out as a whole.
+        let q = quote(&format!(
+            "{}\u{1f468}\u{200d}\u{1f469}tail",
+            "x".repeat(MAX_LABEL_CHARS - 2)
+        ));
+        assert_eq!(q, format!("\"{}...\"", "x".repeat(MAX_LABEL_CHARS - 2)));
+        // A character that fits whole is kept.
+        let q = quote(&format!("{}e\u{301}tail", "x".repeat(MAX_LABEL_CHARS - 2)));
+        assert_eq!(
+            q,
+            format!("\"{}e\u{301}...\"", "x".repeat(MAX_LABEL_CHARS - 2))
+        );
+        // One character longer than the limit is cut between code points.
+        let zalgo = format!("e{}", "\u{301}".repeat(200));
+        let q = quote(&zalgo);
+        assert_eq!(q.chars().count(), MAX_LABEL_CHARS + 5);
+        assert!(q.ends_with("...\""));
     }
 
     #[test]

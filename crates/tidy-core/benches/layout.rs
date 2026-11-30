@@ -1,5 +1,5 @@
 //! Benches for PR 2 and PR 4: `place_page`, one edit, `diff` and `replay` on a 15-page layout
-//! (O§12 rows 4 and 5).
+//! (O§12 rows 4 and 5), and `replay` of many moves that a changed base blocks.
 //!
 //! No target numbers. Run `cargo bench -p tidy-core` to measure on the current machine.
 //! States are synthetic and come from `tests/common/synth.rs`.
@@ -14,6 +14,58 @@ use synth::{Shape, state};
 use tidy_core::{
     Cell, Container, Grid, ItemId, Layout, Library, Pins, Place, Tile, diff, place_page, replay,
 };
+
+/// 15 pages of 20 folders with 3 icons each: 300 folders, and 4 free cells on every page.
+fn folder_pages() -> Layout {
+    let pages: Vec<Vec<Shape>> = (0..15)
+        .map(|_| (0..20).map(|_| Shape::Folder(vec![3])).collect())
+        .collect();
+    let layout = state(&[], &pages).layout().clone();
+    assert!(layout.read_only().is_none());
+    layout
+}
+
+/// The first icon of folder `f` on page `p`.
+fn folder_icon(l: &Layout, p: usize, f: usize) -> ItemId {
+    match &l.pages()[p].tiles()[f] {
+        Tile::Folder(folder) => folder.icons().next().expect("a folder icon").id().clone(),
+        other => panic!("expected a folder, got {other:?}"),
+    }
+}
+
+/// A draft that renames every folder and moves `n` folder icons onto the free cells of the
+/// first pages, and a phone on which other folder icons took those cells first. Every move of
+/// the draft is blocked; the renames apply.
+fn blocked(base: &Layout, n: usize) -> (Layout, Layout) {
+    let (mut draft, mut phone) = (base.clone(), base.clone());
+    for p in base.pages() {
+        for t in p.tiles() {
+            if let Tile::Folder(f) = t {
+                draft = draft
+                    .rename_folder(f.key(), "Renamed")
+                    .expect("the rename applies");
+            }
+        }
+    }
+    for p in 0..n.div_ceil(4) {
+        let page = Container::Page(base.pages()[p].key());
+        for i in 0..4 {
+            let to = Place {
+                container: page,
+                index: u8::try_from(20 + i).unwrap(),
+            };
+            phone = phone
+                .move_item(&folder_icon(base, p, 4 + i), to)
+                .expect("the phone move fits");
+            if p * 4 + i < n {
+                draft = draft
+                    .move_item(&folder_icon(base, p, i), to)
+                    .expect("the draft move fits");
+            }
+        }
+    }
+    (draft, phone)
+}
 
 /// A page with pins and mixed widgets: the worst case for first-fit. 18 of 24 cells.
 fn mixed_page() -> (Vec<Tile>, Pins) {
@@ -162,5 +214,19 @@ fn bench_diff(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench, bench_diff);
+fn bench_blocked(c: &mut Criterion) {
+    let base = folder_pages();
+    let lib = Library::from_layout(&base);
+    for n in [15, 30, 60] {
+        let (draft, phone) = blocked(&base, n);
+        let cs = diff(&base, &draft);
+        let r = replay(&phone, &cs, &lib).expect("the phone is editable");
+        assert_eq!(r.conflicts.len(), n);
+        c.bench_function(&format!("replay/{n}_blocked_moves_300_folders"), |b| {
+            b.iter(|| replay(black_box(&phone), black_box(&cs), black_box(&lib)));
+        });
+    }
+}
+
+criterion_group!(benches, bench, bench_diff, bench_blocked);
 criterion_main!(benches);

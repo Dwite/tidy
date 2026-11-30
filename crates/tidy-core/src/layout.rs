@@ -9,9 +9,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
-use crate::item::{DockTile, Folder, Tile};
+use crate::item::{DockTile, Folder, FolderPage, Tile};
 use crate::place::{PlaceError, place_page};
 use crate::raw::RawDict;
+
+/// The most entries one container holds, and the most pages one folder has, that a
+/// [`Place`](crate::Place) can name: its index and a folder page are `u8`. A larger layout is
+/// view-only ([`ReadOnly::TooLarge`]), and [`Layout::new`] refuses one. Nothing is cut to fit.
+pub const MAX_PLACES: usize = 256;
 
 /// Where the grid numbers came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -170,6 +175,9 @@ pub enum ReadOnly {
     GridMismatch,
     /// The dock holds an item the dock types cannot hold, such as a widget.
     DockDoesNotFitModel,
+    /// A container holds more entries, or a folder more pages, than a place can name
+    /// ([`MAX_PLACES`]). Tidy shows such a shape and never writes it (G3).
+    TooLarge,
 }
 
 /// A layout breaks a limit. See [`Layout::new`].
@@ -202,6 +210,9 @@ pub enum LayoutError {
         found: usize,
         max: u8,
     },
+    /// A folder has more pages, or a locked page more tiles, than a place can name.
+    #[error("{found} entries in one container, a place can name {MAX_PLACES}")]
+    TooManyEntries { found: usize },
 }
 
 /// The Home Screen. Fields are private.
@@ -223,6 +234,8 @@ impl Layout {
     /// - the dock has at most `dock_slots` items, the layout at most `max_pages` pages (P15, P16);
     /// - page keys and item ids are unique, over the dock, pages and folders;
     /// - every folder has a page, and no folder page is over `folder_page_slots`;
+    /// - no folder has more than [`MAX_PLACES`] pages, and no locked page or locked folder page
+    ///   more than [`MAX_PLACES`] entries: a place could not name them;
     /// - every page places in 2-D with its pins ([`place_page`], P16);
     /// - every pin is on a pinnable tile of its page.
     ///
@@ -333,6 +346,11 @@ fn check_folder(
     for icon in f.icons() {
         claim(ids, icon.id.clone())?;
     }
+    let widest = f.pages.iter().map(FolderPage::len).max().unwrap_or(0);
+    let found = f.pages.len().max(widest);
+    if found > MAX_PLACES {
+        return Err(LayoutError::TooManyEntries { found });
+    }
     if let Some(g) = limits {
         if f.pages.is_empty() {
             return Err(LayoutError::EmptyFolder(f.key));
@@ -360,6 +378,11 @@ fn check_dock_tile(t: &DockTile, g: &Grid, ids: &mut HashSet<ItemId>) -> Result<
 }
 
 fn check_page(p: &Page, g: &Grid, ids: &mut HashSet<ItemId>) -> Result<(), LayoutError> {
+    if p.tiles.len() > MAX_PLACES {
+        return Err(LayoutError::TooManyEntries {
+            found: p.tiles.len(),
+        });
+    }
     let limits = p.lock.is_none().then_some(g);
     for t in &p.tiles {
         match t {
@@ -436,6 +459,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(l.pages().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_with_more_pages_than_a_place_can_name_is_refused() {
+        let mut k = KeyAlloc::new();
+        let numbers: Vec<[u32; 1]> = (0..=u32::try_from(MAX_PLACES).unwrap())
+            .map(|n| [n])
+            .collect();
+        let pages: Vec<&[u32]> = numbers.iter().map(<[u32; 1]>::as_slice).collect();
+        let at = folder(&mut k, &pages[..MAX_PLACES]);
+        let p = page(&mut k, vec![Tile::Folder(at)]);
+        assert!(new(vec![], vec![p]).is_ok());
+        let over = folder(&mut k, &pages);
+        let p = page(&mut k, vec![Tile::Folder(over.clone())]);
+        assert_eq!(
+            new(vec![], vec![p]),
+            Err(LayoutError::TooManyEntries {
+                found: MAX_PLACES + 1
+            })
+        );
+        assert_eq!(
+            new(vec![DockTile::Folder(over)], vec![]),
+            Err(LayoutError::TooManyEntries {
+                found: MAX_PLACES + 1
+            })
+        );
     }
 
     #[test]

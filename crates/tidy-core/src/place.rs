@@ -144,6 +144,24 @@ pub enum PlaceError {
 ///    or name an item not on the page are an error.
 /// 2. Every other tile, in order, goes to the lowest cell where its whole footprint is free.
 pub fn place_page(grid: &Grid, tiles: &[Tile], pins: &Pins) -> Result<Vec<Cell>, PlaceError> {
+    place_by(
+        grid,
+        tiles.len(),
+        |i| tiles[i].shape(),
+        |id| tiles.iter().position(|t| t.id() == *id),
+        pins,
+    )
+}
+
+/// [`place_page`] for `n` entries that are not a tile list: `shape` gives the footprint of
+/// entry `i`, and `find` the entry an id names.
+pub(crate) fn place_by(
+    grid: &Grid,
+    n: usize,
+    shape: impl Fn(usize) -> Option<Shape>,
+    find: impl Fn(&ItemId) -> Option<usize>,
+    pins: &Pins,
+) -> Result<Vec<Cell>, PlaceError> {
     let fp = table_for(grid);
     let total = fp.cells();
     if total == 0 {
@@ -152,18 +170,15 @@ pub fn place_page(grid: &Grid, tiles: &[Tile], pins: &Pins) -> Result<Vec<Cell>,
             rows: grid.rows,
         });
     }
-    let mut placed: Vec<Option<Cell>> = vec![None; tiles.len()];
-    let mut shapes = Vec::with_capacity(tiles.len());
-    for (tile, t) in tiles.iter().enumerate() {
-        shapes.push(t.shape().ok_or(PlaceError::UnknownFootprint { tile })?);
+    let mut placed: Vec<Option<Cell>> = vec![None; n];
+    let mut shapes = Vec::with_capacity(n);
+    for tile in 0..n {
+        shapes.push(shape(tile).ok_or(PlaceError::UnknownFootprint { tile })?);
     }
 
     let mut occupied = 0u32;
     for (id, cell) in pins.iter() {
-        let i = tiles
-            .iter()
-            .position(|t| t.id() == *id)
-            .ok_or_else(|| PlaceError::PinNotOnPage(id.clone()))?;
+        let i = find(id).ok_or_else(|| PlaceError::PinNotOnPage(id.clone()))?;
         if placed[i].is_some() {
             return Err(PlaceError::PinDuplicate(id.clone()));
         }
@@ -177,7 +192,7 @@ pub fn place_page(grid: &Grid, tiles: &[Tile], pins: &Pins) -> Result<Vec<Cell>,
         placed[i] = Some(*cell);
     }
 
-    for tile in 0..tiles.len() {
+    for tile in 0..n {
         if placed[tile].is_some() {
             continue;
         }

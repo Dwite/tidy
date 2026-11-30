@@ -196,6 +196,22 @@ impl KeyAlloc {
     pub(crate) fn page(&mut self) -> Result<PageKey, KeysExhausted> {
         take(&mut self.next_page, KeyKind::Page).map(PageKey)
     }
+
+    /// Run `f` on a copy of the allocator, and keep the copy only when `f` succeeds. A read or
+    /// an edit that fails then hands out no key: its keys are in no layout, and the next
+    /// request gets them.
+    pub(crate) fn attempt<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut KeyAlloc) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut copy = KeyAlloc {
+            next_folder: self.next_folder,
+            next_page: self.next_page,
+        };
+        let out = f(&mut copy)?;
+        *self = copy;
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -227,6 +243,21 @@ mod tests {
         assert_eq!(a.folder(), Err(KeysExhausted(KeyKind::Folder)));
         assert_eq!(a.page().unwrap().get(), u32::MAX);
         assert_eq!(a.page(), Err(KeysExhausted(KeyKind::Page)));
+    }
+
+    #[test]
+    fn a_failed_attempt_hands_out_no_key() {
+        let mut a = KeyAlloc::starting_at(NonZeroU32::MAX);
+        let r: Result<(), KeysExhausted> = a.attempt(|k| {
+            k.page()?;
+            k.page()?;
+            Ok(())
+        });
+        assert_eq!(r, Err(KeysExhausted(KeyKind::Page)));
+        assert_eq!(a.page().unwrap().get(), u32::MAX);
+        let kept = a.attempt(KeyAlloc::folder).unwrap();
+        assert_eq!(kept.get(), u32::MAX);
+        assert_eq!(a.folder(), Err(KeysExhausted(KeyKind::Folder)));
     }
 
     #[test]
