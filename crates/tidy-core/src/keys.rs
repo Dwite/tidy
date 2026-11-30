@@ -71,25 +71,33 @@ fn best_of(scores: impl Iterator<Item = (usize, Option<Score>)>) -> Option<usize
     best.filter(|_| !tied).map(|(i, _)| i)
 }
 
+/// Most folders or pages scored per side. The score table is `n_new * n_old`, so a hostile reply
+/// with tens of thousands of folders would cost billions of scores. Real phones have far fewer
+/// `[inf]`. Things past the cap are not scored: new ones get a fresh key, old ones are not reused.
+pub(crate) const MAX_SCORED: usize = 512;
+
 /// For each of `n_new` things, the index of the old thing it reuses the key of.
 ///
 /// `score(i, j)` is `None` when old `j` is not an eligible match for new `i`. A pair matches
 /// only when each side's best eligible candidate is the other and that best score is strictly
-/// above its runner-up. The result is one to one, and it does not depend on input order.
+/// above its runner-up. The result is one to one. It does not depend on input order while both
+/// sides are within [`MAX_SCORED`].
 pub(crate) fn unambiguous_matches(
     n_new: usize,
     n_old: usize,
     score: impl Fn(usize, usize) -> Option<Score>,
 ) -> Vec<Option<usize>> {
-    let table: Vec<Vec<Option<Score>>> = (0..n_new)
+    let n_scored = n_new.min(MAX_SCORED);
+    let n_old = n_old.min(MAX_SCORED);
+    let table: Vec<Vec<Option<Score>>> = (0..n_scored)
         .map(|i| (0..n_old).map(|j| score(i, j)).collect())
         .collect();
     let best_new_for_old: Vec<Option<usize>> = (0..n_old)
-        .map(|j| best_of((0..n_new).map(|i| (i, table[i][j]))))
+        .map(|j| best_of((0..n_scored).map(|i| (i, table[i][j]))))
         .collect();
     (0..n_new)
         .map(|i| {
-            let j = best_of(table[i].iter().copied().enumerate())?;
+            let j = best_of(table.get(i)?.iter().copied().enumerate())?;
             (best_new_for_old[j] == Some(i)).then_some(j)
         })
         .collect()
@@ -149,6 +157,26 @@ mod tests {
         let old = [set(&["a", "b", "c", "d"])];
         let new = [set(&["a", "b", "c", "d", "e"]), set(&["a", "q"])];
         assert_eq!(page_scores(&new, &old), [Some(0), None]);
+    }
+
+    #[test]
+    fn things_past_the_cap_are_not_scored() {
+        let n = MAX_SCORED + 3;
+        let scored = std::cell::Cell::new(0usize);
+        let m = unambiguous_matches(n, n, |i, j| {
+            scored.set(scored.get() + 1);
+            let s = Score::of(&set(&[&format!("p{i}")]), &set(&[&format!("p{j}")]), false);
+            s.strong_overlap().then_some(s)
+        });
+        assert_eq!(scored.get(), MAX_SCORED * MAX_SCORED);
+        assert_eq!(m.len(), n);
+        assert!(
+            m[..MAX_SCORED]
+                .iter()
+                .enumerate()
+                .all(|(i, j)| *j == Some(i))
+        );
+        assert!(m[MAX_SCORED..].iter().all(Option::is_none));
     }
 
     #[test]

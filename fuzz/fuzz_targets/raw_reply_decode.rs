@@ -18,7 +18,8 @@ fuzz_target!(|data: &[u8]| {
     };
     let grid = Arc::new(Grid::default());
     let first = decode(&reply, grid.clone(), None, &mut KeyAlloc::new());
-    // Decode is deterministic.
+    // Decode is deterministic. `Layout` equality compares raw dictionaries with
+    // `RawDict::same_repr`, so a retained NaN compares equal to itself.
     assert_eq!(first, decode(&reply, grid.clone(), None, &mut KeyAlloc::new()));
     // Re-reading against its own result must not panic either.
     if let Ok((layout, _)) = first {

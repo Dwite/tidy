@@ -586,6 +586,8 @@ pub fn decode(
     assign_folder_keys(&mut dock, &mut drafts, prev, keys);
     let pages = build_pages(drafts, prev, keys, &grid, &mut notes);
 
+    // `==` compares raw dictionaries with `RawDict::same_repr`, so a dock that differs only in
+    // key order or a real's sign is not reused.
     let dock = match prev {
         Some(p) if **p.dock_arc() == dock => p.dock_arc().clone(),
         _ => Arc::new(dock),
@@ -655,6 +657,7 @@ fn build_pages(
                 pins: Pins::default(),
                 lock,
             };
+            // `==` compares raw dictionaries with `RawDict::same_repr` (see the dock above).
             match m {
                 Some(j) if *old_pages[j] == page => old_pages[j].clone(),
                 _ => Arc::new(page),
