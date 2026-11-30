@@ -1522,6 +1522,36 @@ fn a_stray_clip_before_a_widget_moves_it_and_is_never_a_match() {
     assert!(tolerated(&v).contains(&Tolerance::WebClipsAdded(vec![did("clip.c9")])));
 }
 
+/// Review round 6: a page of 24 icons fills the 4 x 6 grid. A fresh clip before them pushes
+/// `a24` to the next page on the phone. Removing the clip makes the lists equal, but the read
+/// page does not place, so the read is no proof.
+#[test]
+fn a_stray_that_overflows_a_page_of_icons_is_never_a_match() {
+    let names: Vec<String> = (1..=24).map(|i| format!("a{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let e = spec(vec![apps(&names), apps(&["p1", "p2"])]);
+    let b = spec(vec![apps(&names), apps(&["p2", "p1"])]);
+    let mut r = e.clone();
+    r.pages[0].insert(0, clip("c9"));
+    assert_eq!(
+        run(&r, &e, &b, &none()),
+        Verdict::Inconclusive {
+            tolerated: vec![
+                Tolerance::WidgetsReflowed {
+                    page: 0,
+                    ids: Vec::new(),
+                },
+                Tolerance::WebClipsAdded(vec![did("clip.c9")]),
+            ],
+            reason: Unproven::WidgetsMoved,
+        }
+    );
+    // The same clip on a page with room is a match.
+    let mut r = e.clone();
+    r.pages[1].push(clip("c9"));
+    assert!(run(&r, &e, &b, &none()).holds_target());
+}
+
 #[test]
 fn a_stray_app_before_a_widget_moves_it_and_is_never_a_match() {
     let v = moved_by_a_stray(

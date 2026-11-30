@@ -28,14 +28,15 @@
 //!    a read equal only through this transform is [`Outcome::Moved`] (`Inconclusive`), never a
 //!    match.
 //!
-//! Before any transform, [`Cx::reconcile`] places every page of the untransformed read and of
-//! the target with tidy's placement model ([`place_shapes`], first fit). Every widget-like entry
-//! (a widget, a stack or an opaque tile) of the read must sit at the cell of the target's
-//! widget-like entry with the same rank on that page. If one does not, or a cell cannot be
-//! established (an entry that cannot be sized, a page that does not place, another count of
-//! widget-like entries), a read that the transforms make equal is [`Outcome::Moved`]. So no
+//! Before any transform, [`Cx::reconcile`] places every non-empty page of the untransformed read
+//! and of the target, widget or not, with tidy's placement model ([`place_shapes`], first fit).
+//! Every widget-like entry (a widget, a stack or an opaque tile) of the read must sit at the
+//! cell of the target's widget-like entry with the same rank on that page. If one does not, or a
+//! cell cannot be established (an entry that cannot be sized, a page that does not place,
+//! another count of widget-like entries), a read that the transforms make equal is [`Outcome::Moved`]. So no
 //! transform, in any order, can hide a widget that moved: a removed stray before a widget moves
-//! that widget on the phone, even when the lists then compare equal.
+//! that widget on the phone, even when the lists then compare equal. A stray that overflows a
+//! full page of icons moves an icon to the next page, so that page does not place either.
 //!
 //! A widget that needs 3 or 4 but whose display id occurs more than once in either tree is
 //! ambiguous: the pairing would be a guess. If the trees are equal once the two id fields of
@@ -597,13 +598,11 @@ fn displaced_on_page(r: &[Value], t: &[Value], grid: &Grid) -> Option<Vec<usize>
 }
 
 /// Where tidy's placement model ([`place_shapes`]) puts each widget-like entry of a page:
-/// `(position, cell)`, in page order. Empty for a page without one. `None` when the page holds
-/// one and an entry cannot be sized, or the page does not place on `grid`.
+/// `(position, cell)`, in page order. Empty for a page without one. `None` when an entry cannot
+/// be sized or the page does not place on `grid`, with or without a widget: a stray that
+/// overflows a page of icons moves an icon to another page on the phone.
 fn widget_cells(page: &[Value], grid: &Grid) -> Option<Vec<(usize, Cell)>> {
     let sized: Vec<(bool, Option<Shape>)> = page.iter().map(entry_size).collect();
-    if !sized.iter().any(|(widget, _)| *widget) {
-        return Some(Vec::new());
-    }
     let shapes: Vec<Shape> = sized.iter().map(|(_, s)| *s).collect::<Option<_>>()?;
     let cells = place_shapes(grid, &shapes).ok()?;
     Some(

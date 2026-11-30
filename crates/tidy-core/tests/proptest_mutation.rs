@@ -12,9 +12,11 @@
 //! changes net out to ones a transform absorbs (an empty page, a fresh entry that ends up on a
 //! page).
 //!
-//! The oracle places every page itself (first fit on the 4 x 6 grid, spec §4). A read that a
-//! transform makes equal is `Match` only when every widget-like entry of the read, before any
-//! transform, sits at the target's cell for it; else it is `Inconclusive`. A stray inserted
+//! The oracle places every page itself (first fit, spec §4) on the target's grid: mostly the
+//! iPhone 4 x 6, also smaller and larger ones. A read that a transform makes equal is `Match`
+//! only when every page of the read and of the target places, widget or not, and every
+//! widget-like entry of the read, before any transform, sits at the target's cell for it; else
+//! it is `Inconclusive`. A stray inserted
 //! before or among the widgets of a page, or of a folder page, is generated on purpose.
 //!
 //! Run more cases with `PROPTEST_CASES=20000`. The RNG seed is fixed, so every OS explores the
@@ -84,6 +86,23 @@ struct Target {
     pages: Vec<Vec<K>>,
     /// Seconds and nanoseconds for every date, so dates differ between entries.
     clock: u64,
+    /// Columns and rows of a home screen page.
+    grid: (u8, u8),
+}
+
+/// Page grids: the iPhone default most often, and smaller and larger ones.
+fn arb_grid() -> impl Strategy<Value = (u8, u8)> {
+    prop::sample::select(vec![(4, 6), (4, 6), (4, 6), (4, 5), (5, 6), (3, 4), (6, 5)])
+}
+
+impl Target {
+    fn grid(&self) -> Grid {
+        Grid {
+            cols: self.grid.0,
+            rows: self.grid.1,
+            ..Grid::default()
+        }
+    }
 }
 
 fn arb_k() -> impl Strategy<Value = K> {
@@ -119,12 +138,14 @@ fn arb_target() -> impl Strategy<Value = Target> {
         ),
         prop::collection::vec(prop::collection::vec(arb_k(), 1..7), 1..4),
         1_000_000u64..2_000_000_000,
+        arb_grid(),
     )
-        .prop_map(|(form, dock, pages, clock)| Target {
+        .prop_map(|(form, dock, pages, clock, grid)| Target {
             form,
             dock,
             pages,
             clock,
+            grid,
         })
 }
 
@@ -144,12 +165,14 @@ fn arb_widget_target() -> impl Strategy<Value = Target> {
         prop::sample::select(vec![Form::List, Form::Dict, Form::DictIgnored]),
         prop::collection::vec(prop::collection::vec(k, 1..8), 1..3),
         1_000_000u64..2_000_000_000,
+        arb_grid(),
     )
-        .prop_map(|(form, pages, clock)| Target {
+        .prop_map(|(form, pages, clock, grid)| Target {
             form,
             dock: vec![K::App { extra_date: false }],
             pages,
             clock,
+            grid,
         })
 }
 
@@ -411,8 +434,8 @@ fn before_of(target: &Value) -> Value {
     b
 }
 
-fn verdict(read: &Value, target: &Value) -> Verdict {
-    let (session, _) = Session::read(&reply(target), Arc::new(Grid::default())).unwrap();
+fn verdict(read: &Value, target: &Value, grid: &Grid) -> Verdict {
+    let (session, _) = Session::read(&reply(target), Arc::new(grid.clone())).unwrap();
     compare(
         &reply(read),
         session.layout(),
@@ -984,9 +1007,6 @@ fn tolerable(target: &Value, read: &Value, did: &Did) -> bool {
 
 // ---- the oracle's own placement model --------------------------------------------------------
 
-const COLS: usize = 4;
-const ROWS: usize = 6;
-
 /// A widget, a stack or an opaque tile, by the classification rules of spec §3.1: a dictionary
 /// that is not a folder and has `elementType`, `gridSize` or `elements`, or an `iconType` of
 /// `custom` or `widget`.
@@ -1019,28 +1039,21 @@ fn footprint(v: &Value) -> Option<(usize, usize)> {
 }
 
 /// The cell of every widget-like entry of a page, in order: each entry goes to the first cell,
-/// in reading order, where its whole footprint is free. Empty for a page without a widget-like
-/// entry. `None` when a cell cannot be established.
-fn widget_cells(page: &Value) -> Option<Vec<usize>> {
-    let entries = page.as_array()?;
-    if !entries.iter().any(widget_like) {
-        return Some(Vec::new());
-    }
-    let mut used = [[false; COLS]; ROWS];
+/// in reading order, where its whole footprint is free on a `grid.cols` x `grid.rows` page.
+/// Empty for a page without a widget-like entry. `None` when any entry has no footprint or
+/// finds no free cell, widget or not: a stray that overflows a page of icons moves an icon.
+fn widget_cells(page: &Value, grid: &Grid) -> Option<Vec<usize>> {
+    let (cols, rows) = (usize::from(grid.cols), usize::from(grid.rows));
+    let mut used = vec![false; cols * rows];
     let mut out = Vec::new();
-    for e in entries {
+    for e in page.as_array()? {
         let (w, h) = footprint(e)?;
-        let free = |c: usize| {
-            let (x, y) = (c % COLS, c / COLS);
-            x + w <= COLS
-                && y + h <= ROWS
-                && (y..y + h).all(|yy| (x..x + w).all(|xx| !used[yy][xx]))
-        };
-        let c = (0..COLS * ROWS).find(|&c| free(c))?;
-        for row in used.iter_mut().skip(c / COLS).take(h) {
-            for cell in row.iter_mut().skip(c % COLS).take(w) {
-                *cell = true;
-            }
+        let cells = |c: usize| (0..h).flat_map(move |y| (0..w).map(move |x| c + y * cols + x));
+        let free =
+            |c: usize| c % cols + w <= cols && c / cols + h <= rows && cells(c).all(|i| !used[i]);
+        let c = (0..cols * rows).find(|&c| free(c))?;
+        for i in cells(c) {
+            used[i] = true;
         }
         if widget_like(e) {
             out.push(c);
@@ -1084,16 +1097,17 @@ fn full_pages(pages: Vec<&Value>) -> Vec<&Value> {
         .collect()
 }
 
-/// Before any transform, every widget-like entry of the read sits at the target's cell for it.
-/// Pages pair in order once `[]` pages are left out.
-fn widgets_stay(target: &Value, read: &Value) -> bool {
+/// Before any transform, every page of the read and of the target places, and every
+/// widget-like entry of the read sits at the target's cell for it. Pages pair in order once
+/// `[]` pages are left out.
+fn widgets_stay(target: &Value, read: &Value, grid: &Grid) -> bool {
     let (Some((_, _, tp)), Some((_, _, rp))) = (parts(target), parts(read)) else {
         return false;
     };
     let (tp, rp) = (full_pages(tp), full_pages(rp));
     tp.len() == rp.len()
         && tp.iter().zip(&rp).all(
-            |(t, r)| matches!((widget_cells(t), widget_cells(r)), (Some(a), Some(b)) if a == b),
+            |(t, r)| matches!((widget_cells(t, grid), widget_cells(r, grid)), (Some(a), Some(b)) if a == b),
         )
 }
 
@@ -1156,8 +1170,8 @@ fn absorbable(target: &Value, read: &Value) -> bool {
 
 /// What a read that the transforms make equal must give: `Match` with a tolerance when no
 /// widget-like entry moved, else `Inconclusive` (P25).
-fn expected_absorbed(target: &Value, read: &Value, v: &Verdict) -> Result<(), String> {
-    let ok = if widgets_stay(target, read) {
+fn expected_absorbed(target: &Value, read: &Value, v: &Verdict, grid: &Grid) -> Result<(), String> {
+    let ok = if widgets_stay(target, read, grid) {
         matches!(v, Verdict::Match { tolerated, .. } if !tolerated.is_empty())
     } else {
         matches!(
@@ -1173,7 +1187,7 @@ fn expected_absorbed(target: &Value, read: &Value, v: &Verdict) -> Result<(), St
     } else {
         Err(format!(
             "widgets stay: {}, gave {v:?}",
-            widgets_stay(target, read)
+            widgets_stay(target, read, grid)
         ))
     }
 }
@@ -1214,14 +1228,38 @@ fn shift_volatile(v: &Value, seed: u64) -> Value {
     walk(v, &mut seed)
 }
 
+/// The number in the environment variable `name`, else `default`. A value that is not a number
+/// panics: a mistyped seed must not run the fixed cases while it claims to explore others.
+fn env_number(name: &str, default: u64) -> u64 {
+    parse_env_number(name, std::env::var(name).ok().as_deref(), default)
+}
+
+fn parse_env_number(name: &str, value: Option<&str>, default: u64) -> u64 {
+    value.map_or(default, |v| {
+        v.parse()
+            .unwrap_or_else(|_| panic!("{name}={v:?} is not a number"))
+    })
+}
+
+/// Review round 6: an unparsable `PROPTEST_RNG_SEED` fell back to the fixed seed silently.
+#[test]
+#[should_panic(expected = "PROPTEST_RNG_SEED=\"0xbad\" is not a number")]
+fn an_unparsable_seed_panics() {
+    parse_env_number("PROPTEST_RNG_SEED", Some("0xbad"), 1);
+}
+
+#[test]
+fn a_seed_parses_or_defaults() {
+    assert_eq!(parse_env_number("PROPTEST_RNG_SEED", Some("42"), 1), 42);
+    assert_eq!(parse_env_number("PROPTEST_RNG_SEED", None, 1), 1);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(2048),
+        cases: env_number("PROPTEST_CASES", 2048).try_into().expect("PROPTEST_CASES fits a u32"),
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
         // The default ChaCha RNG with a fixed seed: Windows and macOS explore the same cases.
-        rng_seed: RngSeed::Fixed(
-            std::env::var("PROPTEST_RNG_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x7d1d_5eed),
-        ),
+        rng_seed: RngSeed::Fixed(env_number("PROPTEST_RNG_SEED", 0x7d1d_5eed)),
         ..ProptestConfig::default()
     })]
 
@@ -1230,11 +1268,11 @@ proptest! {
     #[test]
     fn only_volatile_changes_still_match(t in arb_target(), seed in any::<u64>()) {
         let target = tree(&t);
-        let v = verdict(&target, &target);
+        let v = verdict(&target, &target, &t.grid());
         prop_assert!(matches!(&v, Verdict::Match { tolerated, .. } if tolerated.is_empty()), "{:?}", v);
         let read = shift_volatile(&target, seed);
         prop_assert_eq!(norm(&read), norm(&target));
-        let v = verdict(&read, &target);
+        let v = verdict(&read, &target, &t.grid());
         prop_assert!(matches!(&v, Verdict::Match { tolerated, .. } if tolerated.is_empty()), "{:?}", v);
     }
 
@@ -1248,10 +1286,10 @@ proptest! {
         let target = tree(&t);
         let Some((read, did)) = mutate(&target, &m) else { return Ok(()); };
         prop_assume!(norm(&read) != norm(&target));
-        let v = verdict(&read, &target);
+        let v = verdict(&read, &target, &t.grid());
         if tolerable(&target, &read, &did) {
             // A fresh entry inserted before a widget moves it: then `Inconclusive`.
-            let r = expected_absorbed(&target, &read, &v);
+            let r = expected_absorbed(&target, &read, &v, &t.grid());
             prop_assert!(r.is_ok(), "{:?} ({:?}): {:?}", m, did, r);
         } else if widgets_moved(&target, &read, &did) {
             prop_assert!(matches!(&v, Verdict::Inconclusive { .. }), "{:?} ({:?}) gave {:?}", m, did, v);
@@ -1274,8 +1312,8 @@ proptest! {
         // The absorbed changes alone: `Match`, or `Inconclusive` when one moved a widget.
         let only = absorb(&target, &absorbed);
         prop_assert!(absorbable(&target, &only), "the oracle must absorb {:?}", absorbed);
-        let v = verdict(&only, &target);
-        let r = expected_absorbed(&target, &only, &v);
+        let v = verdict(&only, &target, &t.grid());
+        let r = expected_absorbed(&target, &only, &v, &t.grid());
         prop_assert!(r.is_ok(), "{:?}: {:?}", absorbed, r);
 
         // On top of changes that no transform may absorb.
@@ -1293,11 +1331,11 @@ proptest! {
         }
         prop_assume!(norm(&read) != norm(&target));
         let read = absorb(&read, &absorbed);
-        let v = verdict(&read, &target);
+        let v = verdict(&read, &target, &t.grid());
         if absorbable(&target, &read) {
             // The two mutations net out to changes a transform absorbs: an insert and a delete
             // that leave an empty page, or a fresh entry moved onto a page.
-            let r = expected_absorbed(&target, &read, &v);
+            let r = expected_absorbed(&target, &read, &v, &t.grid());
             prop_assert!(r.is_ok(), "{:?} {:?} + {:?}: {:?}", m1, m2, absorbed, r);
         } else {
             prop_assert!(!v.holds_target(), "{:?} {:?} + {:?} gave {:?}", m1, m2, absorbed, v);
@@ -1342,9 +1380,38 @@ proptest! {
         let Value::Array(p) = get_mut(&mut read, &path) else { unreachable!() };
         p.insert(j, stray);
         prop_assert!(absorbable(&target, &read));
-        let v = verdict(&read, &target);
-        let r = expected_absorbed(&target, &read, &v);
+        let v = verdict(&read, &target, &t.grid());
+        let r = expected_absorbed(&target, &read, &v, &t.grid());
         prop_assert!(r.is_ok(), "page {} at {}: {:?}", i, j, r);
+    }
+
+    /// Review round 6: a page of icons that fills its grid, and a fresh stray anywhere on it.
+    /// The stray pushes the last icon to the next page on the phone, so the read page does not
+    /// place: never `Match`, widget or not.
+    #[test]
+    fn a_stray_that_overflows_a_full_page_is_never_a_match(
+        mut t in arb_target(),
+        page in any::<Index>(),
+        app in any::<bool>(),
+        at in any::<Index>(),
+    ) {
+        let cells = usize::from(t.grid.0) * usize::from(t.grid.1);
+        let i = page.index(t.pages.len());
+        t.pages[i] = vec![K::App { extra_date: false }; cells];
+        let target = tree(&t);
+        let mut path = page_list(&target);
+        path.push(Step::At(i + usize::from(path.is_empty())));
+        let stray = fresh_template(if app { "com.example.fresh" } else { "clip.fresh" }).unwrap();
+        let mut read = target.clone();
+        let Value::Array(p) = get_mut(&mut read, &path) else { unreachable!() };
+        p.insert(at.index(cells + 1), stray);
+        prop_assert!(absorbable(&target, &read));
+        prop_assert!(!widgets_stay(&target, &read, &t.grid()));
+        let v = verdict(&read, &target, &t.grid());
+        prop_assert!(
+            matches!(v, Verdict::Inconclusive { reason: Unproven::WidgetsMoved, .. }),
+            "page {} gave {:?}", i, v
+        );
     }
 
     /// The same stray in a folder page, also one that holds a widget: no transform touches a
@@ -1398,7 +1465,7 @@ proptest! {
         let last = p.iter().rposition(widget_like).unwrap_or(p.len());
         p.insert(at.index(last + 1), stray);
         prop_assert!(!absorbable(&target, &read));
-        let v = verdict(&read, &target);
+        let v = verdict(&read, &target, &t.grid());
         prop_assert!(matches!(v, Verdict::Mismatch(_)), "{:?} gave {:?}", path, v);
     }
 }

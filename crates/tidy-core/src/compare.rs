@@ -164,7 +164,8 @@ pub enum Unproven {
     BeforeToo,
     /// P25: the read is equal only once widgets take other places on their page, or a widget
     /// of the read as sent is not at the target's cell for it (a stray before it moved it), or
-    /// that cell cannot be established. Where SpringBoard puts a widget is inferred, not
+    /// that cell cannot be established, or a page of the read or the target does not place
+    /// (widget or not: a stray that overflows a page of icons moves an icon). Where SpringBoard puts a widget is inferred, not
     /// measured, so the move is no evidence.
     WidgetsMoved,
     /// Two widgets with one display id can pair up more than one way.
@@ -226,7 +227,7 @@ impl TargetHeld {
 pub enum Tolerance {
     /// P25. `page` is the 0-based position among non-empty pages. `ids` are the widgets that sit
     /// at another position or cell in the read (empty when no cell could be established for an
-    /// entry with a display id). Only ever in [`Verdict::Inconclusive`], never in a `Match`:
+    /// entry with a display id, or the page that does not place holds no widget). Only ever in [`Verdict::Inconclusive`], never in a `Match`:
     /// see [`Unproven::WidgetsMoved`].
     WidgetsReflowed { page: usize, ids: Vec<DisplayId> },
     /// P25, G8. Not in `expect`, not in `before`, nowhere else in the read.
