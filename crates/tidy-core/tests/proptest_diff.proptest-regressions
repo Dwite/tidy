@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 17fa6b6042e4995300e941ce98d67cf29a9d1d1cc0be2e55b14eb7562b48c0c4 # shrinks to (dock, pages) = ([], [[OpaqueUnsized], [Folder([1]), App, Folder([3])]]), ops = [Dissolve { folder: 0 }, Dissolve { folder: 0 }]
+cc 9dca0f635a0387497d49fff0e174dae8533c2ca97a05834405e12bdf1ffb1420 # shrinks to (dock, pages) = ([], [[App, App, App, App, App, App, App, App], [Bare, App, App, App, App, App, App, App, App, App, App], [Bare, App, App, App, App, App], [Bare, App, App, App, App, App, App], [Bare, Folder([2, 3]), App, Folder([1, 7]), App, App, Folder([5, 4])], [OpaqueUnsized, App, App, App, App, App, App, App]]), ops = [NewPage { item: 0, index: 2 }, CreateFolder { dragged: 0, onto: 147 }]
+cc f05cdcae99021ff2ca1f4fdc167a62be682f23eadf5539fd015c026a8254f516 # shrinks to (dock, pages) = ([App, App, Folder([4, 2]), App], [[App, App, App, Folder([3]), App, App, App, App, Folder([1, 4]), App, App], [OpaqueUnsized, App, App, App, App, App, App, App, App, App], [OpaqueUnsized, Folder([1, 7, 2])], [App, App, App, App, App, App, App, App, App, Folder([2, 6])]]), ops = [Move { item: 51, cont: 110, index: 1 }, Move { item: 22, cont: 184, index: 0 }]
+cc 9d30acd04c07dfd7664017b81d1571d789e6b05b9b866fa0d51b229236b7bda0 # shrinks to (dock, pages) = ([App, App, App, App], [[App, Folder([1, 6]), App, App, App, App, App, App, App], [OpaqueUnsized, Folder([1, 5, 6]), App, App]]), ops = [Pin { item: 158, cell: 0 }, Pin { item: 85, cell: 1 }]
+cc 13ed289f18dab604af9d004d124b1a0845c7e38d96742d214c90096915283f0e # shrinks to (dock, pages) = ([], [[App, App, App, Folder([1, 3, 4]), Widget("small"), App, App, App]]), ops = [Move { item: 118, cont: 2, index: 0 }, Move { item: 182, cont: 182, index: 1 }, ToLibrary { item: 102 }]
+cc a20592f6eaf21922df07e68335cef25645204132f17d6f051a7b73b902f446d7 # shrinks to (dock, pages) = ([App], [[App, Folder([2]), App, App, App, App, App, App, App, App], [Bare, App, App, App, App, App, App, App, App, App], [App, App, App, Folder([6, 7]), Folder([3]), Folder([5]), App, App, Widget("small"), Widget("medium"), Widget("small")]]), ours = [Move { item: 130, cont: 71, index: 0 }], theirs = [Move { item: 131, cont: 19, index: 0 }]

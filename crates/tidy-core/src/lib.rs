@@ -12,6 +12,7 @@
     clippy::module_name_repetitions
 )]
 
+pub mod change;
 pub mod decode;
 pub mod edit;
 mod history;
@@ -26,6 +27,9 @@ mod session;
 #[cfg(test)]
 mod testkit;
 
+pub use change::{
+    Change, ChangeSet, Conflict, ConflictReason, Library, Names, Replayed, diff, replay,
+};
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope};
 pub use edit::{Container, ContainerKind, EditError, Place};
 pub use history::UNDO_DEPTH;

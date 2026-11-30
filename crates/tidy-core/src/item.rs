@@ -268,17 +268,26 @@ impl Folder {
     /// is the one SpringBoard itself writes for a new folder.
     pub(crate) fn created(key: FolderKey, name: &str, first: Icon, second: Icon) -> Self {
         let page = NonEmptyVec::new(vec![first, second]).map(FolderPage);
+        let (rest, key_order) = Self::created_parts();
         Self {
             key,
             name: FolderName::Custom(Arc::from(name)),
             pages: page.into_iter().collect(),
-            rest: RawDict::new(plist::Dictionary::new()),
-            key_order: Arc::from(vec![
+            rest,
+            key_order,
+        }
+    }
+
+    /// `rest` and `key_order` of a folder made by an edit. `replay` makes a folder the same way.
+    pub(crate) fn created_parts() -> (RawDict, Arc<[String]>) {
+        (
+            RawDict::new(plist::Dictionary::new()),
+            Arc::from(vec![
                 "displayName".to_owned(),
                 "iconLists".to_owned(),
                 "listType".to_owned(),
             ]),
-        }
+        )
     }
 }
 

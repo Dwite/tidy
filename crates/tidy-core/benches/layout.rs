@@ -1,4 +1,5 @@
-//! Bench skeleton for PR 2: `place_page` and one edit on a 15-page layout (O§12 row 5).
+//! Benches for PR 2 and PR 4: `place_page`, one edit, `diff` and `replay` on a 15-page layout
+//! (O§12 rows 4 and 5).
 //!
 //! No target numbers. Run `cargo bench -p tidy-core` to measure on the current machine.
 //! States are synthetic and come from `tests/common/synth.rs`.
@@ -10,7 +11,9 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use synth::{Shape, state};
-use tidy_core::{Cell, Container, Grid, ItemId, Layout, Pins, Place, Tile, place_page};
+use tidy_core::{
+    Cell, Container, Grid, ItemId, Layout, Library, Pins, Place, Tile, diff, place_page, replay,
+};
 
 /// A page with pins and mixed widgets: the worst case for first-fit. 18 of 24 cells.
 fn mixed_page() -> (Vec<Tile>, Pins) {
@@ -113,5 +116,51 @@ fn bench(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench);
+/// `base` after `n` moves between pages, picked by a fixed pseudo-random sequence. A move that
+/// the layout refuses (a full page) is skipped.
+fn edited(base: &Layout, n: usize) -> Layout {
+    let ids: Vec<ItemId> = base
+        .pages()
+        .iter()
+        .flat_map(|p| p.tiles().iter().map(Tile::id))
+        .collect();
+    let mut l = base.clone();
+    let (mut x, mut done, mut tries) = (0x9e37_79b9_7f4a_7c15_u64, 0, 0);
+    while done < n && tries < n * 100 {
+        tries += 1;
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let item = &ids[usize::try_from(x >> 33).unwrap() % ids.len()];
+        let page = usize::try_from(x >> 20).unwrap() % l.pages().len();
+        let to = Place {
+            container: Container::Page(l.pages()[page].key()),
+            index: u8::try_from((x >> 8) % 4).unwrap(),
+        };
+        if let Ok(next) = l.move_item(item, to) {
+            l = next;
+            done += 1;
+        }
+    }
+    l
+}
+
+fn bench_diff(c: &mut Criterion) {
+    let base = fifteen_pages();
+    let lib = Library::from_layout(&base);
+    for n in [1, 10, 100] {
+        let after = edited(&base, n);
+        let cs = diff(&base, &after);
+        let r = replay(&base, &cs, &lib).expect("the base is editable");
+        assert_eq!(r.conflicts.len(), 0);
+        c.bench_function(&format!("diff/{n}_edits_15_pages"), |b| {
+            b.iter(|| diff(black_box(&base), black_box(&after)));
+        });
+        c.bench_function(&format!("replay/{n}_edits_15_pages"), |b| {
+            b.iter(|| replay(black_box(&base), black_box(&cs), black_box(&lib)));
+        });
+    }
+}
+
+criterion_group!(benches, bench, bench_diff);
 criterion_main!(benches);

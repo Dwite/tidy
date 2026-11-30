@@ -223,6 +223,15 @@ Moves vs remove+add: identity decides. An item with the same `ItemId` on both si
 
 `replay` applies removals, then inserts every moved/added item at its final index in ascending order per container. Property: `canon(replay(a, diff(a, b))) == canon(b)` (section 13).
 
+**As built in PR 4** (`crates/tidy-core/src/change/`). Where the code differs from the sketch above:
+
+- `replay(before, cs, lib) -> Result<Replayed, EditError>`. `Replayed { layout, conflicts }`. The base may differ from the layout the list came from (after a re-read the phone is the new base). A change that no longer applies is not applied and comes back as a `Conflict` with a `ConflictReason`. A change whose result is already there is skipped silently. `Err` only for a view-only base. Locked pages are never edited (invariant 4). Every result goes through `Layout::new`. If a limit breaks (a full page), the last change that put something there is dropped as a conflict, and replay tries again. One adjustment: an index past the end of its container goes to the end.
+- `Library` holds the items that `FromLibrary` and `Added` bring in. The caller fills it.
+- New changes: `Added` (an item that is not an app came in), `PageAdded { key, index }` (replay needs the position of a page that `before` lacks). `PageCount` stays as a summary and replay ignores it.
+- `Names::for_layouts(before, after)` gives page numbers and folder names to `describe`. All text from the phone is quoted and escaped (G17), see `UNTRUSTED_NOTICE`.
+- Folder pages have no identity, only a position. `diff` keeps an icon in place only if replay's page rule (an emptied page is dropped unless an arriving icon is bound for it) gives it the page it has in `after`.
+- `Session::reread_keeping_edits(reply, grid, lib) -> (notes, conflicts)` is `diff(old base, draft)` then `replay` onto the new base, with the result as one undo step.
+
 ---
 
 ## 4. Validation
