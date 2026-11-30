@@ -166,6 +166,9 @@ pub enum KeepRule {
     /// K3: an id is an item more than once, anywhere in the state.
     #[error("an id is an item more than once")]
     DuplicateId,
+    /// K3: a widget has the id of an installed app: an id names one kind of item.
+    #[error("a widget has the id of an installed app")]
+    IdKind,
     /// K4: an app is not an installed User or System app (P4).
     #[error("an app is not an installed User or System app")]
     NotInstalled,
@@ -187,16 +190,16 @@ pub enum KeepRule {
     WidgetPlace,
     /// K6: a widget-like item has no non-empty `displayIdentifier`, a stack element has no
     /// non-empty `uniqueIdentifier`, a single widget has a `uniqueIdentifier` that is not a
-    /// non-empty string or a `userSelectedElementIdentifier` without one (P12), or a settings
-    /// id is used twice.
+    /// non-empty string or that differs from its `userSelectedElementIdentifier` (P12), a
+    /// selection names no settings id of the item, or a settings id is used twice.
     #[error("a widget has a missing, malformed or repeated id")]
     WidgetId,
     /// K7: a page is empty, or the dock or the page count is over the cap (P15 to P17).
     #[error("a page is empty, or the dock or the page count is over the cap")]
     PageShape,
     /// K8: a page does not place provably: an item of unknown size, a list the two placement
-    /// rules put on different cells or out of order, or a widget on a page full enough to be
-    /// rearranged (P16, P19, P25).
+    /// rules put on different cells or out of order, or a widget on a page with any other item,
+    /// which SpringBoard may rearrange (P16, P19, P25).
     #[error("a page does not place provably on the grid")]
     Placement,
 }
@@ -434,7 +437,7 @@ fn ignored_list(
 }
 
 /// Step 5: with a pin on any page, one fresh id per page and `listMetadata` for pinned pages.
-/// Both are charged to `budget` before they go into `state`.
+/// Both are charged to `budget` before either is built.
 fn pin_metadata(
     v: &Validated,
     state: &mut Dictionary,
@@ -453,6 +456,35 @@ fn pin_metadata(
             return Err(PayloadError::DuplicatePageUuid);
         }
         uuids.push(u);
+    }
+    // Charge both values, as `Budget::charge` would on the finished ones, before any is built.
+    let depth = STATE_DEPTH + 1;
+    budget.text("listUniqueIdentifiers")?;
+    budget.shell(depth)?;
+    for u in &uuids {
+        budget.text(u.as_str())?;
+    }
+    budget.text("listMetadata")?;
+    budget.shell(depth)?;
+    for (p, u) in pages.iter().zip(&uuids) {
+        if p.pins().is_empty() {
+            continue;
+        }
+        budget.text(u.as_str())?;
+        budget.shell(depth + 1)?;
+        budget.text("fixedLocations")?;
+        budget.shell(depth + 2)?;
+        for (id, _) in p.pins().iter() {
+            let ItemId::Display(d) = id else {
+                return Err(PayloadError::PinWithoutId);
+            };
+            budget.text(d.as_str())?;
+            budget.scalar()?;
+        }
+        for key in ["fixedLocationsGridColumns", "fixedLocationsGridRows"] {
+            budget.text(key)?;
+            budget.scalar()?;
+        }
     }
     let mut meta = Dictionary::new();
     for (p, u) in pages.iter().zip(&uuids) {
@@ -488,10 +520,6 @@ fn pin_metadata(
             .collect(),
     );
     let meta = Value::Dictionary(meta);
-    for (key, value) in [("listUniqueIdentifiers", &list), ("listMetadata", &meta)] {
-        budget.text(key)?;
-        budget.charge(value, STATE_DEPTH + 1)?;
-    }
     state.insert("listUniqueIdentifiers".to_owned(), list);
     state.insert("listMetadata".to_owned(), meta);
     Ok(uuids)
@@ -537,33 +565,18 @@ impl Encoder<'_> {
             Tile::Icon(i) => self.icon(i, depth),
             Tile::Folder(f) => self.folder(f, depth),
             Tile::Widget(w) => {
-                let raw = w.raw().as_dictionary();
-                self.budget.charge_dict(raw, depth)?;
-                let out = wire_widget(w);
-                self.added(raw, &out, depth)?;
-                Ok(Value::Dictionary(out))
+                self.budget.charge_dict(w.raw().as_dictionary(), depth)?;
+                if let Some(s) = added_unique(w) {
+                    self.budget.text("uniqueIdentifier")?;
+                    self.budget.text(s)?;
+                }
+                Ok(Value::Dictionary(wire_widget(w)))
             }
             Tile::Opaque(o) => {
                 self.budget.charge_dict(o.raw().as_dictionary(), depth)?;
                 Ok(Value::Dictionary(o.raw().as_dictionary().clone()))
             }
         }
-    }
-
-    /// Charge the keys of `out` that `base` does not have, and their values.
-    fn added(
-        &mut self,
-        base: &Dictionary,
-        out: &Dictionary,
-        depth: usize,
-    ) -> Result<(), FrameError> {
-        for (k, v) in out {
-            if !base.contains_key(k) {
-                self.budget.text(k)?;
-                self.budget.charge(v, depth + 1)?;
-            }
-        }
-        Ok(())
     }
 
     /// The items of one page, in the order they go out, each at `depth`. A locked page is the
@@ -611,10 +624,29 @@ impl Encoder<'_> {
     }
 
     /// A folder as [`wire_folder`] rebuilds it, its icons through [`Encoder::icon`]. The folder
-    /// is at `depth`, `iconLists` one below, a folder page two below, its icons three below.
+    /// is at `depth`, `iconLists` one below, a folder page two below, its icons three below. The
+    /// keys `wire_folder` adds are charged before it builds the folder.
     fn folder(&mut self, f: &Folder, depth: usize) -> Result<Value, PayloadError> {
         let rest = f.rest().as_dictionary();
         self.budget.charge_dict(rest, depth)?;
+        let custom = match f.name() {
+            FolderName::Custom(s) => Some(&**s),
+            FolderName::Default { .. } => None,
+        };
+        for (key, value) in [
+            ("iconLists", None),
+            ("listType", Some("folder")),
+            ("displayName", custom),
+        ] {
+            if rest.contains_key(key) || key == "displayName" && custom.is_none() {
+                continue;
+            }
+            self.budget.text(key)?;
+            // `iconLists` is charged below, item by item.
+            if let Some(v) = value {
+                self.budget.text(v)?;
+            }
+        }
         self.budget.shell(depth + 1)?;
         let mut lists = Vec::with_capacity(f.pages().len());
         for p in f.pages() {
@@ -625,18 +657,7 @@ impl Encoder<'_> {
                 .collect::<Result<_, _>>()?;
             lists.push(Value::Array(icons));
         }
-        let out = wire_folder(f, Value::Array(lists));
-        for (k, v) in &out {
-            if rest.contains_key(k) {
-                continue;
-            }
-            self.budget.text(k)?;
-            // `iconLists` is charged above, item by item.
-            if k != "iconLists" {
-                self.budget.charge(v, depth + 1)?;
-            }
-        }
-        Ok(Value::Dictionary(out))
+        Ok(Value::Dictionary(wire_folder(f, Value::Array(lists))))
     }
 }
 
@@ -693,15 +714,22 @@ pub(crate) fn wire_folder(f: &Folder, lists: Value) -> Dictionary {
 /// `userSelectedElementIdentifier`, or SpringBoard invents a new id (P12).
 pub(crate) fn wire_widget(w: &Widget) -> Dictionary {
     let mut d = w.raw().as_dictionary().clone();
-    if let WidgetBody::Single {
-        unique: None,
-        selected: Some(s),
-    } = w.body()
-        && !d.contains_key("uniqueIdentifier")
-    {
-        d.insert("uniqueIdentifier".to_owned(), Value::String(s.to_string()));
+    if let Some(s) = added_unique(w) {
+        d.insert("uniqueIdentifier".to_owned(), Value::String(s.to_owned()));
     }
     d
+}
+
+/// The `uniqueIdentifier` [`wire_widget`] adds to `w`, if any. The encoder charges it before
+/// the copy.
+fn added_unique(w: &Widget) -> Option<&str> {
+    match w.body() {
+        WidgetBody::Single {
+            unique: None,
+            selected: Some(s),
+        } if !w.raw().as_dictionary().contains_key("uniqueIdentifier") => Some(s),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1058,8 +1086,8 @@ mod tests {
                  <array><dict><key>displayIdentifier</key><string>x.widget</string>\
                  <key>elementType</key><string>widget</string>\
                  <key>gridSize</key><string>small</string>\
-                 <key>userSelectedElementIdentifier</key><string>cfg</string></dict>\
-                 {d}{e}</array></array>",
+                 <key>userSelectedElementIdentifier</key><string>cfg</string></dict></array>\
+                 <array>{d}{e}</array></array>",
                 a = app("x.a"),
                 b = app("x.b"),
                 c = app("x.c"),
@@ -1123,24 +1151,19 @@ mod tests {
             let opaque = "<dict><key>displayIdentifier</key><string>x.predictions</string>\
                           <key>elementType</key><string>appPredictions</string>\
                           <key>gridSize</key><string>small</string></dict>";
+            // A widget-like item has a page of its own (K8).
             let r = swapped(
                 &format!(
-                    "<array><array/><array>{opaque}{}{}</array></array>",
+                    "<array><array/><array>{opaque}</array><array>{}{}</array></array>",
                     app("x.a"),
                     app("x.b")
                 ),
                 &["x.a", "x.b"],
                 |base, _| {
-                    let p = &base.pages()[0];
-                    let page = crate::layout::Page::new(
-                        p.key(),
-                        p.tiles()[1..].to_vec(),
-                        crate::layout::Pins::default(),
-                    );
                     Layout::new(
                         base.grid().clone(),
                         Arc::new(base.dock().to_vec()),
-                        vec![Arc::new(page)],
+                        vec![base.pages()[1].clone()],
                     )
                     .unwrap()
                 },

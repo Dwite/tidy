@@ -13,7 +13,29 @@ use tidy_core::{
     Source, Udid, Validated, Validator, WireFlags, WirePayload, WriteContext, build_payload,
     decode_inventory, validate,
 };
-use tidy_sim::{LookupOptions, SetNote, SetOutcome, SetResult, SimDevice};
+use tidy_sim::{LookupOptions, SbState, SetNote, SetOutcome, SetResult, SimDevice, Slot};
+
+/// `state` with each widget-like item on a page of its own, after the page it was on. K8 refuses
+/// a page with a widget beside any other item, since no phone has shown when SpringBoard moves
+/// widgets (P25). The other items keep their cells and pins.
+pub fn widgets_alone(mut state: SbState) -> SbState {
+    let mut pages = Vec::new();
+    for mut page in std::mem::take(&mut state.pages) {
+        let (widgets, rest): (Vec<Slot>, Vec<Slot>) =
+            page.slots.into_iter().partition(|s| s.icon.is_widget());
+        page.slots = rest;
+        page.pins
+            .retain(|id, _| page.slots.iter().any(|s| &s.icon.id == id));
+        if !page.slots.is_empty() {
+            pages.push(page);
+        }
+        for w in widgets {
+            pages.push(tidy_sim::fixture::packed_page(&mut state, vec![w.icon]));
+        }
+    }
+    state.pages = pages;
+    state
+}
 
 pub fn udid() -> Udid {
     Udid::parse(tidy_sim::FAKE_UDID).expect("the fake UDID parses")

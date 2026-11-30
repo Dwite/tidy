@@ -204,11 +204,6 @@ pub(crate) struct Footing {
     pub(crate) pin: Option<Cell>,
 }
 
-/// Cells in use from which the fake SpringBoard reorders the widgets of a page it lays out
-/// again (P25, `tidy-sim` `apply::reflow`): widgets first, in reverse order, then the rest.
-/// Trigger and new order are `[sim]`: no source says what the phone does.
-pub(crate) const P25_REFLOW_CELLS: u32 = 20;
-
 /// How the unpinned items of a list find their cells. Pinned items take their cells first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rule {
@@ -269,9 +264,20 @@ pub(crate) fn cells_by(
 ///    [`Rule::InOrder`], and the two give the same cells: which one the phone uses is `[inf]`
 ///    (P16), so a page they disagree on is unproven;
 /// 3. those cells rise in list order, so a read lists the items in the order sent (P19);
-/// 4. on a page with [`P25_REFLOW_CELLS`] or more cells in use, the P25 reorder leaves the list
-///    as it is: at most one widget-like item, and it is first. Two or more widgets on such a
-///    page are refused, in any order: the reorder reverses them, so no order of them is kept.
+/// 4. a page with a widget-like item holds nothing else. SpringBoard may move the widgets of a
+///    page it lays out again (P25), and no device evidence says when or how, so a page with a
+///    widget and any other item is unproven: a lone item is the only list no reorder changes.
+///
+/// # P25, the future relaxation
+///
+/// What is known of P25 comes from IS (`state.py:393-429`) and the fake SpringBoard
+/// (`tidy-sim` `apply::reflow`): a page with 20 or more cells in use is laid out again with its
+/// widgets first, in reverse order, then the other items. Under that rule a page with fewer
+/// than 20 cells in use, or with one widget that is already first, keeps its order, and round 3
+/// accepted both. Neither the 20-cell trigger nor "a leading widget stays put" has been seen on
+/// a phone, so rule 4 refuses them until a device test shows them. With that evidence, rule 4
+/// can become: on a page with 20 or more cells in use, at most one widget-like item, and it is
+/// first. A real phone without widgets never meets rule 4.
 pub(crate) fn placement_provable(grid: &Grid, items: &[Footing]) -> bool {
     let Some(shapes) = items
         .iter()
@@ -291,10 +297,8 @@ pub(crate) fn placement_provable(grid: &Grid, items: &[Footing]) -> bool {
     ) else {
         return false;
     };
-    let used: u32 = shapes.iter().map(|s| u32::from(s.cells())).sum();
-    let widgets = items.iter().filter(|f| f.widget).count();
-    let reflows = used >= P25_REFLOW_CELLS && (widgets > 1 || widgets == 1 && !items[0].widget);
-    first == in_order && first.windows(2).all(|w| w[0] < w[1]) && !reflows
+    let may_reflow = items.len() > 1 && items.iter().any(|f| f.widget);
+    first == in_order && first.windows(2).all(|w| w[0] < w[1]) && !may_reflow
 }
 
 #[cfg(test)]

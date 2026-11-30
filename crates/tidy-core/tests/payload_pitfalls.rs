@@ -4,7 +4,8 @@
 //!   hazard in the sim. This proves the oracle still bites on this data.
 //! - `pNN_tidy_avoids_*`: the real `validate` and `build_payload` pass on the same profile.
 //!
-//! The phone is the Demo seed of `tidy-sim` with the strict-date oracle on. All ids are fake.
+//! The phone is the Demo seed of `tidy-sim`, each widget on a page of its own (K8), with the
+//! strict-date oracle on. All ids are fake.
 
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use plist::{Dictionary, Value};
-use sim_kit::{inventory, is_failure, payload, plan, read, send, udid, uuids};
+use sim_kit::{inventory, is_failure, payload, plan, read, send, udid, uuids, widgets_alone};
 use tidy_core::{
     Cell, DatePrecision, Grid, HelperList, ItemId, Layout, Page, PageUuid, Pins, PlistFormat,
     RawInventory, RawReply, Rejection, Session, Source, Tile, Validated, Violation, WebItemRemoval,
@@ -25,7 +26,7 @@ use tidy_sim::{Quirks, Reject, SetNote, SetOutcome, SimDevice};
 
 fn dev(q: &Quirks) -> SimDevice {
     SimDevice::new(
-        demo(),
+        widgets_alone(demo()),
         Quirks {
             reject_fractional_dates: true,
             ..q.clone()

@@ -16,6 +16,9 @@ bytes = "1"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
 proptest = "1"
+# Counts what a test allocates (`tidy-core` `tests/payload_alloc.rs`): the workspace forbids the
+# `unsafe` a test-local global allocator needs.
+stats_alloc = "0.1"
 criterion = { version = "0.8", default-features = false }
 # SHA-256 for the layout fingerprint (O§6). Pure Rust, no I/O.
 sha2 = "0.11"

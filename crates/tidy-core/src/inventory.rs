@@ -63,7 +63,7 @@ impl AppType {
 /// One installed app or placeholder.
 // Each flag is a separate Installation Proxy attribute.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InstalledApp {
     pub bundle: BundleId,
     /// `CFBundleDisplayName`, else `CFBundleName`, else the bundle id. Untrusted text (G17).
@@ -77,6 +77,22 @@ pub struct InstalledApp {
     pub placeholder: bool,
     /// On the helper list (P11).
     pub helper: bool,
+}
+
+/// Shapes only: the lengths of the bundle id and the name, the type and the flags. No text from
+/// the phone (G17).
+impl std::fmt::Debug for InstalledApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstalledApp")
+            .field("bundle_len", &self.bundle.as_str().len())
+            .field("name_len", &self.name.len())
+            .field("kind", &self.kind.as_str())
+            .field("hidden", &self.hidden)
+            .field("offloaded", &self.offloaded)
+            .field("placeholder", &self.placeholder)
+            .field("helper", &self.helper)
+            .finish()
+    }
 }
 
 impl InstalledApp {

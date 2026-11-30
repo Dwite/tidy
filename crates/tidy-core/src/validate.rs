@@ -619,6 +619,9 @@ struct Facts {
     pinned: bool,
     /// Item ids of the page, for the duplicate check.
     ids: Vec<String>,
+    /// Ids of the icons of the page, as the [`Keep`] walk classifies them: the only items that
+    /// cover an installed app. Never a widget's or a folder's.
+    icons: Vec<String>,
     /// Widget settings ids of the page (K6) and the widget of each, for the repeat check.
     settings: Vec<(String, ItemId)>,
     /// Source opaque items this page keeps in place, by cell.
@@ -887,6 +890,12 @@ impl<'a> Validator<'a> {
                 for (id, n) in counts {
                     f.ids.extend(std::iter::repeat_n(id, n));
                 }
+                // A locked page that breaks a rule is refused on its own (unsendable).
+                let mut seen = Seen::default();
+                for v in raw {
+                    let _ = self.keep().item(v, Site::Page, &mut seen);
+                }
+                f.icons.extend(seen.icons.iter().map(|id| (*id).to_owned()));
             }
             return f;
         }
@@ -953,11 +962,9 @@ impl<'a> Validator<'a> {
                     (&built, fo.id())
                 }
             };
-            Self::kept(
-                self.keep().dict(wire, Site::Dock, &mut Seen::default()),
-                id,
-                &mut f,
-            );
+            let mut seen = Seen::default();
+            Self::kept(self.keep().dict(wire, Site::Dock, &mut seen), id, &mut f);
+            f.icons.extend(seen.icons.iter().map(|id| (*id).to_owned()));
         }
         f
     }
@@ -1005,6 +1012,7 @@ impl<'a> Validator<'a> {
         Self::kept(self.keep().dict(wire, Site::Page, &mut seen), t.id(), f);
         f.settings
             .extend(seen.settings.iter().map(|u| ((*u).to_owned(), t.id())));
+        f.icons.extend(seen.icons.iter().map(|id| (*id).to_owned()));
     }
 
     /// A broken [`Keep`] rule as a violation. An app that is not installed or is a helper gets
@@ -1259,6 +1267,7 @@ fn locked_raw(reply: &RawReply, src: &Layout) -> (HashMap<PageKey, Vec<Value>>, 
 #[derive(Default)]
 struct Aggregate {
     ids: Vec<String>,
+    icons: Vec<String>,
     settings: Vec<(String, ItemId)>,
     new_apps: Vec<ItemId>,
     web: HashSet<ItemId>,
@@ -1267,16 +1276,17 @@ struct Aggregate {
 }
 
 impl Aggregate {
-    /// Every item on the screen, by the id SpringBoard knows it by (`displayIdentifier`, else
-    /// `bundleIdentifier`): apps, offloaded apps, web clips, web apps, widgets, locked page
-    /// items. A web app's `bundleIdentifier` names its owner app, which is not on the screen by
-    /// it.
+    /// Every icon on the screen, by the id SpringBoard knows it by (`displayIdentifier`, else
+    /// `bundleIdentifier`): apps, offloaded apps, web clips and web apps, locked pages included.
+    /// These are the items that cover an installed app; a widget or a folder never does (K3). A
+    /// web app's `bundleIdentifier` names its owner app, which is not on the screen by it.
     fn on_screen(&self) -> HashSet<&str> {
-        self.ids.iter().map(String::as_str).collect()
+        self.icons.iter().map(String::as_str).collect()
     }
 
     fn add(&mut self, f: &Facts) {
         self.ids.extend(f.ids.iter().cloned());
+        self.icons.extend(f.icons.iter().cloned());
         self.settings.extend(f.settings.iter().cloned());
         self.new_apps.extend(f.new_apps.iter().cloned());
         self.web.extend(f.web.iter().cloned());

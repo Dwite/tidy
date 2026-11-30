@@ -306,6 +306,11 @@ impl Budget {
         self.add((1, s.len()))
     }
 
+    /// One integer, real, Boolean or date that is not checked for range.
+    pub(crate) fn scalar(&mut self) -> Result<(), FrameError> {
+        self.add((1, 1))
+    }
+
     /// Events and expanded bytes charged so far.
     #[cfg(test)]
     pub(crate) fn totals(&self) -> (usize, usize) {

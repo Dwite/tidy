@@ -233,9 +233,10 @@ fn predictions() -> String {
 
 #[test]
 fn f4_an_opaque_item_keeps_its_fractional_date() {
+    // A widget-like item has a page of its own (K8).
     let src = read_of(state(
         &[app("x.dock")],
-        &[vec![predictions(), app("x.one"), app("x.two")]],
+        &[vec![predictions()], vec![app("x.one"), app("x.two")]],
     ));
     let inv = inventory(&IDS);
     assert!(matches!(
@@ -245,6 +246,7 @@ fn f4_an_opaque_item_keeps_its_fractional_date() {
     let v = plan(&src, &inv, src.layout(), WireFlags::default()).unwrap();
     let built = build_payload(&v, &inv, &mut uuids()).unwrap();
     let page = iconlists(&built)[0].as_array().unwrap();
+    let apps = iconlists(&built)[1].as_array().unwrap();
     let read = src.reply.value().as_array().unwrap()[1].as_array().unwrap();
     // The opaque item is byte for byte the read's, date included.
     assert_eq!(page[0], read[0]);
@@ -255,7 +257,7 @@ fn f4_an_opaque_item_keeps_its_fractional_date() {
     );
     // Only the modeled `iconModDate` of an app is cut.
     assert_eq!(
-        date(&page[1], "iconModDate"),
+        date(&apps[0], "iconModDate"),
         Value::Date(Date::from_xml_format("2026-09-01T10:00:01Z").unwrap())
     );
 }
@@ -264,19 +266,16 @@ fn f4_an_opaque_item_keeps_its_fractional_date() {
 fn f4_an_opaque_item_cannot_be_dropped_or_moved() {
     let src = read_of(state(
         &[app("x.dock")],
-        &[vec![predictions(), app("x.one"), app("x.two")]],
+        &[vec![predictions()], vec![app("x.one"), app("x.two")]],
     ));
     let inv = inventory(&IDS);
     let base = src.layout();
-    let p = &base.pages()[0];
 
     // Dropped through the checked constructor: the layout is valid, the write is not.
-    let without =
-        tidy_core::Page::new(p.key(), p.tiles()[1..].to_vec(), tidy_core::Pins::default());
     let dropped = Layout::new(
         base.grid().clone(),
         Arc::new(base.dock().to_vec()),
-        vec![Arc::new(without)],
+        vec![base.pages()[1].clone()],
     )
     .unwrap();
     let v = violations(&src, &inv, &dropped);
@@ -294,9 +293,9 @@ fn f4_an_opaque_item_cannot_be_dropped_or_moved() {
         "{v:?}"
     );
 
-    // An app after it leaves it in place.
+    // An app on another page leaves it in place.
     let icon = inv.library_icon("x.lib").unwrap();
-    let after = base.from_library(icon, page_place(base, 0, 3)).unwrap();
+    let after = base.from_library(icon, page_place(base, 1, 2)).unwrap();
     assert_eq!(violations(&src, &inv, &after), []);
 }
 
@@ -511,7 +510,8 @@ fn shared_blob_state() -> Value {
     one.insert("displayIdentifier".into(), "x.one".into());
     Value::Array(vec![
         Value::Array(vec![]),
-        Value::Array(vec![Value::Dictionary(item), Value::Dictionary(one)]),
+        Value::Array(vec![Value::Dictionary(item)]),
+        Value::Array(vec![Value::Dictionary(one)]),
     ])
 }
 
@@ -556,7 +556,7 @@ fn f7_a_request_deeper_than_the_write_limit_is_refused() {
          <key>elementType</key><string>appPredictions</string>\
          <key>gridSize</key><string>medium</string><key>nest</key>{nest}</dict>"
     );
-    let src = read_of(state(&[], &[vec![item, app("x.one")]]));
+    let src = read_of(state(&[], &[vec![item], vec![app("x.one")]]));
     let inv = inventory(&["x.one"]);
     let v = plan(&src, &inv, src.layout(), WireFlags::default()).unwrap();
     assert_eq!(
@@ -756,12 +756,12 @@ fn r2_f4_a_malformed_unique_identifier_is_refused() {
         "<key>uniqueIdentifier</key><string></string>",
         "<key>uniqueIdentifier</key><integer>3</integer>",
     ] {
-        let src = read_of(state(&[], &[vec![widget(unique), app("x.one")]]));
+        let src = read_of(state(&[], &[vec![widget(unique)], vec![app("x.one")]]));
         let v = refused(&src, &inv);
         assert!(not_kept(&v, KeepRule::WidgetId), "{unique}: {v:?}");
     }
     // No `uniqueIdentifier` at all: the P12 repair adds one, and the write goes.
-    let src = read_of(state(&[], &[vec![widget(""), app("x.one")]]));
+    let src = read_of(state(&[], &[vec![widget("")], vec![app("x.one")]]));
     let v = plan(&src, &inv, src.layout(), WireFlags::default()).unwrap();
     let built = build_payload(&v, &inv, &mut uuids()).unwrap();
     let w = iconlists(&built)[0].as_array().unwrap()[0]

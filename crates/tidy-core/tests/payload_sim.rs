@@ -14,7 +14,7 @@ use plist::{Dictionary, Value};
 use proptest::prelude::*;
 use sim_kit::{
     cut_icon_dates, inventory, is_failure, payload, plan, read, refused_for_placement, send, uuids,
-    with_validator,
+    widgets_alone, with_validator,
 };
 use tidy_core::{
     Cell, Container, DockTile, Folder, Icon, IconKind, ItemId, Layout, Place, PlistFormat, Session,
@@ -391,9 +391,14 @@ fn profile(ix: usize) -> Quirks {
         .clone()
 }
 
+/// A seeded sim phone. On an even seed each widget-like item has a page of its own: K8 refuses
+/// a widget beside any other item (P25), so without such phones few widget cases would land.
 fn phone(quirks: &Quirks, seed: u64, pages: usize, folders: usize, widgets: usize) -> SimDevice {
     let mut state = synth(seed, pages, folders, widgets);
     tidy_sim::fixture::add_app_predictions_if(&mut state, quirks);
+    if seed.is_multiple_of(2) {
+        state = widgets_alone(state);
+    }
     SimDevice::new(state, quirks.clone())
 }
 
