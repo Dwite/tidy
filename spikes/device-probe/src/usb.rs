@@ -16,7 +16,9 @@ use idevice::{
 
 use crate::{
     Target, Via,
-    output::{describe_png, ms, out_dir, redact_udid, save_icon_state, timestamp},
+    output::{
+        describe_png, ms, out_dir, redact_udid, save_icon_state, scrub, scrub_text, timestamp,
+    },
     summary::Summary,
 };
 
@@ -27,8 +29,13 @@ async fn devices() -> anyhow::Result<(UsbmuxdAddr, Vec<UsbmuxdDevice>)> {
     let mut mux = addr
         .connect(0)
         .await
+        .map_err(scrub)
         .context("connect to usbmuxd (/var/run/usbmuxd)")?;
-    let devices = mux.get_devices().await.context("usbmuxd ListDevices")?;
+    let devices = mux
+        .get_devices()
+        .await
+        .map_err(scrub)
+        .context("usbmuxd ListDevices")?;
     Ok((addr, devices))
 }
 
@@ -38,14 +45,14 @@ fn connection_label(c: &Connection) -> String {
         // The IP is a private LAN address; print only the family.
         Connection::Network(ip) if ip.is_ipv4() => "Network (IPv4)".into(),
         Connection::Network(_) => "Network (IPv6)".into(),
-        Connection::Unknown(s) => format!("Unknown ({s})"),
+        Connection::Unknown(s) => format!("Unknown ({})", scrub_text(s)),
     }
 }
 
 /// Picks one usbmuxd entry for `target` and returns a provider for it.
 pub async fn select(target: &Target) -> anyhow::Result<(UsbmuxdDevice, UsbmuxdProvider)> {
     let (addr, all) = devices().await?;
-    let mut candidates: Vec<UsbmuxdDevice> = all
+    let candidates: Vec<UsbmuxdDevice> = all
         .into_iter()
         .filter(|d| match &target.udid {
             Some(u) => d.udid == *u || d.udid.ends_with(u.as_str()),
@@ -57,20 +64,17 @@ pub async fn select(target: &Target) -> anyhow::Result<(UsbmuxdDevice, UsbmuxdPr
             Via::Network => matches!(d.connection_type, Connection::Network(_)),
         })
         .collect();
-    // USB first: it is faster and does not depend on Wi-Fi sync settings.
-    candidates.sort_by_key(|d| d.connection_type != Connection::Usb);
-
-    let mut udids: Vec<&str> = candidates.iter().map(|d| d.udid.as_str()).collect();
-    udids.dedup();
-    match udids.len() {
-        0 => bail!(
+    let device = match <[UsbmuxdDevice; 1]>::try_from(one_entry_per_udid(candidates)) {
+        Ok([device]) => device,
+        Err(none) if none.is_empty() => bail!(
             "no matching device in usbmuxd. Connect the iPhone by USB, unlock it, and tap Trust. \
              Run `device-probe list` to see what usbmuxd reports."
         ),
-        1 => {}
-        n => bail!("{n} devices match; pass --udid (see `device-probe list --show-udid`)"),
-    }
-    let device = candidates.remove(0);
+        Err(many) => bail!(
+            "{} devices match; pass --udid (see `device-probe list --show-udid`)",
+            many.len()
+        ),
+    };
     let provider = device.to_provider(addr, LABEL);
     println!(
         "device: {} via {}",
@@ -78,6 +82,15 @@ pub async fn select(target: &Target) -> anyhow::Result<(UsbmuxdDevice, UsbmuxdPr
         connection_label(&device.connection_type)
     );
     Ok((device, provider))
+}
+
+/// Keeps one entry per UDID, the USB one when there is one: USB is faster
+/// and does not depend on Wi-Fi sync settings.
+fn one_entry_per_udid(mut entries: Vec<UsbmuxdDevice>) -> Vec<UsbmuxdDevice> {
+    entries.sort_by_key(|d| d.connection_type != Connection::Usb);
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|d| seen.insert(d.udid.clone()));
+    entries
 }
 
 pub async fn list(show_udid: bool) -> anyhow::Result<()> {
@@ -108,39 +121,43 @@ pub async fn list(show_udid: bool) -> anyhow::Result<()> {
         let provider = d.to_provider(addr.clone(), LABEL);
         match lockdown_info(&provider).await {
             Ok(info) => println!("  {info}"),
-            Err(e) => println!("  lockdown: {e:#}"),
+            Err(e) => println!("  lockdown: {}", scrub_text(&format!("{e:#}"))),
         }
     }
     Ok(())
 }
 
-/// Name, iOS version and model. Needs a pairing record for the session;
-/// without one, only the unauthenticated values come back.
+/// iOS version, build and model. Needs a pairing record for the session;
+/// without one, only the unauthenticated values come back. The device name
+/// is personal data, so the probe never asks for it.
 async fn lockdown_info(provider: &UsbmuxdProvider) -> anyhow::Result<String> {
     let t = Instant::now();
     let mut lockdown = LockdownClient::connect(provider)
         .await
+        .map_err(scrub)
         .context("connect lockdown")?;
     let session = match provider.get_pairing_file().await {
         Ok(pf) => match lockdown.start_session(&pf).await {
             Ok(_) => "session ok".to_string(),
-            Err(e) => format!("session failed: {e}"),
+            Err(e) => format!("session failed: {}", scrub_text(&e.to_string())),
         },
-        Err(e) => format!("no pair record ({e}); unlock the phone and tap Trust"),
+        Err(e) => format!(
+            "no pair record ({}); unlock the phone and tap Trust",
+            scrub_text(&e.to_string())
+        ),
     };
     let mut get = async |key: &str| match lockdown.get_value(Some(key), None).await {
         Ok(v) => v
             .as_string()
             .map(str::to_string)
-            .unwrap_or_else(|| format!("{v:?}")),
-        Err(e) => format!("<{e}>"),
+            .unwrap_or_else(|| scrub_text(&format!("{v:?}"))),
+        Err(e) => format!("<{}>", scrub_text(&e.to_string())),
     };
-    let name = get("DeviceName").await;
     let version = get("ProductVersion").await;
     let build = get("BuildVersion").await;
     let model = get("ProductType").await;
     Ok(format!(
-        "name {name:?}  iOS {version} ({build})  model {model}  [{session}, {}]",
+        "iOS {version} ({build})  model {model}  [{session}, {}]",
         ms(t.elapsed())
     ))
 }
@@ -152,6 +169,7 @@ async fn springboard(
     let t = Instant::now();
     let sb = SpringBoardServicesClient::connect(&provider)
         .await
+        .map_err(scrub)
         .context("lockdown session + start com.apple.springboardservices")?;
     let connect = t.elapsed();
     println!(
@@ -176,6 +194,7 @@ pub async fn read_with(
     let state = sb
         .get_icon_state(format_version)
         .await
+        .map_err(scrub)
         .context("getIconState")?;
     println!(
         "get_icon_state (formatVersion {:?}): {}",
@@ -210,7 +229,11 @@ pub async fn icons(target: &Target, bundle_ids: &[String]) -> anyhow::Result<()>
                     path.display()
                 );
             }
-            Err(e) => println!("icon #{i}: error {e} after {}", ms(t.elapsed())),
+            Err(e) => println!(
+                "icon #{i}: error {} after {}",
+                scrub_text(&e.to_string()),
+                ms(t.elapsed())
+            ),
         }
     }
     println!(
@@ -227,6 +250,7 @@ pub async fn wallpaper(target: &Target) -> anyhow::Result<()> {
     let png = sb
         .get_home_screen_wallpaper_preview_pngdata()
         .await
+        .map_err(scrub)
         .context("getWallpaperPreviewImage homescreen")?;
     let elapsed = t.elapsed();
     let path = out_dir()?.join(format!("wallpaper-{}.png", timestamp()));
@@ -238,4 +262,36 @@ pub async fn wallpaper(target: &Target) -> anyhow::Result<()> {
         path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::*;
+
+    fn entry(udid: &str, connection_type: Connection) -> UsbmuxdDevice {
+        UsbmuxdDevice {
+            connection_type,
+            udid: udid.into(),
+            device_id: 0,
+        }
+    }
+
+    #[test]
+    fn one_entry_per_udid_across_the_whole_list() {
+        let network = Connection::Network(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let kept = one_entry_per_udid(vec![
+            entry("A", network.clone()),
+            entry("A", Connection::Usb),
+            entry("B", Connection::Usb),
+            entry("A", network.clone()),
+            entry("C", network),
+        ]);
+        let shape: Vec<(&str, bool)> = kept
+            .iter()
+            .map(|d| (d.udid.as_str(), d.connection_type == Connection::Usb))
+            .collect();
+        assert_eq!(shape, vec![("A", true), ("B", true), ("C", false)]);
+    }
 }

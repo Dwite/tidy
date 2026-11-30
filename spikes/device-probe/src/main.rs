@@ -2,12 +2,14 @@
 //!
 //! Proves that the `idevice` crate can reach a real iPhone from macOS:
 //! usbmuxd discovery, lockdown, SpringBoard services, and the iOS 17+
-//! RemotePairing tunnel. Nothing in this crate sends `setIconState` or any
-//! other home-screen write; the only state it creates on the phone is the
-//! RemotePairing host record from `wifi-pair`, the same kind of record that
-//! tapping "Trust" creates.
+//! RemotePairing tunnel. Nothing in this crate writes the Home Screen
+//! (`read_only_guard` enforces it); the only state it creates on the phone is
+//! the RemotePairing host record from `wifi-pair`, the same kind of record
+//! that tapping "Trust" creates.
 
 mod output;
+#[cfg(test)]
+mod read_only_guard;
 mod summary;
 mod usb;
 mod wifi;
@@ -120,21 +122,5 @@ async fn main() -> anyhow::Result<()> {
             discovery,
             format_version,
         } => wifi::read(pairing_file, &discovery, format_version.as_deref()).await,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    /// The spike is read-only: no module may call `set_icon_state*`.
-    #[test]
-    fn never_calls_set_icon_state() {
-        for src in [
-            include_str!("usb.rs"),
-            include_str!("wifi.rs"),
-            include_str!("summary.rs"),
-            include_str!("output.rs"),
-        ] {
-            assert!(!src.contains(".set_icon_state"));
-        }
     }
 }

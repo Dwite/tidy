@@ -113,6 +113,10 @@ impl Summary {
     }
 }
 
+/// Order follows docs/design/icon-state.md section 3: widget and stack
+/// shapes first, then an explicit folder marker. On iOS 26, widgets, stacks
+/// and some apps carry an (often empty) `iconLists`, so that key alone never
+/// makes an item a folder.
 fn classify(item: &Value) -> Kind {
     let Some(d) = item.as_dictionary() else {
         // Older formats list apps as bare bundle id strings.
@@ -122,14 +126,16 @@ fn classify(item: &Value) -> Kind {
             Kind::Other
         };
     };
-    if d.contains_key("iconLists") || d.get("listType").and_then(Value::as_string) == Some("folder")
-    {
-        Kind::Folder
-    } else if d.contains_key("gridSize")
+    let string = |key: &str| d.get(key).and_then(Value::as_string);
+    let icon_type = string("iconType");
+    if d.contains_key("elementType")
         || d.contains_key("elements")
-        || d.get("iconType").and_then(Value::as_string) == Some("custom")
+        || d.contains_key("gridSize")
+        || matches!(icon_type, Some("custom" | "widget"))
     {
         Kind::Widget
+    } else if string("listType") == Some("folder") || icon_type == Some("folder") {
+        Kind::Folder
     } else if d.contains_key("bundleIdentifier") || d.contains_key("displayIdentifier") {
         Kind::App
     } else {
@@ -199,6 +205,81 @@ mod tests {
         assert_eq!(s.widgets, 1);
         assert_eq!(s.widget_sizes.get("medium"), Some(&1));
         assert_eq!(s.other, 0);
+    }
+
+    fn one_page(items: Vec<Value>) -> Summary {
+        Summary::of(&Value::Array(vec![
+            Value::Array(vec![]),
+            Value::Array(items),
+        ]))
+        .unwrap()
+    }
+
+    fn s(v: &str) -> Value {
+        Value::String(v.into())
+    }
+
+    fn empty_lists() -> Value {
+        Value::Array(vec![])
+    }
+
+    #[test]
+    fn icon_lists_alone_is_not_a_folder() {
+        let widget = dict(&[
+            ("elementType", s("widget")),
+            ("iconType", s("custom")),
+            ("gridSize", s("small")),
+            ("iconLists", empty_lists()),
+        ]);
+        let stack = dict(&[
+            ("iconType", s("custom")),
+            ("gridSize", s("large")),
+            (
+                "elements",
+                Value::Array(vec![dict(&[("widgetIdentifier", s("w"))])]),
+            ),
+            ("iconLists", empty_lists()),
+        ]);
+        let app = dict(&[
+            ("bundleIdentifier", s("a")),
+            ("displayIdentifier", s("a")),
+            ("iconLists", empty_lists()),
+        ]);
+        let bare = dict(&[("iconLists", empty_lists())]);
+
+        let sum = one_page(vec![widget, stack, app, bare]);
+        assert_eq!(sum.folders, 0);
+        assert_eq!(sum.widgets, 2);
+        assert_eq!(sum.widget_sizes.get("small"), Some(&1));
+        assert_eq!(sum.widget_sizes.get("large"), Some(&1));
+        assert_eq!(sum.apps, 1);
+        assert_eq!(sum.other, 1);
+    }
+
+    #[test]
+    fn any_element_type_is_widget_like() {
+        let predictions = dict(&[
+            ("elementType", s("appPredictions")),
+            ("bundleIdentifier", s("a")),
+        ]);
+        let sum = one_page(vec![predictions]);
+        assert_eq!((sum.widgets, sum.apps), (1, 0));
+    }
+
+    #[test]
+    fn legacy_icon_type_folder_is_a_folder() {
+        let folder = dict(&[
+            ("iconType", s("folder")),
+            (
+                "iconLists",
+                Value::Array(vec![Value::Array(vec![s("legacy.app")])]),
+            ),
+        ]);
+        let sum = one_page(vec![folder]);
+        assert_eq!(sum.folders, 1);
+        assert_eq!(sum.folder_pages, 1);
+        assert_eq!(sum.folder_items, 1);
+        assert_eq!(sum.apps, 1);
     }
 
     #[test]

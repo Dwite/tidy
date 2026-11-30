@@ -8,9 +8,11 @@
 //!    then open `com.apple.springboardservices.shim.remote`.
 
 use std::{
+    fs::{DirBuilder, OpenOptions},
     future::Future,
+    io::Write,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -28,7 +30,11 @@ use idevice::{
 };
 use tokio::net::TcpStream;
 
-use crate::{Target, output::ms, usb};
+use crate::{
+    Target,
+    output::{ms, scrub},
+    usb,
+};
 
 /// Name this Mac uses in the phone's RemotePairing host list.
 const HOST_NAME: &str = "tidy-device-probe";
@@ -65,7 +71,7 @@ async fn step<T, E: std::fmt::Display>(
     let out = tokio::time::timeout(STEP_TIMEOUT, fut)
         .await
         .map_err(|_| anyhow!("{name}: timed out after {STEP_TIMEOUT:?}"))?
-        .map_err(|e| anyhow!("{name}: {e}"))?;
+        .map_err(|e| scrub(e).context(name.to_string()))?;
     println!("{name}: {}", ms(t.elapsed()));
     Ok(out)
 }
@@ -86,7 +92,7 @@ pub async fn pair(
                 RemotePairingLockdownService::connect(&provider),
             )
             .await?;
-            let mut client = service.into_client(HOST_NAME)?;
+            let mut client = service.into_client(HOST_NAME).map_err(scrub)?;
             // The USB link is already trusted, so the phone shows no PIN.
             step(
                 "RPPairing pair-setup over USB",
@@ -107,23 +113,45 @@ pub async fn pair(
                     line.trim().to_string()
                 })
                 .await
+                .map_err(scrub)
                 .context("RPPairing pair-setup over Wi-Fi")?;
         }
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    rpf.write_to_file(&path).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    write_private(&path, &rpf.to_bytes())
+        .with_context(|| format!("write pairing file {}", path.display()))?;
     println!(
         "paired as {HOST_NAME:?}; pairing file saved to {}",
         path.display()
     );
     Ok(())
+}
+
+/// Writes the pairing keys so that no other user can read them at any
+/// point: the parent directory is created `0700` and the file is opened
+/// `0600` before the first byte goes in. `mode` only applies when the file is
+/// new, so an existing file is narrowed to `0600` before it is written.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut dir = DirBuilder::new();
+    dir.recursive(true);
+    let mut file = OpenOptions::new();
+    file.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        dir.mode(0o700);
+        file.mode(0o600);
+    }
+    if let Some(parent) = path.parent() {
+        dir.create(parent)?;
+    }
+    let mut file = file.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// `--addr`, or every IPv4 `_remotepairing._tcp` endpoint seen while browsing.
@@ -176,6 +204,7 @@ pub async fn read(
     let path = pairing_file.map_or_else(default_pairing_file, Ok)?;
     let mut rpf = RpPairingFile::read_from_file(&path)
         .await
+        .map_err(scrub)
         .with_context(|| {
             format!(
                 "read {} (run `device-probe wifi-pair` first)",
@@ -260,4 +289,39 @@ async fn read_from(
     // Keep the control channel open until the tunnel work is done.
     drop(rpc);
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn pairing_file_is_private_when_new_and_when_replaced() {
+        let root = std::env::temp_dir().join(format!(
+            "device-probe-test-{}-{}",
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        let dir = root.join("nested/keys");
+        let path = dir.join("rp_pairing_file.plist");
+
+        write_private(&path, b"first").unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"second").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

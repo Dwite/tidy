@@ -2,7 +2,18 @@
 
 `device-probe` checks that the [`idevice`](https://github.com/jkcoxson/idevice) crate can read a real iPhone Home Screen from macOS, over USB and over Wi-Fi.
 
-The probe is read-only. It never sends `setIconState` and has no code path that changes the Home Screen. A unit test (`never_calls_set_icon_state`) fails if a module calls `set_icon_state*`. The only state it creates on the phone is the RemotePairing host record from `wifi-pair`, the same kind of record that tapping **Trust** creates.
+The probe is read-only. It never sends `setIconState` and has no code path that changes the Home Screen. The test module `src/read_only_guard.rs` scans every `.rs` file under `src/` and fails on:
+
+- Home Screen writes: `set_icon_state*`, `setIconState`, `iconState`.
+- Raw sends and raw socket access: `send_raw*`, `send_plist`, `send_bplist`, `send_receive*`, `.idevice`, a `"command"` key.
+- Install and uninstall services, and the idevice features that add them.
+- Pairing record deletion: `unpair`, `delete_pair_record`, `remove_value`, `remove_file`, `.remove(`.
+- Any call of a request-sending idevice client method that is not on its allow-list of reads (`get_devices`, `get_pairing_file`, `get_value`, `start_session`, `get_icon_state`, `get_icon_pngdata`, `get_home_screen_wallpaper_preview_pngdata`, `attempt_pair_verify`, `validate_pairing`, `create_tcp_listener`). Each allowed read must be in use.
+- Pair-setup code in the `wifi-read` path.
+
+The probe has no raw send. If a read ever needs one, it must go through one function that takes a closed enum of read-only commands, and the guard must allow that function.
+
+The only state the probe creates is the RemotePairing pairing record from `wifi-pair` (see [Pairing record](#pairing-record)).
 
 ## Dependency pin
 
@@ -24,7 +35,7 @@ cargo test
 
 | Command | Path | Output |
 | --- | --- | --- |
-| `list [--show-udid]` | usbmuxd `ListDevices`, then lockdown per device | UDID (redacted unless `--show-udid`), name, iOS version, build, model, connection type |
+| `list [--show-udid]` | usbmuxd `ListDevices`, then lockdown per device | UDID (redacted unless `--show-udid`), iOS version, build, model, connection type. Never the device name |
 | `read [--udid X] [--via any\|usb\|network] [--format-version N]` | usbmuxd → lockdown session → `com.apple.springboardservices` → `getIconState` | `out/<timestamp>.plist` (binary) and `out/<timestamp>.xml.plist`, summary, timings |
 | `icons [--udid X] <bundle-id>...` | same service, `getIconPNGData` | `out/icons-<timestamp>/NNN.png` in argument order, size and timing per icon |
 | `wallpaper [--udid X]` | same service, `getWallpaperPreviewImage homescreen` | `out/wallpaper-<timestamp>.png` |
@@ -39,7 +50,9 @@ The summary prints counts and Apple's key names only: dock count, page count, it
 
 `out/` holds the user's Home Screen layout, icons and wallpaper. Git ignores `spikes/device-probe/out/`. Do not commit or paste its files.
 
-The RPPairing keys file holds a private key. It lives outside the repo, by default at `~/Library/Application Support/tidy/device-probe/rp_pairing_file.plist`, with mode `0600`.
+Standard output never shows the device name. It shows the UDID redacted to its first and last 4 characters; `list --show-udid` shows it in full. Device and transport error text is cut to 200 characters, and reverse-DNS tokens with 2 or more dots and a letter (bundle ids) and long hex runs (UDIDs) are replaced before printing. Counts, timings, key names and grid sizes are printed as they are.
+
+The RPPairing keys file holds a private key. It lives outside the repo, by default at `~/Library/Application Support/tidy/device-probe/rp_pairing_file.plist`. The probe creates missing parent directories with mode `0700` and opens the file with mode `0600` before it writes any bytes.
 
 ## Wi-Fi setup (iOS 17+)
 
@@ -52,7 +65,21 @@ The RPPairing keys file holds a private key. It lives outside the repo, by defau
 
 `wifi-pair --transport wifi` pairs without USB through `_remotepairing._tcp` and asks for the PIN that the phone shows. This variant is untested.
 
-To remove the record, delete the keys file. The phone keeps the host entry `tidy-device-probe` until you reset trust (Settings → General → Transfer or Reset iPhone → Reset → Reset Location & Privacy).
+`wifi-read` never does pair-setup and never asks for a PIN. It only does pair-verify with the existing keys file. If the phone does not accept those keys, `wifi-read` stops with an error.
+
+## Pairing record
+
+`wifi-pair` creates a persistent pairing record. This is by design: Wi-Fi access needs it. It has two halves:
+
+- On the phone: a RemotePairing host entry named `tidy-device-probe`. It stays after the probe exits, like the record that tapping **Trust** creates.
+- On the Mac: the RPPairing keys file, by default `~/Library/Application Support/tidy/device-probe/rp_pairing_file.plist` (or the `--pairing-file` path).
+
+To remove the record:
+
+1. On the phone, open Settings → General → Transfer or Reset iPhone → Reset → Reset Location & Privacy. This removes the trust of every computer, not only this one.
+2. On the Mac, delete the keys file: `rm "$HOME/Library/Application Support/tidy/device-probe/rp_pairing_file.plist"`.
+
+Delete the keys file alone, and the phone keeps the host entry. Reset the phone alone, and the keys file stops working (`wifi-read` fails at pair-verify).
 
 ## Findings (2026-11-30, macOS 27.2.1, Apple Silicon)
 
