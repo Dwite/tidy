@@ -220,8 +220,12 @@ const REQUEST_COST: (usize, usize) = (
     "command".len() + "setIconState".len() + "iconState".len() + 2,
 );
 
-/// Running totals of a request while it is assembled. Each item is charged before it is
-/// copied, so a request over [`WriteLimits`] stops before the copy, not after.
+/// Running totals of a request while it is assembled: events, expanded bytes, nesting and
+/// date range, the same rule [`frame_within`] checks on the finished state. The encoder charges
+/// each part before it copies it, generated keys and the `ignored` list included, so a request
+/// over [`WriteLimits`] stops before the copy, not after.
+///
+/// Depth is that of the request: the request dictionary is 1, the icon state 2.
 pub(crate) struct Budget {
     nodes: usize,
     expanded: usize,
@@ -253,14 +257,30 @@ impl Budget {
         Ok(())
     }
 
-    /// Charge `v` and everything in it. Stops at the first limit it passes.
-    pub(crate) fn charge(&mut self, v: &Value) -> Result<(), FrameError> {
-        let mut work = vec![v];
-        while let Some(v) = work.pop() {
+    fn nest(&self, depth: usize) -> Result<(), FrameError> {
+        if depth > self.limits.max_depth {
+            return Err(FrameError::TooDeep {
+                max: self.limits.max_depth,
+            });
+        }
+        Ok(())
+    }
+
+    /// Charge `v`, a value at `depth`, and everything in it. Stops at the first limit it passes.
+    pub(crate) fn charge(&mut self, v: &Value, depth: usize) -> Result<(), FrameError> {
+        let mut work = vec![(v, depth)];
+        while let Some((v, depth)) = work.pop() {
             self.add(own_cost(v))?;
             match v {
-                Value::Array(items) => work.extend(items),
-                Value::Dictionary(d) => work.extend(d.values()),
+                Value::Array(items) => {
+                    self.nest(depth)?;
+                    work.extend(items.iter().map(|x| (x, depth + 1)));
+                }
+                Value::Dictionary(d) => {
+                    self.nest(depth)?;
+                    work.extend(d.values().map(|x| (x, depth + 1)));
+                }
+                Value::Date(d) if !date_in_xml_range(*d) => return Err(FrameError::DateOutOfRange),
                 _ => {}
             }
         }
@@ -268,41 +288,35 @@ impl Budget {
     }
 
     /// [`Budget::charge`] for a dictionary not wrapped in a [`Value`].
-    pub(crate) fn charge_dict(&mut self, d: &Dictionary) -> Result<(), FrameError> {
+    pub(crate) fn charge_dict(&mut self, d: &Dictionary, depth: usize) -> Result<(), FrameError> {
         self.add(dict_cost(d))?;
-        d.values().try_for_each(|v| self.charge(v))
+        self.nest(depth)?;
+        d.values().try_for_each(|v| self.charge(v, depth + 1))
+    }
+
+    /// An empty array or dictionary at `depth`: its start and end. Its items and keys are
+    /// charged on their own.
+    pub(crate) fn shell(&mut self, depth: usize) -> Result<(), FrameError> {
+        self.add((2, 2))?;
+        self.nest(depth)
+    }
+
+    /// One dictionary key, or one string.
+    pub(crate) fn text(&mut self, s: &str) -> Result<(), FrameError> {
+        self.add((1, s.len()))
+    }
+
+    /// Events and expanded bytes charged so far.
+    #[cfg(test)]
+    pub(crate) fn totals(&self) -> (usize, usize) {
+        (self.nodes, self.expanded)
     }
 }
 
 /// Walk `state` as the icon state of a request (depth 2) and check it against `limits`, before
 /// anything copies or writes it. Counts match the parse in [`crate::RawReply::parse_with`].
 fn check_request(state: &Value, limits: &WriteLimits) -> Result<(), FrameError> {
-    let mut budget = Budget::new(limits);
-    let mut work: Vec<(&Value, usize)> = vec![(state, 2)];
-    while let Some((v, depth)) = work.pop() {
-        budget.add(own_cost(v))?;
-        match v {
-            Value::Array(items) => {
-                if depth > limits.max_depth {
-                    return Err(FrameError::TooDeep {
-                        max: limits.max_depth,
-                    });
-                }
-                work.extend(items.iter().map(|x| (x, depth + 1)));
-            }
-            Value::Dictionary(d) => {
-                if depth > limits.max_depth {
-                    return Err(FrameError::TooDeep {
-                        max: limits.max_depth,
-                    });
-                }
-                work.extend(d.values().map(|x| (x, depth + 1)));
-            }
-            Value::Date(d) if !date_in_xml_range(*d) => return Err(FrameError::DateOutOfRange),
-            _ => {}
-        }
-    }
-    Ok(())
+    Budget::new(limits).charge(state, 2)
 }
 
 /// A buffer that refuses to grow past `max` bytes.

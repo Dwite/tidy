@@ -13,14 +13,15 @@ use std::collections::{BTreeSet, HashMap};
 use plist::{Dictionary, Value};
 use proptest::prelude::*;
 use sim_kit::{
-    cut_icon_dates, inventory, is_failure, payload, plan, read, send, uuids, with_validator,
+    cut_icon_dates, inventory, is_failure, payload, plan, read, refused_for_placement, send, uuids,
+    with_validator,
 };
 use tidy_core::{
     Cell, Container, DockTile, Folder, Icon, IconKind, ItemId, Layout, Place, PlistFormat, Session,
     StateForm, Tile, Validator, Violation, WidgetBody, WireFlags, build_payload, place_page,
 };
 use tidy_sim::fixture::synth;
-use tidy_sim::{Quirks, SetNote, SimDevice};
+use tidy_sim::{Quirks, SimDevice};
 
 // ---- projection: a layout as comparable data --------------------------------------------------
 
@@ -117,10 +118,6 @@ fn dock(t: &DockTile) -> P {
     }
 }
 
-fn is_widget(p: &P) -> bool {
-    matches!(p, P::Leaf { widget: true, .. })
-}
-
 fn sorted(mut v: Vec<P>) -> Vec<String> {
     let mut out: Vec<String> = v.drain(..).map(|p| format!("{p:?}")).collect();
     out.sort();
@@ -131,15 +128,11 @@ fn sorted(mut v: Vec<P>) -> Vec<String> {
 ///
 /// - dates are whole seconds, folder and widget key order is the sim's;
 /// - a pinned page keeps its items, and the sim put each pinned item at its cell (P19);
-/// - after `WidgetsReflowed` (P25), the non-widget order and the widget set are equal;
+/// - round 3: no reorder is tolerated, `WidgetsReflowed` (P25) included: K8 refuses a page the
+///   sim would reorder, so an accepted page reads back in the order sent;
 /// - a stack's chosen element is not compared (P14).
-fn same_layout(
-    expected: &Layout,
-    actual: &Layout,
-    dev: &SimDevice,
-    notes: &[SetNote],
-) -> Result<(), String> {
-    same_layout_with(expected, actual, dev, notes, &|i| {
+fn same_layout(expected: &Layout, actual: &Layout, dev: &SimDevice) -> Result<(), String> {
+    same_layout_with(expected, actual, dev, &|i| {
         Err(format!(
             "page {i} is locked; this check has no source for it"
         ))
@@ -151,7 +144,6 @@ fn same_layout_with(
     expected: &Layout,
     actual: &Layout,
     dev: &SimDevice,
-    notes: &[SetNote],
     locked: &dyn Fn(usize) -> Result<(), String>,
 ) -> Result<(), String> {
     let (ed, ad): (Vec<P>, Vec<P>) = (
@@ -168,9 +160,6 @@ fn same_layout_with(
             actual.pages().len()
         ));
     }
-    let reflowed = notes
-        .iter()
-        .any(|n| matches!(n, SetNote::WidgetsReflowed { .. }));
     for (i, (e, a)) in expected.pages().iter().zip(actual.pages()).enumerate() {
         if e.lock().is_some() {
             locked(i)?;
@@ -184,17 +173,7 @@ fn same_layout_with(
             }
             pinned_cells(e, &dev.state().pages[i])?;
         } else if ep != ap {
-            let plain = |v: &[P]| {
-                v.iter()
-                    .filter(|p| !is_widget(p))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            let widgets = |v: &[P]| sorted(v.iter().filter(|p| is_widget(p)).cloned().collect());
-            let ok = reflowed && plain(&ep) == plain(&ap) && widgets(&ep) == widgets(&ap);
-            if !ok {
-                return Err(format!("page {i} differs:\n want {ep:#?}\n got  {ap:#?}"));
-            }
+            return Err(format!("page {i} differs:\n want {ep:#?}\n got  {ap:#?}"));
         }
     }
     Ok(())
@@ -454,6 +433,9 @@ fn agree(case: &Case, flags: WireFlags, allow: Allow, prune: bool) -> Result<(),
     });
     let target = session.layout().clone();
     let built = payload(&src, &inv, &target, flags);
+    if built.is_err() && refused_for_placement(&src, &inv, &target, flags) {
+        return Ok(());
+    }
     prop_assert!(built.is_ok(), "{:?}", built.err());
     let built = built.unwrap();
     let notes = send(&mut dev, &built);
@@ -464,7 +446,7 @@ fn agree(case: &Case, flags: WireFlags, allow: Allow, prune: bool) -> Result<(),
         shapes(&target)
     );
     let back = read(&mut dev);
-    let same = same_layout(&target, back.layout(), &dev, &notes);
+    let same = same_layout(&target, back.layout(), &dev);
     prop_assert!(same.is_ok(), "{}", same.unwrap_err());
     Ok(())
 }
@@ -505,6 +487,9 @@ proptest! {
         let src = read(&mut dev);
         let inv = inventory(&dev);
         let built = payload(&src, &inv, src.layout(), WireFlags::default());
+        if built.is_err() && refused_for_placement(&src, &inv, src.layout(), WireFlags::default()) {
+            return Ok(());
+        }
         prop_assert!(built.is_ok(), "{:?}", built.err());
         let built = built.unwrap();
         let mut want = src.reply.value().clone();
@@ -527,6 +512,9 @@ proptest! {
         let flags = WireFlags::default();
         with_validator(&src, &inv, flags, |v| edit(&mut session, Some(v), &inv, ALL, &steps));
         let built = payload(&src, &inv, session.layout(), flags);
+        if built.is_err() && refused_for_placement(&src, &inv, session.layout(), flags) {
+            return Ok(());
+        }
         prop_assert!(built.is_ok(), "{:?}", built.err());
         let built = built.unwrap();
 
@@ -569,6 +557,9 @@ proptest! {
         let flags = WireFlags::default();
         with_validator(&src, &inv, flags, |v| edit(&mut session, Some(v), &inv, ALL, &steps));
         let built = payload(&src, &inv, session.layout(), flags);
+        if built.is_err() && refused_for_placement(&src, &inv, session.layout(), flags) {
+            return Ok(());
+        }
         prop_assert!(built.is_ok(), "{:?}", built.err());
         let built = built.unwrap();
 
@@ -840,6 +831,12 @@ struct Twist {
     drift: Option<(u16, u8)>,
     /// An app gets an `ApplicationType` the allowlist does not know.
     app_type: Option<u16>,
+    /// Round 3: an id-less small widget, then a small widget with id `widget:1`, at the end of
+    /// a page. The sim numbers the first `widget:1` and drops the second.
+    id_less_widget: Option<u16>,
+    /// Round 3: this many newly installed apps (as dictionaries) at the end of a page, after an
+    /// optional medium stack: a full page with widgets (P25) or one over the grid (it spills).
+    crowd: Option<(u16, u8, bool)>,
 }
 
 fn rare<T: std::fmt::Debug>(s: impl Strategy<Value = T>) -> impl Strategy<Value = Option<T>> {
@@ -849,7 +846,8 @@ fn rare<T: std::fmt::Debug>(s: impl Strategy<Value = T>) -> impl Strategy<Value 
 fn arb_twist() -> impl Strategy<Value = Twist> {
     (
         (
-            prop::option::of(any::<u16>()),
+            // Round 3: a bare string is always refused (K1), so it is rare now.
+            rare(any::<u16>()),
             any::<bool>(),
             prop::option::of(0..40u8),
             prop::option::weighted(0.2, any::<u16>()),
@@ -864,11 +862,16 @@ fn arb_twist() -> impl Strategy<Value = Twist> {
             rare((any::<u16>(), 0..2u8)),
             rare(any::<u16>()),
         ),
+        (
+            rare(any::<u16>()),
+            rare((any::<u16>(), 1..26u8, any::<bool>())),
+        ),
     )
         .prop_map(
             |(
                 (bare, legacy, future, drop_page, drop_opaque),
                 (dup, no_id, empty_subpage, icon_type, unique, drift, app_type),
+                (id_less_widget, crowd),
             )| Twist {
                 bare,
                 legacy,
@@ -882,6 +885,8 @@ fn arb_twist() -> impl Strategy<Value = Twist> {
                 unique,
                 drift,
                 app_type,
+                id_less_widget,
+                crowd,
             },
         )
 }
@@ -945,6 +950,7 @@ fn twisted(dev: &mut SimDevice, t: Twist) -> sim_kit::Read {
     let lists = value.as_array_mut().expect("the sim reads the list form");
     let locked_page = twist_bare(lists, t);
     twist_items(lists, t, locked_page);
+    twist_round3(dev, lists, t);
     twist_phone(dev, lists, t);
     let mut bytes = Vec::new();
     value.to_writer_binary(&mut bytes).unwrap();
@@ -1076,6 +1082,56 @@ fn twist_items(lists: &mut [Value], t: Twist, locked_page: Option<usize>) {
             };
             d.insert("uniqueIdentifier".into(), bad);
             d.insert("userSelectedElementIdentifier".into(), "old-config".into());
+        }
+    }
+}
+
+/// `id_less_widget` and `crowd`: widgets the phone renames, pages it reflows or spills.
+fn twist_round3(dev: &mut SimDevice, lists: &mut [Value], t: Twist) {
+    let page_of = |k: u16, lists: &[Value]| 1 + usize::from(k) % (lists.len() - 1).max(1);
+    let widget = |id: Option<&str>| {
+        let mut d = Dictionary::new();
+        if let Some(id) = id {
+            d.insert("displayIdentifier".into(), id.into());
+        }
+        d.insert("elementType".into(), "widget".into());
+        d.insert("iconType".into(), "custom".into());
+        d.insert("bundleIdentifier".into(), "app.tidy.r3.widgets".into());
+        d.insert("gridSize".into(), "small".into());
+        Value::Dictionary(d)
+    };
+    if let Some(k) = t.id_less_widget {
+        let page = page_of(k, lists);
+        if let Some(items) = lists.get_mut(page).and_then(Value::as_array_mut) {
+            items.push(widget(None));
+            items.push(widget(Some("widget:1")));
+        }
+    }
+    if let Some((k, n, stack)) = t.crowd {
+        let page = page_of(k, lists);
+        let Some(items) = lists.get_mut(page).and_then(Value::as_array_mut) else {
+            return;
+        };
+        if stack {
+            let mut d = Dictionary::new();
+            d.insert("iconType".into(), "custom".into());
+            d.insert(
+                "displayIdentifier".into(),
+                "6F1C0000-0000-4000-8000-0000000000C1".into(),
+            );
+            d.insert("gridSize".into(), "medium".into());
+            let mut e = Dictionary::new();
+            e.insert("uniqueIdentifier".into(), "SIM-R3-ELEM".into());
+            d.insert("elements".into(), Value::Array(vec![Value::Dictionary(e)]));
+            items.push(Value::Dictionary(d));
+        }
+        for i in 0..n {
+            let id = format!("app.tidy.crowd.{i}");
+            dev.state_mut().install(tidy_sim::App::user(&id, "Crowd"));
+            let mut d = Dictionary::new();
+            d.insert("bundleIdentifier".into(), id.clone().into());
+            d.insert("displayIdentifier".into(), id.into());
+            items.push(Value::Dictionary(d));
         }
     }
 }
@@ -1224,7 +1280,7 @@ fn refuse_or_land(
             Err(format!("locked page {i}: want {want:?}, got {got:?}"))
         }
     };
-    let same = same_layout_with(&target, back.layout(), &dev, &notes, &locked);
+    let same = same_layout_with(&target, back.layout(), &dev, &locked);
     prop_assert!(same.is_ok(), "{}\n{:?}", same.unwrap_err(), t);
     Ok(true)
 }

@@ -46,14 +46,15 @@ pub use id::{
     AnonId, BundleId, Cell, DisplayId, EmptyId, FolderKey, ItemId, KeyKind, KeysExhausted, PageKey,
 };
 pub use inventory::{
-    AppType, HelperList, InstalledApp, Inventory, InventoryError, InventoryStamp, KNOWN_APP_TYPES,
-    decode_inventory,
+    AppType, HelperList, InstalledApp, Inventory, InventoryError, InventoryStamp, decode_inventory,
 };
 pub use item::{
     DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Shape, Tile, Widget,
     WidgetBody, WidgetSize,
 };
-pub use layout::{Grid, GridSource, Layout, LayoutError, Page, PageLock, Pins, ReadOnly};
+pub use layout::{
+    DEVICE_MAX_PAGES, Grid, GridSource, Layout, LayoutError, Page, PageLock, Pins, ReadOnly,
+};
 pub use nonempty::NonEmptyVec;
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
 pub use payload::{KeepRule, SelfCheckError};

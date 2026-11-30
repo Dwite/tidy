@@ -780,22 +780,50 @@ fn build_from_xml(reply: &RawReply, ids: &[&str]) -> Result<tidy_core::WirePaylo
 
 #[test]
 fn p37_tidy_avoids_changing_a_locked_page() {
-    // Page 2 holds a bare string: the model drops it, so the page is locked (G3).
-    let reply = xml_state(
+    // A bare string locks a page (G3), but it reads back as a dictionary, so such a page can
+    // never go out as read (K1, round 3).
+    let with_string = xml_state(
         &["x.dock"],
         &[
             vec![app_xml("x.one")],
             vec![app_xml("x.two"), "<string>x.bare</string>".to_owned()],
+        ],
+    );
+    let err = build_from_xml(&with_string, &["x.dock", "x.one", "x.two", "x.bare"]).unwrap_err();
+    assert!(err.contains("locked page #2"), "{err}");
+
+    // Page 2 is locked another way: the session decoded it with 2 folder slots, the phone's
+    // grid now has 9, so its folder of 3 is over the model and in the form SpringBoard keeps.
+    let folder = format!(
+        "<dict><key>displayName</key><string>Fake</string><key>iconLists</key><array><array>\
+         {}{}{}</array></array><key>listType</key><string>folder</string></dict>",
+        app_xml("x.bare"),
+        app_xml("x.f1"),
+        app_xml("x.f2")
+    );
+    let reply = xml_state(
+        &["x.dock"],
+        &[
+            vec![app_xml("x.one")],
+            vec![app_xml("x.two"), folder],
             vec![app_xml("x.three")],
         ],
     );
-    let ids = ["x.dock", "x.one", "x.two", "x.three", "x.bare", "x.lib"];
-    let built = build_from_xml(&reply, &ids).unwrap();
+    let narrow = Arc::new(Grid {
+        folder_page_slots: 2,
+        ..Grid::default()
+    });
+    let ids = [
+        "x.dock", "x.one", "x.two", "x.three", "x.bare", "x.f1", "x.f2", "x.lib",
+    ];
+    let session = Session::read(&reply, narrow).unwrap().0;
+    let inv = xml_inventory(&ids);
+    let v = validated(&session, &inv, session.base()).unwrap();
+    let built = build_payload(&v, &inv, &mut uuids()).unwrap();
     let st = state_of(&built);
     let want = reply.value().as_array().unwrap();
-    // The locked page goes out item for item, bare string included.
+    // The locked page goes out item for item.
     assert_eq!(st.get("iconLists").unwrap().as_array().unwrap()[1], want[2]);
-    // `x.bare` is on the screen even though the model has no tile for it.
     let ignored: Vec<&str> = built
         .ignored()
         .iter()
@@ -804,8 +832,6 @@ fn p37_tidy_avoids_changing_a_locked_page() {
     assert_eq!(ignored, ["x.lib"]);
 
     // A target that changes the locked page, or drops it, is refused.
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
-    let inv = xml_inventory(&ids);
     let base = session.base();
     let locked = &base.pages()[1];
     assert!(locked.lock().is_some());
@@ -816,7 +842,9 @@ fn p37_tidy_avoids_changing_a_locked_page() {
     ));
     let mut pages = base.pages().to_vec();
     pages[1] = unlocked;
-    let changed = Layout::new(base.grid().clone(), Arc::new(base.dock().to_vec()), pages).unwrap();
+    // The phone's grid: the folder of 3 fits it, so the page can be unlocked.
+    let wide = Arc::new(Grid::default());
+    let changed = Layout::new(wide, Arc::new(base.dock().to_vec()), pages).unwrap();
     let r = validated(&session, &inv, &changed).unwrap_err();
     assert!(
         r.violations()

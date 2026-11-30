@@ -130,10 +130,14 @@ fn f2_an_app_on_a_locked_page_cannot_come_from_the_library_again() {
             .any(|x| matches!(x, Violation::DuplicateId(d) if d.as_str() == "x.bare")),
         "{v:?}"
     );
-    // The same edit with an app that is not on the screen is fine.
+    // Round 3: the bare string reads back as a dictionary (K1), so the locked page cannot go
+    // out as read, whatever the edit.
     let icon = inv.library_icon("x.lib").unwrap();
-    let ok = base.from_library(icon, page_place(base, 0, 0)).unwrap();
-    assert_eq!(violations(&src, &inv, &ok), []);
+    let other = base.from_library(icon, page_place(base, 0, 0)).unwrap();
+    assert_eq!(
+        violations(&src, &inv, &other),
+        [Violation::LockedPageUnsendable(base.pages()[1].key())]
+    );
 }
 
 /// A legacy folder (`iconType: folder`) on a locked page would go out as read, and SpringBoard
@@ -166,23 +170,43 @@ fn f2_a_locked_page_with_a_legacy_folder_is_refused() {
 
 /// A source is the bytes and the decode of one read. After a re-read, both are the new read's,
 /// and the locked page goes out of the new bytes.
+///
+/// Round 3: a bare string is refused (K1), so the page is locked another way: the session
+/// decodes with a folder page of 2 slots, and the phone's grid now has the default 9, so the
+/// page is locked in the model and still in the form SpringBoard keeps.
 #[test]
 fn f3_a_source_is_bound_to_one_read() {
-    let locked = |bare: &str| {
+    let locked = |last: &str| {
         state(
             &[app("x.dock")],
             &[
                 vec![app("x.one")],
-                vec![app("x.two"), format!("<string>{bare}</string>")],
+                vec![
+                    app("x.two"),
+                    folder(
+                        "",
+                        &format!(
+                            "<array>{}{}{}</array>",
+                            app("x.lib"),
+                            app("x.bare"),
+                            app(last)
+                        ),
+                    ),
+                ],
             ],
         )
     };
-    let a = locked("x.bare");
-    let b = locked("x.three");
-    let mut session = Session::read(&a, Arc::new(Grid::default())).unwrap().0;
+    let narrow = Arc::new(Grid {
+        folder_page_slots: 2,
+        ..Grid::default()
+    });
+    let a = locked("x.three");
+    let b = locked("x.four");
+    let mut session = Session::read(&a, narrow.clone()).unwrap().0;
     let u = udid();
     assert_eq!(Source::of(&u, &session).reply(), &a);
-    session.reread(&b, Arc::new(Grid::default())).unwrap();
+    session.reread(&b, narrow).unwrap();
+    assert!(session.base().pages()[1].lock().is_some());
     let source = Source::of(&u, &session);
     assert_eq!(source.reply(), &b);
     assert!(std::ptr::eq(source.layout(), session.base()));
@@ -191,7 +215,7 @@ fn f3_a_source_is_bound_to_one_read() {
         reply: b.clone(),
         session,
     };
-    let inv = inventory(&IDS);
+    let inv = inventory(&["x.dock", "x.one", "x.two", "x.lib", "x.bare", "x.four"]);
     let v = plan(&src, &inv, src.layout(), WireFlags::default()).unwrap();
     let built = build_payload(&v, &inv, &mut uuids()).unwrap();
     assert_eq!(iconlists(&built)[1], b.value().as_array().unwrap()[2]);
@@ -200,7 +224,8 @@ fn f3_a_source_is_bound_to_one_read() {
 // ---- 4: opaque items keep their dates and their place -----------------------------------------
 
 fn predictions() -> String {
-    "<dict><key>elementType</key><string>appPredictions</string>\
+    "<dict><key>displayIdentifier</key><string>x.predictions</string>\
+     <key>elementType</key><string>appPredictions</string>\
      <key>gridSize</key><string>medium</string>\
      <key>futureDate</key><date>2026-09-01T10:00:02.625Z</date></dict>"
         .to_owned()
@@ -397,11 +422,27 @@ proptest! {
 
     /// Round 2: XML dates near both ends of the range, with any offset. The parse never panics;
     /// a date it takes is in range, a date it refuses for its range is `DateOutOfRange`.
+    /// Round 3: the date element also comes with an attribute holding a quoted `/>` (the
+    /// bypass of the hand scanner), or after a comment, CDATA or a processing instruction that
+    /// holds a `<date>` of its own.
     #[test]
     fn r2_f5_no_xml_date_panics(
-        year in prop::sample::select(vec![0u16, 1, 1600, 1601, 9998, 9999]),
-        month in prop::sample::select(vec![1u8, 2, 12]),
-        day in prop::sample::select(vec![1u8, 28, 31]),
+        wrap in 0..6usize,
+        // Half the cases sit on the first or last day of the range, where an offset crosses it.
+        (year, month, day) in prop_oneof![
+            Just((9999u16, 12u8, 31u8)),
+            Just((0, 1, 1)),
+            (
+                prop::sample::select(vec![0u16, 1, 1600, 1601, 9998, 9999]),
+                prop::sample::select(vec![1u8, 2, 12]),
+                prop::sample::select(vec![1u8, 28, 31]),
+            ),
+            (
+                prop::sample::select(vec![0u16, 1, 1600, 1601, 9998, 9999]),
+                prop::sample::select(vec![1u8, 2, 12]),
+                prop::sample::select(vec![1u8, 28, 31]),
+            ),
+        ],
         (hour, minute, second) in (0u8..24, 0u8..60, 0u8..61),
         fraction in prop::option::of(0u32..1000),
         offset in prop::option::of((any::<bool>(), 0u8..24, 0u8..60)),
@@ -416,7 +457,15 @@ proptest! {
                 let _ = write!(text, "{}{h:02}:{m:02}", if minus { '-' } else { '+' });
             }
         }
-        match RawReply::parse(xml_dated(&text)) {
+        let element = match wrap {
+            0 => format!("<date>{text}</date>"),
+            1 => format!("<date a=\"/>\">{text}</date>"),
+            2 => format!("<date a='/>' b=\"x\">{text}</date>"),
+            3 => format!("<!-- <date>{text}</date> --><date>{text}</date>"),
+            4 => format!("<![CDATA[<date>]]><date>{text}</date>"),
+            _ => format!("<?x <date/> ?><date>{text}</date>"),
+        };
+        match RawReply::parse(xml_element(&element)) {
             Ok(reply) => {
                 let mut dates = Vec::new();
                 collect_dates(reply.value(), &mut dates);
@@ -453,6 +502,7 @@ fn collect_dates(v: &Value, out: &mut Vec<Date>) {
 fn shared_blob_state() -> Value {
     let blob = Value::Data(vec![0x5A; 1_100_000]);
     let mut item = Dictionary::new();
+    item.insert("displayIdentifier".into(), "x.predictions".into());
     item.insert("elementType".into(), "appPredictions".into());
     item.insert("gridSize".into(), "medium".into());
     item.insert("blob".into(), Value::Array(vec![blob; 16]));
@@ -502,7 +552,8 @@ fn f7_shared_references_count_at_their_expanded_size() {
 fn f7_a_request_deeper_than_the_write_limit_is_refused() {
     let nest = format!("{}{}", "<array>".repeat(32), "</array>".repeat(32));
     let item = format!(
-        "<dict><key>elementType</key><string>appPredictions</string>\
+        "<dict><key>displayIdentifier</key><string>x.predictions</string>\
+         <key>elementType</key><string>appPredictions</string>\
          <key>gridSize</key><string>medium</string><key>nest</key>{nest}</dict>"
     );
     let src = read_of(state(&[], &[vec![item, app("x.one")]]));
@@ -723,11 +774,16 @@ fn r2_f4_a_malformed_unique_identifier_is_refused() {
 }
 
 fn xml_dated(date: &str) -> Bytes {
+    xml_element(&format!("<date>{date}</date>"))
+}
+
+/// A read whose app carries `element` as its `iconModDate`.
+fn xml_element(element: &str) -> Bytes {
     Bytes::from(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array><array/>\
          <array><dict><key>bundleIdentifier</key><string>x.one</string>\
          <key>displayIdentifier</key><string>x.one</string>\
-         <key>iconModDate</key><date>{date}</date></dict></array></array></plist>"
+         <key>iconModDate</key>{element}</dict></array></array></plist>"
     ))
 }
 
@@ -755,8 +811,8 @@ fn r2_f6_an_unknown_application_type_fails_the_inventory() {
         typed_inventory(&[("x.one", "User"), ("x.two", "Usr")]).unwrap_err(),
         InventoryError::Malformed("an entry has an unknown ApplicationType")
     );
-    for known in tidy_core::KNOWN_APP_TYPES {
-        assert!(typed_inventory(&[("x.one", "User"), ("x.two", known)]).is_ok());
+    for known in tidy_core::AppType::known() {
+        assert!(typed_inventory(&[("x.one", "User"), ("x.two", known.as_str())]).is_ok());
     }
 }
 

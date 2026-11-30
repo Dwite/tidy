@@ -4,8 +4,9 @@
 //!
 //! 1. Encode the dock and the pages. An item goes out as the phone sent it (P6, P13), except for
 //!    the changes of spec §7.2: folders are rebuilt (P5), a configured single widget gets its
-//!    `uniqueIdentifier` (P12), and an app from the App Library is made fresh (P9). Each item is
-//!    charged against the write limits before it is copied.
+//!    `uniqueIdentifier` (P12), and an app from the App Library is made fresh (P9). Each item,
+//!    every key the encoder adds and the `ignored` list are charged against the write limits
+//!    (size, events, depth, dates) before they are copied.
 //! 2. A page with pins goes out in screen order (P19).
 //! 3. `ignored` is every eligible app that is not on the screen (P2, P3).
 //! 4. Check that `ignored` and the apps on the screen do not overlap.
@@ -155,8 +156,9 @@ pub enum SelfCheckError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum KeepRule {
-    /// K1: an item is neither a dictionary nor a non-empty string.
-    #[error("an item is neither a dictionary nor a non-empty string")]
+    /// K1: an item is not a dictionary. A bare string is refused too: it reads back as a
+    /// dictionary.
+    #[error("an item is not a dictionary")]
     ItemShape,
     /// K2: an item has no usable id, or an id key that is not a non-empty string (P7).
     #[error("an item has no usable id")]
@@ -183,13 +185,20 @@ pub enum KeepRule {
     /// K6: a widget-like item is in a folder or in the dock.
     #[error("a widget is in a folder or in the dock")]
     WidgetPlace,
-    /// K6: a single widget has a `uniqueIdentifier` that is not a non-empty string, or a
-    /// `userSelectedElementIdentifier` without one (P12).
-    #[error("a single widget has a malformed or missing `uniqueIdentifier`")]
+    /// K6: a widget-like item has no non-empty `displayIdentifier`, a stack element has no
+    /// non-empty `uniqueIdentifier`, a single widget has a `uniqueIdentifier` that is not a
+    /// non-empty string or a `userSelectedElementIdentifier` without one (P12), or a settings
+    /// id is used twice.
+    #[error("a widget has a missing, malformed or repeated id")]
     WidgetId,
-    /// K7: a page is empty, or the dock or the page count is over the grid (P15 to P17).
-    #[error("a page is empty, or the dock or the page count is over the grid")]
+    /// K7: a page is empty, or the dock or the page count is over the cap (P15 to P17).
+    #[error("a page is empty, or the dock or the page count is over the cap")]
     PageShape,
+    /// K8: a page does not place provably: an item of unknown size, a list the two placement
+    /// rules put on different cells or out of order, or a widget on a page full enough to be
+    /// rearranged (P16, P19, P25).
+    #[error("a page does not place provably on the grid")]
+    Placement,
 }
 
 /// The bytes of one `setIconState`, and what the readback needs to know about them.
@@ -261,31 +270,97 @@ pub fn build_payload(
     inv: &Inventory,
     next_page_id: &mut dyn FnMut() -> PageUuid,
 ) -> Result<WirePayload, PayloadError> {
+    build_within(v, inv, next_page_id, &WriteLimits::default())
+}
+
+/// Depth of the icon state in the request (the request dictionary is 1).
+const STATE_DEPTH: usize = 2;
+
+/// [`build_payload`] with explicit write limits.
+pub(crate) fn build_within(
+    v: &Validated,
+    inv: &Inventory,
+    next_page_id: &mut dyn FnMut() -> PageUuid,
+    limits: &WriteLimits,
+) -> Result<WirePayload, PayloadError> {
+    let Assembled {
+        state,
+        ignored,
+        page_uuids,
+        ..
+    } = assemble(v, inv, next_page_id, limits)?;
+    let framed = frame_within(&state, v.flags().plist_format, limits)?;
+    crate::selfcheck::check(&framed, limits, v, inv, &page_uuids)?;
+    let hash = Sha256::digest(&framed).into();
+    Ok(WirePayload {
+        state,
+        framed,
+        hash,
+        ignored,
+        inventory: inv.stamp(),
+        page_uuids,
+    })
+}
+
+/// An icon state, and what assembling it charged.
+struct Assembled {
+    state: Value,
+    ignored: Vec<DisplayId>,
+    page_uuids: Vec<PageUuid>,
+    /// Read by the tests: it must equal what the finished state costs.
+    #[cfg_attr(not(test), expect(dead_code))]
+    budget: Budget,
+}
+
+/// Steps 1 to 5: the icon state, every part charged before it is copied.
+fn assemble(
+    v: &Validated,
+    inv: &Inventory,
+    next_page_id: &mut dyn FnMut() -> PageUuid,
+    limits: &WriteLimits,
+) -> Result<Assembled, PayloadError> {
     if v.target().read_only().is_some() {
         return Err(PayloadError::ReadOnly);
     }
     if inv.stamp() != v.inventory_stamp() {
         return Err(PayloadError::InventoryChanged);
     }
-    let limits = WriteLimits::default();
     let mut enc = Encoder {
         v,
         inv,
-        budget: Budget::new(&limits),
+        budget: Budget::new(limits),
     };
+    let form = v.flags().state_form;
+    // Dictionary form: state, then `buttonBar`/`iconLists`, then a page, then its items. The
+    // list form has no key level: state, then the dock or a page, then its items.
+    let (list_depth, page_items) = match form {
+        StateForm::Dict => (STATE_DEPTH + 1, STATE_DEPTH + 3),
+        StateForm::List => (STATE_DEPTH + 1, STATE_DEPTH + 2),
+    };
+    enc.budget.shell(STATE_DEPTH)?;
+    if form == StateForm::Dict {
+        enc.budget.text("buttonBar")?;
+        enc.budget.text("iconLists")?;
+        enc.budget.shell(list_depth)?;
+    }
+    enc.budget.shell(list_depth)?;
     let dock: Vec<Value> = v
         .target()
         .dock()
         .iter()
-        .map(|t| enc.dock_tile(t))
+        .map(|t| enc.dock_tile(t, list_depth + 1))
         .collect::<Result<_, _>>()?;
     let mut pages = Vec::with_capacity(v.target().pages().len());
     for p in v.target().pages() {
-        pages.push(Value::Array(enc.page(p)?));
+        let depth = page_items - 1;
+        enc.budget.shell(depth)?;
+        pages.push(Value::Array(enc.page(p, depth + 1)?));
     }
-    let ignored = ignored_list(v, inv)?;
-    let (state, ignored, page_uuids) = match v.flags().state_form {
+    let (state, ignored, page_uuids) = match form {
         StateForm::Dict => {
+            enc.budget.text("ignored")?;
+            enc.budget.shell(STATE_DEPTH + 1)?;
+            let ignored = ignored_list(v, inv, &mut enc.budget)?;
             let mut state = Dictionary::new();
             state.insert("buttonBar".to_owned(), Value::Array(dock));
             state.insert("iconLists".to_owned(), Value::Array(pages));
@@ -298,13 +373,13 @@ pub fn build_payload(
                         .collect(),
                 ),
             );
-            let uuids = pin_metadata(v, &mut state, next_page_id)?;
+            let uuids = pin_metadata(v, &mut state, next_page_id, &mut enc.budget)?;
             (Value::Dictionary(state), ignored, uuids)
         }
         StateForm::List => {
             // The list form cannot say which apps stay off the screen, and it cannot carry pins.
             let pinned = v.target().pages().iter().any(|p| !p.pins().is_empty());
-            if !ignored.is_empty() || pinned {
+            if !ignored_list(v, inv, &mut Budget::new(limits))?.is_empty() || pinned {
                 return Err(PayloadError::ListFormUnsafe);
             }
             let mut lists = Vec::with_capacity(pages.len() + 1);
@@ -313,37 +388,44 @@ pub fn build_payload(
             (Value::Array(lists), Vec::new(), Vec::new())
         }
     };
-
-    let framed = frame_within(&state, v.flags().plist_format, &limits)?;
-    crate::selfcheck::check(&framed, &limits, v, inv, &page_uuids)?;
-    let hash = Sha256::digest(&framed).into();
-    Ok(WirePayload {
+    Ok(Assembled {
         state,
-        framed,
-        hash,
         ignored,
-        inventory: inv.stamp(),
         page_uuids,
+        budget: enc.budget,
     })
 }
 
 /// `ignored = home_eligible(inventory) - on_screen` (step 3), sorted, plus the web items the
-/// switch lets go. Then the overlap check (step 4).
-fn ignored_list(v: &Validated, inv: &Inventory) -> Result<Vec<DisplayId>, PayloadError> {
+/// switch lets go. Then the overlap check (step 4). `on_screen` holds every item on the screen
+/// by the id SpringBoard knows it by, web clips and web apps included, so an id on the wire is
+/// never in `ignored`. Each id is charged to `budget` before it is copied.
+fn ignored_list(
+    v: &Validated,
+    inv: &Inventory,
+    budget: &mut Budget,
+) -> Result<Vec<DisplayId>, PayloadError> {
     let include_hidden = v.flags().ignored_hidden == IgnoredHidden::Include;
-    let mut ignored: Vec<DisplayId> = inv
-        .home_eligible(include_hidden)
-        .filter_map(|a| DisplayId::parse(a.bundle.as_str()).ok())
-        .filter(|id| !v.on_screen.contains(id))
-        .collect();
-    ignored.extend(v.removed_web.iter().cloned());
+    let mut ignored = Vec::new();
+    for app in inv.home_eligible(include_hidden) {
+        let id = app.bundle.as_str();
+        if v.on_screen.contains(id) {
+            continue;
+        }
+        budget.text(id)?;
+        ignored.extend(DisplayId::parse(id).ok());
+    }
+    for id in &v.removed_web {
+        budget.text(id.as_str())?;
+        ignored.push(id.clone());
+    }
     ignored.sort();
     ignored.dedup();
     // By construction there is no overlap. The check stays so a later change cannot make one
     // go out: IS refuses it, and tidy never drops an id in silence.
     let overlap = ignored
         .iter()
-        .filter(|id| v.on_screen.contains(*id))
+        .filter(|id| v.on_screen.contains(id.as_str()))
         .count();
     if overlap > 0 {
         return Err(PayloadError::Overlap(overlap));
@@ -352,10 +434,12 @@ fn ignored_list(v: &Validated, inv: &Inventory) -> Result<Vec<DisplayId>, Payloa
 }
 
 /// Step 5: with a pin on any page, one fresh id per page and `listMetadata` for pinned pages.
+/// Both are charged to `budget` before they go into `state`.
 fn pin_metadata(
     v: &Validated,
     state: &mut Dictionary,
     next_page_id: &mut dyn FnMut() -> PageUuid,
+    budget: &mut Budget,
 ) -> Result<Vec<PageUuid>, PayloadError> {
     let pages = v.target().pages();
     if pages.iter().all(|p| p.pins().is_empty()) {
@@ -397,21 +481,25 @@ fn pin_metadata(
         );
         meta.insert(u.as_str().to_owned(), Value::Dictionary(entry));
     }
-    state.insert(
-        "listUniqueIdentifiers".to_owned(),
-        Value::Array(
-            uuids
-                .iter()
-                .map(|u| Value::String(u.as_str().to_owned()))
-                .collect(),
-        ),
+    let list = Value::Array(
+        uuids
+            .iter()
+            .map(|u| Value::String(u.as_str().to_owned()))
+            .collect(),
     );
-    state.insert("listMetadata".to_owned(), Value::Dictionary(meta));
+    let meta = Value::Dictionary(meta);
+    for (key, value) in [("listUniqueIdentifiers", &list), ("listMetadata", &meta)] {
+        budget.text(key)?;
+        budget.charge(value, STATE_DEPTH + 1)?;
+    }
+    state.insert("listUniqueIdentifiers".to_owned(), list);
+    state.insert("listMetadata".to_owned(), meta);
     Ok(uuids)
 }
 
-/// Step 1 encodes each item into the payload. `budget` is charged with every item before it is
-/// copied, so the write limits hold while the state is assembled, not only after.
+/// Step 1 encodes each item into the payload. `budget` is charged with every item, at the depth
+/// it goes out at, before it is copied, so the write limits hold while the state is assembled,
+/// not only after. Keys and values the encoder adds are charged too.
 struct Encoder<'a> {
     v: &'a Validated,
     inv: &'a Inventory,
@@ -437,31 +525,50 @@ pub(crate) fn wire_icon(i: &Icon, precision: DatePrecision) -> Dictionary {
 }
 
 impl Encoder<'_> {
-    fn dock_tile(&mut self, t: &DockTile) -> Result<Value, PayloadError> {
+    fn dock_tile(&mut self, t: &DockTile, depth: usize) -> Result<Value, PayloadError> {
         match t {
-            DockTile::Icon(i) => self.icon(i),
-            DockTile::Folder(f) => self.folder(f),
+            DockTile::Icon(i) => self.icon(i, depth),
+            DockTile::Folder(f) => self.folder(f, depth),
         }
     }
 
-    fn tile(&mut self, t: &Tile) -> Result<Value, PayloadError> {
+    fn tile(&mut self, t: &Tile, depth: usize) -> Result<Value, PayloadError> {
         match t {
-            Tile::Icon(i) => self.icon(i),
-            Tile::Folder(f) => self.folder(f),
+            Tile::Icon(i) => self.icon(i, depth),
+            Tile::Folder(f) => self.folder(f, depth),
             Tile::Widget(w) => {
-                self.budget.charge_dict(w.raw().as_dictionary())?;
-                Ok(Value::Dictionary(wire_widget(w)))
+                let raw = w.raw().as_dictionary();
+                self.budget.charge_dict(raw, depth)?;
+                let out = wire_widget(w);
+                self.added(raw, &out, depth)?;
+                Ok(Value::Dictionary(out))
             }
             Tile::Opaque(o) => {
-                self.budget.charge_dict(o.raw().as_dictionary())?;
+                self.budget.charge_dict(o.raw().as_dictionary(), depth)?;
                 Ok(Value::Dictionary(o.raw().as_dictionary().clone()))
             }
         }
     }
 
-    /// The items of one page, in the order they go out. A locked page is the source's items. A
-    /// page with pins is sorted by cell (P19). Any other page keeps its order.
-    fn page(&mut self, p: &Page) -> Result<Vec<Value>, PayloadError> {
+    /// Charge the keys of `out` that `base` does not have, and their values.
+    fn added(
+        &mut self,
+        base: &Dictionary,
+        out: &Dictionary,
+        depth: usize,
+    ) -> Result<(), FrameError> {
+        for (k, v) in out {
+            if !base.contains_key(k) {
+                self.budget.text(k)?;
+                self.budget.charge(v, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The items of one page, in the order they go out, each at `depth`. A locked page is the
+    /// source's items. A page with pins is sorted by cell (P19). Any other page keeps its order.
+    fn page(&mut self, p: &Page, depth: usize) -> Result<Vec<Value>, PayloadError> {
         if p.lock().is_some() {
             let items = self
                 .v
@@ -470,7 +577,7 @@ impl Encoder<'_> {
                 .get(&p.key())
                 .ok_or(PayloadError::LockedPageMissing)?;
             for item in items {
-                self.budget.charge(item)?;
+                self.budget.charge(item, depth)?;
             }
             return Ok(items.clone());
         }
@@ -478,13 +585,13 @@ impl Encoder<'_> {
             .map_err(|_| PayloadError::Placement(p.key()))?;
         order
             .into_iter()
-            .map(|i| self.tile(&p.tiles()[i]))
+            .map(|i| self.tile(&p.tiles()[i], depth))
             .collect()
     }
 
     /// An icon as the phone sent it (see [`wire_icon`]). An app from the App Library is already
     /// in the form the inventory gives (P9): validation checks that.
-    fn icon(&mut self, i: &Icon) -> Result<Value, PayloadError> {
+    fn icon(&mut self, i: &Icon, depth: usize) -> Result<Value, PayloadError> {
         if self.v.new_apps.contains(&i.id)
             && matches!(i.kind, IconKind::App { .. } | IconKind::Offloaded)
         {
@@ -496,22 +603,40 @@ impl Encoder<'_> {
                 return Err(PayloadError::NotInstalled);
             }
         }
-        self.budget.charge_dict(i.raw.as_dictionary())?;
+        self.budget.charge_dict(i.raw.as_dictionary(), depth)?;
         Ok(Value::Dictionary(wire_icon(
             i,
             self.v.flags().date_precision,
         )))
     }
 
-    /// A folder as [`wire_folder`] rebuilds it, its icons through [`Encoder::icon`].
-    fn folder(&mut self, f: &Folder) -> Result<Value, PayloadError> {
-        self.budget.charge_dict(f.rest().as_dictionary())?;
+    /// A folder as [`wire_folder`] rebuilds it, its icons through [`Encoder::icon`]. The folder
+    /// is at `depth`, `iconLists` one below, a folder page two below, its icons three below.
+    fn folder(&mut self, f: &Folder, depth: usize) -> Result<Value, PayloadError> {
+        let rest = f.rest().as_dictionary();
+        self.budget.charge_dict(rest, depth)?;
+        self.budget.shell(depth + 1)?;
         let mut lists = Vec::with_capacity(f.pages().len());
         for p in f.pages() {
-            let icons = p.icons().map(|i| self.icon(i)).collect::<Result<_, _>>()?;
+            self.budget.shell(depth + 2)?;
+            let icons = p
+                .icons()
+                .map(|i| self.icon(i, depth + 3))
+                .collect::<Result<_, _>>()?;
             lists.push(Value::Array(icons));
         }
-        Ok(Value::Dictionary(wire_folder(f, Value::Array(lists))))
+        let out = wire_folder(f, Value::Array(lists));
+        for (k, v) in &out {
+            if rest.contains_key(k) {
+                continue;
+            }
+            self.budget.text(k)?;
+            // `iconLists` is charged above, item by item.
+            if k != "iconLists" {
+                self.budget.charge(v, depth + 1)?;
+            }
+        }
+        Ok(Value::Dictionary(out))
     }
 }
 
@@ -675,7 +800,7 @@ mod tests {
         use crate::raw::RawReply;
         use crate::session::Session;
         use crate::validate::{Source, WriteContext, validate};
-        use crate::wire::WireFlags;
+        use crate::wire::{StateForm, WireFlags};
 
         fn doc(body: &str) -> RawReply {
             RawReply::parse(Bytes::from(format!(
@@ -798,18 +923,31 @@ mod tests {
             );
         }
 
+        /// A second copy of an app, under another item id: the model sees two items, the wire
+        /// one id twice (K3). Round 3: a locked page with a bare string is refused by K1, so the
+        /// copy comes from a page tidy models.
         #[test]
-        fn a_second_copy_of_a_locked_page_app_is_refused() {
+        fn a_second_copy_of_an_app_is_refused() {
             let r = swapped(
                 &format!(
-                    "<array><array/><array>{}</array><array>{}<string>x.bare</string></array></array>",
+                    "<array><array/><array>{}</array><array>{}</array></array>",
                     app("x.a"),
                     app("x.b")
                 ),
-                &["x.a", "x.b", "x.bare"],
-                |base, inv| {
-                    base.from_library(inv.library_icon("x.bare").unwrap(), first_page(base))
-                        .unwrap()
+                &["x.a", "x.b"],
+                |base, _| {
+                    let crate::item::Tile::Icon(b) = &base.pages()[1].tiles()[0] else {
+                        panic!("an icon")
+                    };
+                    let mut copy = b.clone();
+                    copy.id = ItemId::Display(DisplayId::parse("x.copy").unwrap());
+                    let p = &base.pages()[0];
+                    let mut tiles = p.tiles().to_vec();
+                    tiles.push(crate::item::Tile::Icon(copy));
+                    let page = crate::layout::Page::new(p.key(), tiles, p.pins().clone());
+                    let mut pages = base.pages().to_vec();
+                    pages[0] = Arc::new(page);
+                    Layout::new(base.grid().clone(), Arc::new(base.dock().to_vec()), pages).unwrap()
                 },
             );
             assert_eq!(
@@ -863,9 +1001,127 @@ mod tests {
             );
         }
 
+        /// Round 3, finding 7: depth is charged while the state is assembled. A dock app
+        /// whose `x-nest` sits within the read limits but past the write depth stops the
+        /// assembly at the dock; the page after it, which would fail on its own, is never
+        /// reached. On e089d00 the dock was copied and the page error came first.
+        #[test]
+        fn the_write_budget_charges_depth_during_assembly() {
+            let nest = format!("{}{}", "<array>".repeat(29), "</array>".repeat(29));
+            let deep = format!(
+                "<dict><key>bundleIdentifier</key><string>x.deep</string>\
+                 <key>displayIdentifier</key><string>x.deep</string>\
+                 <key>x-nest</key>{nest}</dict>"
+            );
+            let r = swapped(
+                &format!(
+                    "<array><array>{deep}</array><array>{}</array></array>",
+                    app("x.a")
+                ),
+                &["x.deep", "x.a"],
+                |base, _| {
+                    let other = doc(&format!(
+                        "<array><array/><array>{}<string>x.a</string></array></array>",
+                        app("x.b")
+                    ));
+                    let locked = Session::read(&other, Arc::new(Grid::default()))
+                        .unwrap()
+                        .0
+                        .base()
+                        .pages()[0]
+                        .clone();
+                    assert!(locked.lock().is_some());
+                    Layout::new(
+                        base.grid().clone(),
+                        Arc::new(base.dock().to_vec()),
+                        vec![locked],
+                    )
+                    .unwrap()
+                },
+            );
+            assert_eq!(
+                r.unwrap_err(),
+                PayloadError::Frame(FrameError::TooDeep { max: 32 })
+            );
+        }
+
+        /// Round 3, finding 7: assembly charges every part of the state, the keys the encoder
+        /// adds (a folder's `listType` and name, a widget's `uniqueIdentifier`, the state's own
+        /// keys), the `ignored` list and the pin metadata included: the budget at the end is
+        /// what the finished state costs.
+        #[test]
+        fn the_write_budget_charges_every_part_of_the_state() {
+            let reply = doc(&format!(
+                "<array><array>{a}<dict><key>displayName</key><string>Dock</string>\
+                 <key>iconLists</key><array><array>{b}{c}</array></array>\
+                 <key>listType</key><string>folder</string></dict></array>\
+                 <array><dict><key>displayIdentifier</key><string>x.widget</string>\
+                 <key>elementType</key><string>widget</string>\
+                 <key>gridSize</key><string>small</string>\
+                 <key>userSelectedElementIdentifier</key><string>cfg</string></dict>\
+                 {d}{e}</array></array>",
+                a = app("x.a"),
+                b = app("x.b"),
+                c = app("x.c"),
+                d = app("x.d"),
+                e = app("x.e"),
+            ));
+            let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+            let ids = ["x.a", "x.b", "x.c", "x.d", "x.e", "x.off1", "x.off2"];
+            let inv = inventory(&ids);
+            let udid = Udid::parse("00000000-0000000000000000").unwrap();
+            let base = session.base();
+            let pinned = base
+                .pin(
+                    &ItemId::Display(DisplayId::parse("x.e").unwrap()),
+                    crate::id::Cell::new(7).unwrap(),
+                )
+                .unwrap();
+            for (target, form) in [
+                (base.clone(), StateForm::Dict),
+                (pinned, StateForm::Dict),
+                (base.clone(), StateForm::List),
+            ] {
+                let flags = WireFlags {
+                    state_form: form,
+                    ..WireFlags::default()
+                };
+                let mut inv_for = inv.clone();
+                if form == StateForm::List {
+                    inv_for = inventory(&ids[..5]);
+                }
+                let v = validate(
+                    &target,
+                    &WriteContext {
+                        source: Source::of(&udid, &session),
+                        inventory: &inv_for,
+                        grid: &Grid::default(),
+                        flags: &flags,
+                    },
+                )
+                .unwrap();
+                let mut n = 0u64;
+                let limits = WriteLimits::default();
+                let got = assemble(
+                    &v,
+                    &inv_for,
+                    &mut || {
+                        n += 1;
+                        PageUuid::parse(&format!("0000AAAA-0000-4000-8000-{n:012X}")).unwrap()
+                    },
+                    &limits,
+                )
+                .unwrap();
+                let mut whole = crate::wire::Budget::new(&limits);
+                whole.charge(&got.state, STATE_DEPTH).unwrap();
+                assert_eq!(got.budget.totals(), whole.totals(), "{form:?}");
+            }
+        }
+
         #[test]
         fn a_dropped_opaque_item_is_refused() {
-            let opaque = "<dict><key>elementType</key><string>appPredictions</string>\
+            let opaque = "<dict><key>displayIdentifier</key><string>x.predictions</string>\
+                          <key>elementType</key><string>appPredictions</string>\
                           <key>gridSize</key><string>small</string></dict>";
             let r = swapped(
                 &format!(

@@ -16,37 +16,47 @@ use crate::id::{BundleId, DisplayId, ItemId};
 use crate::item::{Icon, IconKind};
 use crate::raw::RawDict;
 
-/// The `ApplicationType` values Installation Proxy reports. Any other value is not understood:
-/// it might be an app SpringBoard puts on a page, so an inventory with one blocks a write (G7).
-/// The device crate checks a `Lookup` reply against the same list.
-pub const KNOWN_APP_TYPES: [&str; 4] = ["User", "System", "Internal", "Hidden"];
+/// The `ApplicationType` values Installation Proxy reports, and whether an app of that type can
+/// be on the Home Screen. The one table: [`AppType::parse`] reads it for [`decode_inventory`],
+/// for [`InstalledApp::is_home_eligible`] and for the device crate's check of a `Lookup` reply.
+/// Any other value is not understood: it might be an app SpringBoard puts on a page, so an
+/// inventory with one blocks a write (G7).
+const APP_TYPES: [(&str, bool); 4] = [
+    ("User", true),
+    ("System", true),
+    ("Internal", false),
+    ("Hidden", false),
+];
 
-/// `ApplicationType`. Only User and System apps can be on the Home Screen.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AppType {
-    User,
-    System,
-    /// Internal or Hidden (see [`KNOWN_APP_TYPES`]). It never enters `ignored`.
-    Other(Arc<str>),
+/// `ApplicationType`, one of the known values. Only User and System apps can be on the Home
+/// Screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppType {
+    name: &'static str,
+    home: bool,
 }
 
 impl AppType {
-    /// `None` for a type not in [`KNOWN_APP_TYPES`].
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "User" => Some(Self::User),
-            "System" => Some(Self::System),
-            other if KNOWN_APP_TYPES.contains(&other) => Some(Self::Other(Arc::from(other))),
-            _ => None,
-        }
+    /// The known type named `s`, `None` for any other text.
+    pub fn parse(s: &str) -> Option<Self> {
+        APP_TYPES
+            .iter()
+            .find(|(name, _)| *name == s)
+            .map(|&(name, home)| Self { name, home })
     }
 
-    fn as_str(&self) -> &str {
-        match self {
-            Self::User => "User",
-            Self::System => "System",
-            Self::Other(s) => s,
-        }
+    /// Every known type.
+    pub fn known() -> impl Iterator<Item = Self> {
+        APP_TYPES.iter().map(|&(name, home)| Self { name, home })
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        self.name
+    }
+
+    /// A User or System app: one that can be on a page (P2, P3).
+    pub fn is_home_eligible(&self) -> bool {
+        self.home
     }
 }
 
@@ -73,7 +83,7 @@ impl InstalledApp {
     /// A User or System app, placeholders included (P2, P3): the apps that can be on a page and
     /// that SpringBoard puts back when a write leaves them out.
     pub fn is_home_eligible(&self) -> bool {
-        matches!(self.kind, AppType::User | AppType::System)
+        self.kind.is_home_eligible()
     }
 
     /// SpringBoard drops such an app from a page (P11). Tidy never puts one there.
@@ -228,8 +238,8 @@ fn stamp_of(apps: &BTreeMap<Box<str>, InstalledApp>) -> InventoryStamp {
 /// Decode the `Lookup` reply (G7).
 ///
 /// `helpers` marks apps that SpringBoard drops from a page. An empty reply, a reply with no User
-/// or System app, and any entry that does not parse or has a type outside [`KNOWN_APP_TYPES`]
-/// is an error: a missing app lands on a page (P1 to P3).
+/// or System app, and any entry that does not parse or has a type [`AppType::parse`] does not
+/// know is an error: a missing app lands on a page (P1 to P3).
 pub fn decode_inventory(
     raw: &RawInventory,
     helpers: &HelperList,

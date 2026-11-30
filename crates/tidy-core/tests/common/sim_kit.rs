@@ -107,6 +107,22 @@ pub fn payload(
     build_payload(&v, inv, &mut uuids()).map_err(|e| e.to_string())
 }
 
+/// `target` is refused, and only because a page does not place provably (K8,
+/// `Violation::PlacementUnknown`): a refusal the agreement tests accept, since tidy cannot know
+/// how the phone places that page.
+pub fn refused_for_placement(
+    src: &Read,
+    inv: &Inventory,
+    target: &Layout,
+    flags: WireFlags,
+) -> bool {
+    plan(src, inv, target, flags).is_err_and(|r| {
+        r.violations()
+            .iter()
+            .all(|v| matches!(v, tidy_core::Violation::PlacementUnknown(_)))
+    })
+}
+
 /// Send the payload to the sim. Returns the notes of an applied write.
 pub fn send(dev: &mut SimDevice, p: &WirePayload) -> Vec<SetNote> {
     let SetResult { outcome, .. } = dev.set_icon_state(p.framed());
@@ -125,7 +141,6 @@ pub fn is_failure(note: &SetNote) -> bool {
             | SetNote::EmptyPageDropped
             | SetNote::HiddenPagesRevealed(_)
             | SetNote::StackSelectionReset(_)
-            | SetNote::WidgetsReflowed { .. }
     )
 }
 

@@ -3981,6 +3981,7 @@ dependencies = [
  "criterion",
  "plist",
  "proptest",
+ "quick-xml 0.42.0",
  "sha2",
  "thiserror 2.0.21",
  "tidy-sim",

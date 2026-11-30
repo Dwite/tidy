@@ -6,11 +6,20 @@
 //! hold there. A binary date outside the range fails with an untyped error.
 //!
 //! [`check`] finds every date in the bytes first and returns [`RawError::DateOutOfRange`] for one
-//! outside years 0000 to 9999 or outside what `SystemTime` holds on this platform. The XML scan
-//! over-approximates: it may look at text `plist` would not read as a date, and it refuses date
-//! text it cannot read itself, so `plist` only ever sees XML dates this module has checked.
+//! outside years 0000 to 9999 or outside what `SystemTime` holds on this platform.
+//!
+//! XML is tokenized with the reader `plist` itself uses (`quick-xml`, same version, same
+//! settings), so every element `plist` reads as a date is seen here, whatever its attributes,
+//! comments or CDATA around it: no hand scanner can be fooled by a quoted `/>` in an attribute.
+//! A date's content must be plain text that [`rfc3339`] reads; an entity, comment, CDATA,
+//! processing instruction or element inside a `<date>` is refused, although `plist` would skip
+//! or expand it, so `plist` only ever parses date text this module has checked. A syntax error
+//! stops the scan: `plist` stops at the same token with its own error.
 
 use std::time::{Duration, UNIX_EPOCH};
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
 
 use crate::raw::{FIRST_XML_SECOND, LAST_XML_SECOND, RawError};
 
@@ -98,49 +107,55 @@ fn unreadable() -> RawError {
     RawError::Plist(std::sync::Arc::from("a date tidy cannot read"))
 }
 
-/// Every element whose local name is `date`, as `plist` finds them: its text up to the closing
-/// tag must be a date [`rfc3339`] reads, in range.
+/// A `quick-xml` reader set up as `plist` sets up its own (`plist` `stream/xml_reader.rs`).
+fn plist_reader(b: &[u8]) -> Reader<&[u8]> {
+    let mut reader = Reader::from_reader(b);
+    let config = reader.config_mut();
+    config.trim_text(false);
+    config.check_end_names = true;
+    config.expand_empty_elements = true;
+    reader
+}
+
+/// Every element whose local name is `date`, as `plist` finds them: its content must be text
+/// [`rfc3339`] reads, in range.
 fn xml(b: &[u8]) -> Result<(), RawError> {
-    let find = |from: usize, byte: u8| {
-        b.get(from..)?
-            .iter()
-            .position(|c| *c == byte)
-            .map(|p| from + p)
-    };
-    let mut at = 0;
-    while let Some(lt) = find(at, b'<') {
-        let mut name = lt + 1;
-        while b.get(name).is_some_and(u8::is_ascii_whitespace) {
-            name += 1;
-        }
-        let end = b[name..]
-            .iter()
-            .position(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
-            .map_or(b.len(), |p| name + p);
-        at = end.max(lt + 1);
-        let tag = &b[name..end];
-        let local = tag.rsplit(|c| *c == b':').next().unwrap_or(tag);
-        if local != b"date" {
+    let mut reader = plist_reader(b);
+    let mut buf = Vec::new();
+    loop {
+        let is_date = match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => e.local_name().as_ref() == "date",
+            Ok(Event::Eof) | Err(_) => return Ok(()),
+            Ok(_) => false,
+        };
+        buf.clear();
+        if !is_date {
             continue;
         }
-        let Some(gt) = find(end, b'>') else {
+        let Some(text) = date_text(&mut reader)? else {
             return Ok(());
         };
-        if b[gt - 1] == b'/' {
-            // `<date/>`: empty text, which `plist` refuses as a date.
-            continue;
-        }
-        let text_end = find(gt + 1, b'<').unwrap_or(b.len());
-        if !b[text_end..].starts_with(b"</") {
-            return Err(unreadable());
-        }
-        let unix = rfc3339(&b[gt + 1..text_end]).ok_or_else(unreadable)?;
+        let unix = rfc3339(text.as_bytes()).ok_or_else(unreadable)?;
         if !int_in_range(unix) {
             return Err(RawError::DateOutOfRange);
         }
-        at = text_end;
     }
-    Ok(())
+}
+
+/// The text of a date element up to its end tag. `None` when the document ends or breaks
+/// first: `plist` fails there too, before it parses the date. Anything but text is refused.
+fn date_text(reader: &mut Reader<&[u8]>) -> Result<Option<String>, RawError> {
+    let mut buf = Vec::new();
+    let mut text = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Text(t)) => text.push_str(t.as_ref()),
+            Ok(Event::End(_)) => return Ok(Some(text)),
+            Ok(Event::Eof) | Err(_) => return Ok(None),
+            Ok(_) => return Err(unreadable()),
+        }
+        buf.clear();
+    }
 }
 
 /// Whole seconds after the Unix epoch (negative before it) of an RFC 3339 date with a 4-digit
@@ -259,10 +274,34 @@ mod tests {
         for body in [
             "<date>&#50;026-09-01T10:00:01Z</date>",
             "<date><!-- x -->2026-09-01T10:00:01Z</date>",
+            "<date><![CDATA[2026-09-01T10:00:01Z]]></date>",
+            "<date><?x y?>2026-09-01T10:00:01Z</date>",
             "<p:date>9999-12-31T23:30:00-01:00 </p:date>",
+            "<date/>",
         ] {
             assert!(check(body.as_bytes()).is_err(), "{body}");
         }
-        assert_eq!(check(b"<date/><dates>x</dates>"), Ok(()));
+        assert_eq!(check(b"<dates>x</dates>"), Ok(()));
+    }
+
+    /// Round 3: a quoted `/>` in an attribute ended the hand scanner's tag, so it skipped the
+    /// date and `plist` panicked on it. The tokenizer sees the element.
+    #[test]
+    fn a_date_behind_an_attribute_or_comment_is_still_checked() {
+        let late = "9999-12-31T23:30:00-01:00";
+        for body in [
+            format!("<date a=\"/>\">{late}</date>"),
+            format!("<date a='/>' b=\">\">{late}</date>"),
+            format!("<!-- <date> --><date>{late}</date>"),
+            format!("<![CDATA[<date>]]><date>{late}</date>"),
+            format!("<?pi <date>?><date>{late}</date>"),
+        ] {
+            let doc = format!("<plist><array>{body}</array></plist>");
+            assert_eq!(
+                check(doc.as_bytes()),
+                Err(RawError::DateOutOfRange),
+                "{body}"
+            );
+        }
     }
 }

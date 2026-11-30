@@ -7,3 +7,8 @@
 cc 099ff0205e90841a80107cf4f3736f87150a6c3a878721d7a871d8de1f0ca2b9 # shrinks to (p, seed, pages, folders, widgets, _s) = (0, 71952975538385608, 1, 0, 0, []), pins = [(1, 0)]
 cc 27499623099b9caaf2a86ba416e58510bbfac9c8b23d932e565f8371b75ff4ca # shrinks to (p, seed, pages, folders, widgets, _s) = (0, 0, 1, 0, 0, [])
 cc 03cf0725cea7f18390fc8ef843b7bcd41830814cbfc2a9b29bee8d4bd73d1d78 # shrinks to ((0, 8091835353289099509, 5, 3, 1, [(249, 0, 0, 0)]), Twist { bare: None, legacy: false, future: None, drop_page: Some(30297), drop_opaque: false, dup: Some((12408, 833)), no_id: None, empty_subpage: None, icon_type: None, unique: None, drift: None, app_type: None }, false)
+cc 9b2499abe8c535eeeb7e79ee5f2293f518c8dc2f07491129b6bf7c6755bd12ed # shrinks to (p, seed, pages, folders, widgets, steps) = (0, 3793925863331912509, 1, 0, 1, [])
+cc c8327672f11d3204642f61bf69630c59a8c750f987b3ec44881b7eb78ecf401d # shrinks to (p, seed, pages, folders, widgets, steps) = (0, 9814517688535220918, 1, 0, 0, [])
+cc 9d293e424c19fb11591117bb3874c18c898fef03c46af88db7bfaf0ddf6b6a61 # shrinks to case = (0, 122117513784749780, 1, 2, 0, [])
+cc 3af5d0b39699f9bbb775c72b6ca8fe32c8c13f68bcae344df41b6e572f8ac403 # shrinks to case = (0, 1926974701201588707, 1, 2, 2, [])
+cc 8af8a249f4c506c7c0630a710e90d145bb6e22406657fef5f92f8139c85c3dc7 # shrinks to case = (0, 1965219263578515359, 1, 2, 1, [])

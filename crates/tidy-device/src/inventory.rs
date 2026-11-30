@@ -10,7 +10,7 @@
 //! key (two `LookupResult`s in one message, say) fails the core parse before this code sees the message.
 
 use plist::Value;
-use tidy_core::{BundleId, DeviceError, InventoryFault, KNOWN_APP_TYPES, RawInventory, RawReply};
+use tidy_core::{AppType, BundleId, DeviceError, InventoryFault, RawInventory, RawReply};
 
 use crate::session::Replies;
 
@@ -81,10 +81,14 @@ fn check_apps(apps: &Value) -> Result<(), DeviceError> {
             Some(id) if id == key => {}
             _ => return Err(partial("an entry has no matching CFBundleIdentifier")),
         }
-        match entry.get("ApplicationType").and_then(Value::as_string) {
-            Some("User" | "System") => usable += 1,
-            Some(t) if KNOWN_APP_TYPES.contains(&t) => {}
-            _ => return Err(partial("an entry has no known ApplicationType")),
+        // Core's one table decides both whether the type is known and whether it counts.
+        match entry
+            .get("ApplicationType")
+            .and_then(Value::as_string)
+            .and_then(AppType::parse)
+        {
+            Some(t) => usable += usize::from(t.is_home_eligible()),
+            None => return Err(partial("an entry has no known ApplicationType")),
         }
     }
     if usable == 0 {

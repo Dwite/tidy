@@ -11,7 +11,7 @@
 //!    any depth) are the ids the target implies;
 //! 4. every installed User or System app is on the screen or in `ignored`, and `ignored` names
 //!    nothing else;
-//! 5. the icon state is in the form SpringBoard keeps unchanged: [`Keep`], rules K1 to K7.
+//! 5. the icon state is in the form SpringBoard keeps unchanged: [`Keep`], rules K1 to K8.
 //!
 //! Rules 1 to 4 compare the wire with what tidy meant to send. Rule 5 compares it with what the
 //! phone keeps: a payload can be exactly the target and still lose an item, a page, a key or an
@@ -32,10 +32,10 @@ use plist::{Dictionary, Value};
 use crate::decode::{DecodeNote, decode_value};
 use crate::id::{Cell, DisplayId, ItemId, KeyAlloc};
 use crate::inventory::Inventory;
-use crate::item::{DockTile, Folder, Icon, Tile};
+use crate::item::{DockTile, Folder, Icon, Tile, raw_footing};
 use crate::layout::{Grid, Layout, Page, Pins, ReadOnly};
 use crate::payload::{KeepRule, PageUuid, SelfCheckError, wire_icon, wire_widget};
-use crate::place::place_page;
+use crate::place::{Footing, place_page, placement_provable};
 use crate::raw::{RawDict, RawReply, same_repr_value};
 use crate::validate::{Validated, phone_cells};
 use crate::wire::{DatePrecision, StateForm, WriteLimits};
@@ -75,6 +75,18 @@ pub(crate) fn check(
     }
     let state = request.get("iconState").ok_or(Fail::Frame)?;
     let wire = split(state, v.flags().state_form)?;
+    let target = v.target();
+    let n = target.pages().len();
+    if wire.pages.len() != n {
+        return Err(Fail::PageCount);
+    }
+    check_pin_ids(&wire, target, uuids)?;
+    let pins = target
+        .pages()
+        .iter()
+        .enumerate()
+        .map(|(i, tp)| wire_pins(&wire, uuids, i, tp))
+        .collect::<Result<Vec<Pins>, Fail>>()?;
 
     // 5 first: a state SpringBoard would change is refused whatever else holds.
     let keep = Keep {
@@ -82,11 +94,10 @@ pub(crate) fn check(
         web: &v.fixed.web,
         grid: v.grid(),
     };
-    keep.state(wire.dock, &wire.pages)
+    keep.state(wire.dock, &wire.pages, &pins)
         .map_err(|e| Fail::NotKept(e.rule))?;
 
     let decoded = decode(&wire, v)?;
-    let target = v.target();
     let precision = v.flags().date_precision;
 
     // 1 and 2: items, cells, pins, locked pages, opaque items.
@@ -99,11 +110,9 @@ pub(crate) fn check(
     {
         return Err(Fail::Dock);
     }
-    let n = target.pages().len();
-    if wire.pages.len() != n || decoded.pages().len() != n {
+    if decoded.pages().len() != n {
         return Err(Fail::PageCount);
     }
-    check_pin_ids(&wire, target, uuids)?;
     for (i, tp) in target.pages().iter().enumerate() {
         if tp.lock().is_some() {
             let src = v
@@ -121,8 +130,7 @@ pub(crate) fn check(
             }
             continue;
         }
-        let pins = wire_pins(&wire, uuids, i, tp)?;
-        same_page(tp, &decoded.pages()[i], &pins, v, precision)?;
+        same_page(tp, &decoded.pages()[i], &pins[i], v, precision)?;
     }
     for key in v.fixed.locked.keys() {
         if !target
@@ -551,18 +559,20 @@ fn unkept<T>(rule: KeepRule, id: Option<&str>) -> Result<T, Unkept<'_>> {
 }
 
 /// The form of an icon state that SpringBoard keeps unchanged. A write in any other form is
-/// changed by the phone: an item or a page is dropped, a key is lost, an id is reassigned. Each
-/// rule names what the fake SpringBoard (`tidy-sim` `apply.rs`) does with a state that breaks
-/// it, and the pitfall of `icon-state.md` it guards where one exists. The rules are stricter
-/// than the phone where the phone is not known: a false refusal is acceptable, a changed write
-/// is not.
+/// changed by the phone: an item or a page is dropped, a key is lost, an id is reassigned, an
+/// item moves. Each rule names what the fake SpringBoard (`tidy-sim` `apply.rs`) does with a
+/// state that breaks it, and the pitfall of `icon-state.md` it guards where one exists. The
+/// rules are stricter than the phone where the phone is not known: a false refusal is
+/// acceptable, a changed write is not.
 ///
-/// - **K1** Every item of the dock, a page or a folder page is a dictionary or a non-empty
-///   string. Anything else is dropped (`MalformedItemDropped`).
-/// - **K2** Every item has an id: a bare string is its own id; a dictionary has
-///   `displayIdentifier`, else `bundleIdentifier` (P7). Either key, when present, is a
-///   non-empty string. Only a folder (P35) and a widget-like item, which SpringBoard keys itself,
-///   may have none. An icon without one is dropped (`MalformedItemDropped`).
+/// - **K1** Every item of the dock, a page or a folder page is a dictionary. A bare string is
+///   refused too: SpringBoard takes it as an app id (IS, §3.10), but it reads back as a
+///   dictionary, so the write is not what the phone keeps. The sim rewrites every string as
+///   `{bundleIdentifier, displayIdentifier}` on all four profiles; no profile keeps one.
+///   Anything else is dropped (`MalformedItemDropped`).
+/// - **K2** Every item has an id: `displayIdentifier`, else `bundleIdentifier` (P7). Either key,
+///   when present, is a non-empty string. Only a folder (P35) may have none. An icon without
+///   one is dropped (`MalformedItemDropped`).
 /// - **K3** No id is an item twice, in the dock, the pages and the folders together, locked
 ///   pages included. SpringBoard keeps one (`DuplicateDropped`), maybe not the one the user
 ///   sees (core §2.5).
@@ -577,12 +587,31 @@ fn unkept<T>(rule: KeepRule, id: Option<&str>) -> Result<T, Unkept<'_>> {
 ///   is a non-empty list of pages, each a non-empty list (an empty one is dropped,
 ///   `EmptyFolderDropped`) of at most `folder_page_slots` items (P16), each an icon.
 /// - **K6** A widget-like item (`elementType`, `iconType: custom` or an `elements` list) is on a
-///   page, never in a folder or the dock (`MalformedItemDropped`, `DockOverflow`). A single
-///   widget's `uniqueIdentifier`, when present, is a non-empty string, and a single widget
-///   with `userSelectedElementIdentifier` has one: SpringBoard gives it a new id otherwise and
-///   its settings are lost (P12, `WidgetIdReassigned`).
-/// - **K7** No page is empty (P17), there are at most `max_pages` pages (P15) and at most
-///   `dock_slots` dock items (P16).
+///   page, never in a folder or the dock (`MalformedItemDropped`, `DockOverflow`). It has an
+///   explicit id of its own, a non-empty `displayIdentifier`: SpringBoard numbers an id-less
+///   widget itself (the sim: `widget:1`, `widget:2`, ...), which can take the id of a later
+///   widget, and that one is then dropped as a duplicate. A stack's `elements` is a list of
+///   dictionaries, each with a non-empty `uniqueIdentifier`. A single widget's
+///   `uniqueIdentifier`, when present, is a non-empty string, and a single widget with
+///   `userSelectedElementIdentifier` has one: SpringBoard gives it a new id otherwise and its
+///   settings are lost (P12, `WidgetIdReassigned`). No settings id (a stack element's or a
+///   single widget's `uniqueIdentifier`) is used twice in the state. An item with only another
+///   widget signal (`iconType: widget`, `gridSize`, an `elements` value that is not a list) is
+///   refused: the sim takes it for an icon, tidy for a widget, so its size is not known.
+/// - **K7** No page is empty (P17), there are at most [`Grid::page_cap`] pages (P15: never
+///   more than [`DEVICE_MAX_PAGES`](crate::layout::DEVICE_MAX_PAGES), whatever the grid says)
+///   and at most `dock_slots` dock items (P16).
+/// - **K8** Every page, locked or not, is placed provably: every item has a known footprint,
+///   the two placement rules tidy knows give the same cells in the order sent, and no widget is
+///   on a page full enough for SpringBoard to move it (P16, P19, P25; see
+///   [`placement_provable`]). The sim spills a page that does not fit onto a new page
+///   (`PageOverflowSpilled`) and reorders the widgets of a full one (`WidgetsReflowed`).
+///
+/// One readback change is tolerated, not refused: SpringBoard may drop a stack's
+/// `userSelectedElementIdentifier` (P14, the sim's `StackSelectionReset` on 27.x). It changes
+/// which element of the stack shows, an ephemeral choice, not the items, their ids, their
+/// cells or any key the layout holds, so tidy keeps sending stacks with a selection and warns
+/// (`Warning::StackSelectionMayReset`). The comparator leaves that key out (P14).
 pub(crate) struct Keep<'a> {
     pub(crate) inv: &'a Inventory,
     /// Ids of the web clips and web apps of the source read (P10).
@@ -590,46 +619,83 @@ pub(crate) struct Keep<'a> {
     pub(crate) grid: &'a Grid,
 }
 
+/// The ids a [`Keep`] walk has seen so far: item ids (K3) and widget settings ids (K6).
+#[derive(Default)]
+pub(crate) struct Seen<'v> {
+    pub(crate) items: Vec<&'v str>,
+    pub(crate) settings: Vec<&'v str>,
+}
+
 impl Keep<'_> {
-    /// Every rule, K1 to K7, on a whole icon state.
+    /// Every rule, K1 to K8, on a whole icon state. `pins[i]` are the pins page `i` goes out
+    /// with; a missing entry is no pin.
     pub(crate) fn state<'v>(
         &self,
         dock: &'v [Value],
         pages: &[&'v [Value]],
+        pins: &[Pins],
     ) -> Result<(), Unkept<'v>> {
         let shape = dock.len() <= usize::from(self.grid.dock_slots)
-            && pages.len() <= usize::from(self.grid.max_pages)
+            && pages.len() <= usize::from(self.grid.page_cap())
             && pages.iter().all(|p| !p.is_empty());
         if !shape {
             return unkept(KeepRule::PageShape, None);
         }
-        let mut ids = Vec::new();
+        let mut seen = Seen::default();
         for item in dock {
-            self.item(item, Site::Dock, &mut ids)?;
+            self.item(item, Site::Dock, &mut seen)?;
         }
-        for item in pages.iter().copied().flatten() {
-            self.item(item, Site::Page, &mut ids)?;
+        let none = Pins::default();
+        for (i, page) in pages.iter().enumerate() {
+            for item in *page {
+                self.item(item, Site::Page, &mut seen)?;
+            }
+            self.page(page, pins.get(i).unwrap_or(&none))?;
         }
-        match repeated_ids(&ids).first() {
-            Some(id) => unkept(KeepRule::DuplicateId, Some(id)),
-            None => Ok(()),
+        if let Some(id) = repeated_ids(&seen.items).first() {
+            return unkept(KeepRule::DuplicateId, Some(id));
+        }
+        if !repeated_ids(&seen.settings).is_empty() {
+            return unkept(KeepRule::WidgetId, None);
+        }
+        Ok(())
+    }
+
+    /// K8 on one page list, in the order it goes out, with its pins.
+    pub(crate) fn page<'v>(&self, items: &'v [Value], pins: &Pins) -> Result<(), Unkept<'v>> {
+        let footings: Vec<Footing> = items
+            .iter()
+            .map(|v| {
+                let (shape, widget) = match v {
+                    Value::Dictionary(d) => raw_footing(d),
+                    // SpringBoard takes a bare string as an app (K1 refuses it on its own).
+                    Value::String(_) => (Some(crate::item::Shape::S1x1), false),
+                    _ => (None, false),
+                };
+                let pin = item_id(v)
+                    .and_then(|id| DisplayId::parse(id).ok())
+                    .and_then(|id| pins.get(&ItemId::Display(id)));
+                Footing { shape, widget, pin }
+            })
+            .collect();
+        if placement_provable(self.grid, &footings) {
+            Ok(())
+        } else {
+            unkept(KeepRule::Placement, None)
         }
     }
 
-    /// K1, K2 and K4 to K6 on one item and, for a folder, on its icons. Pushes the item ids to
-    /// `ids` for K3.
+    /// K1, K2 and K4 to K6 on one item and, for a folder, on its icons. Pushes the item's ids
+    /// to `seen` for K3 and K6.
     pub(crate) fn item<'v>(
         &self,
         v: &'v Value,
         site: Site,
-        ids: &mut Vec<&'v str>,
+        seen: &mut Seen<'v>,
     ) -> Result<(), Unkept<'v>> {
         match v {
-            Value::String(s) if !s.is_empty() => {
-                ids.push(s);
-                self.app(s)
-            }
-            Value::Dictionary(d) => self.dict(d, site, ids),
+            Value::Dictionary(d) => self.dict(d, site, seen),
+            Value::String(s) if !s.is_empty() => unkept(KeepRule::ItemShape, Some(s)),
             _ => unkept(KeepRule::ItemShape, None),
         }
     }
@@ -639,18 +705,21 @@ impl Keep<'_> {
         &self,
         d: &'v Dictionary,
         site: Site,
-        ids: &mut Vec<&'v str>,
+        seen: &mut Seen<'v>,
     ) -> Result<(), Unkept<'v>> {
         if is_folder(d) {
-            return self.folder(d, site, ids);
+            return self.folder(d, site, seen);
         }
         let id = id_of(d)?;
-        ids.extend(id);
+        seen.items.extend(id);
         if is_widget_like(d) {
             if site != Site::Page {
                 return unkept(KeepRule::WidgetPlace, id);
             }
-            return single_widget_id(d, id);
+            return widget_ids(d, id, seen);
+        }
+        if raw_footing(d).1 {
+            return unkept(KeepRule::Placement, id);
         }
         let Some(id) = id else {
             return unkept(KeepRule::ItemId, None);
@@ -683,7 +752,7 @@ impl Keep<'_> {
         &self,
         d: &'v Dictionary,
         site: Site,
-        ids: &mut Vec<&'v str>,
+        seen: &mut Seen<'v>,
     ) -> Result<(), Unkept<'v>> {
         if d.contains_key("iconType") {
             return unkept(KeepRule::FolderIconType, None);
@@ -697,7 +766,7 @@ impl Keep<'_> {
             match page {
                 Value::Array(icons) if !icons.is_empty() && icons.len() <= slots => {
                     for icon in icons {
-                        self.item(icon, Site::Folder, ids)?;
+                        self.item(icon, Site::Folder, seen)?;
                     }
                 }
                 _ => return unkept(KeepRule::FolderShape, None),
@@ -749,22 +818,56 @@ fn id_of(d: &Dictionary) -> Result<Option<&str>, Unkept<'_>> {
     Ok(display.or(bundle))
 }
 
-/// K6 for the id of a single widget (no `elements` list). A stack keeps its own ids.
-fn single_widget_id<'v>(d: &'v Dictionary, id: Option<&'v str>) -> Result<(), Unkept<'v>> {
-    if d.get("elements").is_some_and(|e| e.as_array().is_some()) {
+/// K6 for the ids of a widget-like item: its own `displayIdentifier`, a stack's element ids, a
+/// single widget's `uniqueIdentifier`. Settings ids go to `seen` (no repeat in the state).
+fn widget_ids<'v>(
+    d: &'v Dictionary,
+    id: Option<&'v str>,
+    seen: &mut Seen<'v>,
+) -> Result<(), Unkept<'v>> {
+    let text = |d: &'v Dictionary, k: &str| match d.get(k) {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+        Some(_) => Err(()),
+    };
+    let bad = || unkept(KeepRule::WidgetId, id);
+    if !matches!(text(d, "displayIdentifier"), Ok(Some(_))) {
+        return bad();
+    }
+    if let Some(elements) = d.get("elements") {
+        // A stack keeps its own selection (P13); each element needs its id.
+        let Value::Array(elements) = elements else {
+            return bad();
+        };
+        for e in elements {
+            match e.as_dictionary().map(|e| text(e, "uniqueIdentifier")) {
+                Some(Ok(Some(u))) => seen.settings.push(u),
+                _ => return bad(),
+            }
+        }
         return Ok(());
     }
-    let text = |k: &str| match d.get(k) {
-        None => Some(None),
-        Some(Value::String(s)) if !s.is_empty() => Some(Some(())),
-        Some(_) => None,
-    };
     match (
-        text("uniqueIdentifier"),
-        text("userSelectedElementIdentifier"),
+        text(d, "uniqueIdentifier"),
+        text(d, "userSelectedElementIdentifier"),
     ) {
-        (Some(Some(())), Some(_)) | (Some(None), Some(None)) => Ok(()),
-        _ => unkept(KeepRule::WidgetId, id),
+        (Ok(Some(u)), Ok(_)) => {
+            seen.settings.push(u);
+            Ok(())
+        }
+        (Ok(None), Ok(None)) => Ok(()),
+        _ => bad(),
+    }
+}
+
+/// The id SpringBoard knows an item of a page list by: `displayIdentifier`, else
+/// `bundleIdentifier`. A folder and a bare string have none here (K1 refuses a string).
+fn item_id(v: &Value) -> Option<&str> {
+    match v {
+        Value::Dictionary(d) if !is_folder(d) => {
+            str_at(d, "displayIdentifier").or_else(|| str_at(d, "bundleIdentifier"))
+        }
+        _ => None,
     }
 }
 
@@ -879,16 +982,19 @@ mod tests {
 
     /// The rule `dock` and `pages` break, if any.
     fn rule(dock: &[Value], pages: &[Vec<Value>]) -> Option<KeepRule> {
+        rule_on(&Grid::default(), dock, pages)
+    }
+
+    fn rule_on(grid: &Grid, dock: &[Value], pages: &[Vec<Value>]) -> Option<KeepRule> {
         let inv = inventory();
         let web: HashSet<String> = ["x.web".to_owned()].into();
-        let grid = Grid::default();
         let keep = Keep {
             inv: &inv,
             web: &web,
-            grid: &grid,
+            grid,
         };
         let pages: Vec<&[Value]> = pages.iter().map(Vec::as_slice).collect();
-        keep.state(dock, &pages).err().map(|e| e.rule)
+        keep.state(dock, &pages, &[]).err().map(|e| e.rule)
     }
 
     #[test]
@@ -898,6 +1004,7 @@ mod tests {
             ("webClipURL", s("https://example.invalid/")),
         ]);
         let predictions = d(&[
+            ("displayIdentifier", s("x.predictions")),
             ("elementType", s("appPredictions")),
             ("gridSize", s("small")),
         ]);
@@ -908,7 +1015,7 @@ mod tests {
         let got = rule(
             &[app("x.a")],
             &[vec![
-                s("x.b"),
+                app("x.b"),
                 clip,
                 predictions,
                 configured,
@@ -919,12 +1026,17 @@ mod tests {
     }
 
     #[test]
-    fn k1_an_item_that_is_not_a_dictionary_or_a_non_empty_string() {
+    fn k1_an_item_that_is_not_a_dictionary() {
         assert_eq!(
             rule(&[], &[vec![Value::Integer(1.into())]]),
             Some(KeepRule::ItemShape)
         );
         assert_eq!(rule(&[], &[vec![s("")]]), Some(KeepRule::ItemShape));
+        // Round 3: a bare app id reads back as a dictionary, so it is refused everywhere.
+        assert_eq!(rule(&[], &[vec![s("x.b")]]), Some(KeepRule::ItemShape));
+        assert_eq!(rule(&[s("x.b")], &[]), Some(KeepRule::ItemShape));
+        let in_folder = folder(vec![list(vec![s("x.c")])]);
+        assert_eq!(rule(&[], &[vec![in_folder]]), Some(KeepRule::ItemShape));
     }
 
     #[test]
@@ -946,7 +1058,7 @@ mod tests {
         );
         let in_folder = folder(vec![list(vec![app("x.a")])]);
         assert_eq!(
-            rule(&[], &[vec![s("x.a"), in_folder]]),
+            rule(&[], &[vec![app("x.a"), in_folder]]),
             Some(KeepRule::DuplicateId)
         );
     }
@@ -957,7 +1069,7 @@ mod tests {
             rule(&[], &[vec![app("x.gone")]]),
             Some(KeepRule::NotInstalled)
         );
-        assert_eq!(rule(&[], &[vec![s("x.hid")]]), Some(KeepRule::Helper));
+        assert_eq!(rule(&[], &[vec![app("x.hid")]]), Some(KeepRule::Helper));
         let web_app = d(&[
             ("bundleIdentifier", s("x.a")),
             ("displayIdentifier", s("x.newweb")),
@@ -976,8 +1088,8 @@ mod tests {
         let nested = folder(vec![list(vec![folder(vec![list(vec![app("x.a")])])])]);
         let empty_page = folder(vec![list(vec![]), list(vec![app("x.a")])]);
         let no_pages = folder(vec![]);
-        let full = folder(vec![list(vec![s("x.a"); 10])]);
-        let not_a_list = folder(vec![s("x.a")]);
+        let full = folder(vec![list(vec![app("x.a"); 10])]);
+        let not_a_list = folder(vec![app("x.a")]);
         for f in [nested, empty_page, no_pages, full, not_a_list] {
             assert_eq!(rule(&[], &[vec![f]]), Some(KeepRule::FolderShape));
         }
@@ -1006,12 +1118,59 @@ mod tests {
                 "{extra:?}"
             );
         }
-        // A stack keeps its own ids (P13).
+        // A stack keeps its own selection (P13); each element has its id.
+        let member = |u: &str| d(&[("uniqueIdentifier", s(u))]);
         let stack = widget(&[
-            ("elements", list(vec![])),
-            ("userSelectedElementIdentifier", s("e")),
+            ("elements", list(vec![member("e1"), member("e2")])),
+            ("userSelectedElementIdentifier", s("e1")),
         ]);
         assert_eq!(rule(&[], &[vec![stack]]), None);
+    }
+
+    /// Round 3: every widget-like item has an explicit, non-empty, unique id. The sim numbers
+    /// an id-less widget `widget:1`, so a later widget with that id was dropped.
+    #[test]
+    fn k6_a_widget_without_its_own_id() {
+        let id_less = d(&[("elementType", s("widget")), ("gridSize", s("small"))]);
+        let named = d(&[
+            ("displayIdentifier", s("widget:1")),
+            ("elementType", s("widget")),
+            ("gridSize", s("small")),
+        ]);
+        assert_eq!(
+            rule(&[], &[vec![id_less, named.clone()]]),
+            Some(KeepRule::WidgetId)
+        );
+        let predictions = d(&[
+            ("elementType", s("appPredictions")),
+            ("gridSize", s("small")),
+        ]);
+        assert_eq!(rule(&[], &[vec![predictions]]), Some(KeepRule::WidgetId));
+        let empty = d(&[
+            ("displayIdentifier", s("")),
+            ("elementType", s("widget")),
+            ("gridSize", s("small")),
+        ]);
+        assert_eq!(rule(&[], &[vec![empty]]), Some(KeepRule::ItemId));
+        // Stack elements: each a dictionary with a non-empty `uniqueIdentifier`, none repeated.
+        let member = |u: Value| d(&[("uniqueIdentifier", u)]);
+        for elements in [
+            vec![member(s("e1")), d(&[])],
+            vec![member(s(""))],
+            vec![member(Value::Integer(1.into()))],
+            vec![s("e1")],
+            vec![member(s("e1")), member(s("e1"))],
+        ] {
+            let stack = widget(&[("elements", list(elements))]);
+            assert_eq!(rule(&[], &[vec![stack]]), Some(KeepRule::WidgetId));
+        }
+        // A settings id used by two widgets of the state.
+        let one = widget(&[("uniqueIdentifier", s("cfg"))]);
+        let mut two = named;
+        two.as_dictionary_mut()
+            .unwrap()
+            .insert("uniqueIdentifier".to_owned(), s("cfg"));
+        assert_eq!(rule(&[], &[vec![one, two]]), Some(KeepRule::WidgetId));
     }
 
     #[test]
@@ -1024,6 +1183,107 @@ mod tests {
         assert_eq!(rule(&five, &[]), Some(KeepRule::PageShape));
         let sixteen: Vec<Vec<Value>> = (0..16).map(|_| vec![]).collect();
         assert_eq!(rule(&[], &sixteen), Some(KeepRule::PageShape));
+    }
+
+    /// Round 3: a grid that reports 16 pages still writes at most 15 (P15). The iOS 27.2 sim
+    /// dropped the 16th page.
+    #[test]
+    fn k7_the_page_cap_holds_whatever_the_grid_says() {
+        let grid = Grid {
+            max_pages: 16,
+            ..Grid::default()
+        };
+        assert_eq!(grid.page_cap(), crate::layout::DEVICE_MAX_PAGES);
+        let pages = |n: usize| -> Vec<Vec<Value>> { (0..n).map(|_| vec![app("x.a")]).collect() };
+        // One app per page, repeated: the cap is checked before the ids.
+        assert_eq!(rule_on(&grid, &[], &pages(16)), Some(KeepRule::PageShape));
+        assert_ne!(rule_on(&grid, &[], &pages(15)), Some(KeepRule::PageShape));
+    }
+
+    /// Round 3: K8, placement provable on every page, with its pins.
+    #[test]
+    fn k8_a_page_that_does_not_place_provably() {
+        let inv = inventory();
+        let web = HashSet::new();
+        let grid = Grid::default();
+        let keep = Keep {
+            inv: &inv,
+            web: &web,
+            grid: &grid,
+        };
+        let page = |items: Vec<Value>| keep.page(&items, &Pins::default()).err().map(|e| e.rule);
+        let widget = |id: &str, size: &str| {
+            d(&[
+                ("displayIdentifier", s(id)),
+                ("elementType", s("widget")),
+                ("gridSize", s(size)),
+            ])
+        };
+        // 25 apps on a 24-cell page: the sim spills the last one onto a new page.
+        let apps: Vec<Value> = (0..25).map(|i| app(&format!("x.p{i}"))).collect();
+        assert_eq!(page(apps[..24].to_vec()), None);
+        assert_eq!(page(apps), Some(KeepRule::Placement));
+        assert_eq!(
+            page(vec![
+                widget("w1", "small"),
+                app("x.a"),
+                app("x.b"),
+                widget("w2", "medium")
+            ]),
+            None
+        );
+        // Back-fill: first fit puts x.a in the hole the widgets leave, the sim does not.
+        assert_eq!(
+            page(vec![
+                widget("w1", "small"),
+                widget("w2", "medium"),
+                app("x.a")
+            ]),
+            Some(KeepRule::Placement)
+        );
+        // Unknown size.
+        assert_eq!(page(vec![widget("w3", "huge")]), Some(KeepRule::Placement));
+        // Two widgets on a page with 20 cells in use: P25 reverses them.
+        assert_eq!(
+            page(vec![
+                widget("w1", "medium"),
+                widget("w2", "medium"),
+                widget("w3", "small")
+            ]),
+            Some(KeepRule::Placement)
+        );
+        assert_eq!(
+            page(vec![widget("w1", "medium"), widget("w2", "medium")]),
+            None
+        );
+        // One widget on a full page: kept when it is first, moved first otherwise.
+        let mut one = vec![widget("w1", "medium")];
+        one.extend((0..12).map(|i| app(&format!("x.p{i}"))));
+        assert_eq!(page(one.clone()), None);
+        one.rotate_left(1);
+        assert_eq!(page(one), Some(KeepRule::Placement));
+        // Pins: sent in cell order they place; a gap before a pin, or a list out of cell
+        // order, places differently under the two rules or reads back reordered.
+        let pinned = |cell: u8| {
+            Pins::new(vec![(
+                ItemId::Display(DisplayId::parse("x.b").unwrap()),
+                Cell::new(cell).unwrap(),
+            )])
+        };
+        let pins_rule =
+            |items: Vec<Value>, cell: u8| keep.page(&items, &pinned(cell)).err().map(|e| e.rule);
+        assert_eq!(pins_rule(vec![app("x.a"), app("x.b"), app("x.c")], 1), None);
+        assert_eq!(
+            pins_rule(vec![app("x.a"), app("x.b"), app("x.c")], 5),
+            Some(KeepRule::Placement)
+        );
+        assert_eq!(
+            pins_rule(vec![app("x.b"), app("x.a")], 1),
+            Some(KeepRule::Placement)
+        );
+        // An item only the core classifier takes for a widget: its size is not known for sure.
+        let ambiguous = d(&[("displayIdentifier", s("x.a")), ("gridSize", s("small"))]);
+        assert_eq!(rule(&[], &[vec![ambiguous]]), Some(KeepRule::Placement));
     }
 
     #[test]

@@ -499,6 +499,30 @@ pub(crate) fn classify(raw: &RawDict) -> Class {
     })
 }
 
+/// The footprint of a raw item dictionary and whether it is widget-like, as [`classify`] and
+/// [`Tile::shape`] see it, without copying the dictionary: a folder and an icon are 1x1; an item
+/// with a widget signal (`elementType`, `iconType` `custom` or `widget`, `gridSize`, `elements`)
+/// takes the size of its `gridSize`, `None` when that is missing or unknown.
+pub(crate) fn raw_footing(d: &plist::Dictionary) -> (Option<Shape>, bool) {
+    let is = |k: &str, want: &str| matches!(d.get(k), Some(Value::String(s)) if s == want);
+    if is("listType", "folder") || is("iconType", "folder") {
+        return (Some(Shape::S1x1), false);
+    }
+    let widget = d.contains_key("elementType")
+        || is("iconType", "custom")
+        || is("iconType", "widget")
+        || d.contains_key("gridSize")
+        || d.contains_key("elements");
+    if !widget {
+        return (Some(Shape::S1x1), false);
+    }
+    let size = d
+        .get("gridSize")
+        .and_then(Value::as_string)
+        .and_then(WidgetSize::parse);
+    (size.map(WidgetSize::shape), true)
+}
+
 /// Id string of an icon: `displayIdentifier`, else `bundleIdentifier` (P7).
 pub(crate) fn icon_display_id(raw: &RawDict) -> Option<DisplayId> {
     raw.get_str("displayIdentifier")
@@ -628,6 +652,40 @@ mod tests {
     fn non_string_ids_count_as_absent() {
         let d = dict(&[("displayIdentifier", Value::Boolean(true))]);
         assert!(matches!(classify(&d), Class::Icon(IconKind::Unknown)));
+    }
+
+    /// `raw_footing` and `classify` agree on every shape class.
+    #[test]
+    fn raw_footing_agrees_with_classify() {
+        let cases = [
+            dict(&[("listType", s("folder"))]),
+            dict(&[("iconType", s("folder")), ("gridSize", s("large"))]),
+            dict(&[("bundleIdentifier", s("a.b"))]),
+            dict(&[
+                ("elementType", s("appPredictions")),
+                ("gridSize", s("medium")),
+            ]),
+            dict(&[("elementType", s("widget")), ("gridSize", s("huge"))]),
+            dict(&[
+                ("iconType", s("custom")),
+                ("displayIdentifier", s("w")),
+                ("gridSize", s("small")),
+                ("elements", Value::Array(vec![])),
+            ]),
+            dict(&[("iconType", s("widget"))]),
+            dict(&[("gridSize", s("extraLarge"))]),
+            dict(&[("elements", s("x"))]),
+            dict(&[("webClipURL", s("u")), ("displayIdentifier", s("c"))]),
+        ];
+        for raw in cases {
+            let (shape, widget) = raw_footing(raw.as_dictionary());
+            let (want, want_widget) = match classify(&raw) {
+                Class::Folder | Class::Icon(_) => (Some(Shape::S1x1), false),
+                Class::Widget { size, .. } => (Some(size.shape()), true),
+                Class::Opaque { footprint } => (footprint, true),
+            };
+            assert_eq!((shape, widget), (want, want_widget), "{raw:?}");
+        }
     }
 
     #[test]
