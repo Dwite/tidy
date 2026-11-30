@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tidy-app", "crates/tidy-core"]
+members = ["crates/tidy-app", "crates/tidy-core", "crates/tidy-sim"]
 exclude = ["spikes", "fuzz"]
 
 [workspace.package]
