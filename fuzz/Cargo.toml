@@ -1,0 +1,23 @@
+[package]
+name = "tidy-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Outside the root workspace on purpose (root `exclude`). The empty table makes this its own root.
+[workspace]
+
+[dependencies]
+bytes = "1"
+libfuzzer-sys = "0.4"
+tidy-core = { path = "../crates/tidy-core" }
+
+[[bin]]
+name = "raw_reply_decode"
+path = "fuzz_targets/raw_reply_decode.rs"
+test = false
+doc = false
+bench = false

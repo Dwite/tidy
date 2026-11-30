@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §4 (unknown gridSize: IS raises an error) and P37. The page holds a widget with a gridSize we cannot size, so it is locked. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict><key>bundleIdentifier</key><string>com.example.alpha</string><key>displayIdentifier</key><string>com.example.alpha</string><key>displayName</key><string>Alpha</string></dict>
+    <dict>
+      <key>elementType</key><string>widget</string>
+      <key>iconType</key><string>custom</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000ee01</string>
+      <key>gridSize</key><string>gigantic</string>
+    </dict>
+  </array>
+  <array>
+    <dict><key>bundleIdentifier</key><string>com.example.beta</string><key>displayIdentifier</key><string>com.example.beta</string><key>displayName</key><string>Beta</string></dict>
+  </array>
+</array>
+</plist>

@@ -31,14 +31,14 @@ impl Score {
         }
     }
 
-    /// Jaccard index is at least 0.5.
+    /// Jaccard index is at least 0.5. Two empty member sets count as identical.
     pub(crate) fn strong_overlap(self) -> bool {
-        self.inter > 0 && u64::from(self.inter) * 2 >= u64::from(self.union)
+        u64::from(self.inter) * 2 >= u64::from(self.union)
     }
 
-    /// Same name and some shared member.
+    /// Same name, and some shared member or both empty.
     pub(crate) fn named_overlap(self) -> bool {
-        self.name_same && self.inter > 0
+        self.name_same && (self.inter > 0 || self.union == 0)
     }
 
     fn cmp(self, other: Self) -> Ordering {

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §3.1 (classification warnings, P37: elementType other than widget, for example appPredictions, must not be sized as one cell). -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict>
+      <key>elementType</key><string>appPredictions</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000dd01</string>
+      <key>gridSize</key><string>medium</string>
+    </dict>
+    <dict><key>bundleIdentifier</key><string>com.example.alpha</string><key>displayIdentifier</key><string>com.example.alpha</string><key>displayName</key><string>Alpha</string></dict>
+  </array>
+</array>
+</plist>

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §3.8 (folder: listType folder, displayName, iconLists is a list of folder pages; old iconType folder; default name may lack displayName and carry defaultDisplayName, P36) and P5, P38. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict>
+      <key>displayName</key><string>Work</string>
+      <key>listType</key><string>folder</string>
+      <key>customKey</key><string>kept</string>
+      <key>iconLists</key>
+      <array>
+        <array><dict><key>bundleIdentifier</key><string>com.example.f1</string><key>displayIdentifier</key><string>com.example.f1</string></dict><dict><key>bundleIdentifier</key><string>com.example.f2</string><key>displayIdentifier</key><string>com.example.f2</string></dict></array>
+        <array><dict><key>bundleIdentifier</key><string>com.example.f3</string><key>displayIdentifier</key><string>com.example.f3</string></dict></array>
+      </array>
+    </dict>
+    <dict>
+      <key>iconType</key><string>folder</string>
+      <key>displayName</key><string>Old Style</string>
+      <key>iconLists</key>
+      <array><array><dict><key>bundleIdentifier</key><string>com.example.o1</string><key>displayIdentifier</key><string>com.example.o1</string></dict></array></array>
+    </dict>
+    <dict>
+      <key>listType</key><string>folder</string>
+      <key>defaultDisplayName</key><string>Utilities</string>
+      <key>iconLists</key>
+      <array><array><dict><key>bundleIdentifier</key><string>com.example.u1</string><key>displayIdentifier</key><string>com.example.u1</string></dict></array></array>
+    </dict>
+  </array>
+</array>
+</plist>

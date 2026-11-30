@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §2.3 (items carry date values; idevice get_icon_state truncates them, P33). Dates here have fractions of a second. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict><key>bundleIdentifier</key><string>com.example.alpha</string><key>displayIdentifier</key><string>com.example.alpha</string><key>displayName</key><string>Alpha</string><key>iconModDate</key><date>2026-01-02T03:04:05.250Z</date></dict>
+    <dict><key>bundleIdentifier</key><string>com.example.beta</string><key>displayIdentifier</key><string>com.example.beta</string><key>displayName</key><string>Beta</string><key>iconModDate</key><date>2026-01-02T03:04:05.500Z</date></dict>
+  </array>
+</array>
+</plist>

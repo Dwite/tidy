@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §3.6 (single widget keys: elementType, iconType custom, bundleIdentifier of the extension, containerBundleIdentifier, widgetIdentifier, displayIdentifier UUID, gridSize, userSelectedElementIdentifier; uniqueIdentifier may be absent) and P38 (empty iconLists on a widget). -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict>
+      <key>elementType</key><string>widget</string>
+      <key>iconType</key><string>custom</string>
+      <key>bundleIdentifier</key><string>com.example.alpha.widget</string>
+      <key>containerBundleIdentifier</key><string>com.example.alpha</string>
+      <key>widgetIdentifier</key><string>example.weather</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000bb01</string>
+      <key>gridSize</key><string>medium</string>
+      <key>userSelectedElementIdentifier</key><string>sel-1</string>
+      <key>iconLists</key><array/>
+    </dict>
+    <dict>
+      <key>elementType</key><string>widget</string>
+      <key>iconType</key><string>custom</string>
+      <key>bundleIdentifier</key><string>com.example.alpha.widget</string>
+      <key>containerBundleIdentifier</key><string>com.example.alpha</string>
+      <key>widgetIdentifier</key><string>example.weather</string>
+      <key>displayIdentifier</key><string>00000000-0000-0000-0000-00000000bb02</string>
+      <key>gridSize</key><string>small</string>
+      <key>uniqueIdentifier</key><string>uniq-2</string>
+    </dict>
+  </array>
+</array>
+</plist>

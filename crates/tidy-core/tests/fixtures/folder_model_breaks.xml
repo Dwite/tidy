@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §3.8 (folders cannot hold folders or widgets) and §3.9 (empty pages are not kept). The device sends them anyway in this fixture. Decode keeps the raw items and locks the page. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict>
+      <key>displayName</key><string>Odd</string>
+      <key>listType</key><string>folder</string>
+      <key>iconLists</key>
+      <array>
+        <array>
+          <dict><key>bundleIdentifier</key><string>com.example.f1</string><key>displayIdentifier</key><string>com.example.f1</string></dict>
+          <dict>
+            <key>listType</key><string>folder</string>
+            <key>displayName</key><string>Nested</string>
+            <key>iconLists</key><array><array><dict><key>bundleIdentifier</key><string>com.example.n1</string><key>displayIdentifier</key><string>com.example.n1</string></dict></array></array>
+          </dict>
+          <dict>
+            <key>elementType</key><string>widget</string>
+            <key>iconType</key><string>custom</string>
+            <key>displayIdentifier</key><string>00000000-0000-0000-0000-000000002a01</string>
+            <key>gridSize</key><string>small</string>
+          </dict>
+        </array>
+        <array/>
+      </array>
+    </dict>
+  </array>
+  <array><dict><key>bundleIdentifier</key><string>com.example.alpha</string><key>displayIdentifier</key><string>com.example.alpha</string></dict></array>
+</array>
+</plist>

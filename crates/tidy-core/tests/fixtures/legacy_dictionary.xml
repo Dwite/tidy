@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §2.2 (legacy dictionary form: buttonBar, iconLists, ignored). -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>buttonBar</key>
+  <array><dict><key>bundleIdentifier</key><string>com.example.dockone</string><key>displayIdentifier</key><string>com.example.dockone</string></dict></array>
+  <key>iconLists</key>
+  <array><array><dict><key>bundleIdentifier</key><string>com.example.alpha</string><key>displayIdentifier</key><string>com.example.alpha</string></dict><dict><key>bundleIdentifier</key><string>com.example.beta</string><key>displayIdentifier</key><string>com.example.beta</string></dict></array></array>
+  <key>ignored</key>
+  <array><string>com.example.library</string></array>
+</dict>
+</plist>

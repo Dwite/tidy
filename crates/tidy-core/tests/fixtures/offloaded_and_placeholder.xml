@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- synthetic: true. Hand-written for tests. Fictional ids only. No data from a real phone. -->
+<!-- spec: icon-state.md §3.3 (offloaded app: only displayIdentifier and displayName, no bundleIdentifier; a downloading placeholder keeps the two-key form). -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <array/>
+  <array>
+    <dict><key>bundleIdentifier</key><string>com.example.normal</string><key>displayIdentifier</key><string>com.example.normal</string><key>displayName</key><string>Normal</string></dict>
+    <dict><key>displayIdentifier</key><string>com.example.offloaded</string><key>displayName</key><string>Offloaded</string></dict>
+    <dict><key>bundleIdentifier</key><string>com.example.downloading</string><key>displayIdentifier</key><string>com.example.downloading</string><key>displayName</key><string>Downloading</string></dict>
+  </array>
+</array>
+</plist>
