@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::compare::{ReadbackPolicy, TargetHeld, Verdict, WriteFacts, compare};
-use crate::decode::{DecodeError, DecodeNote, Prev, decode};
+use crate::decode::{DecodeError, DecodeNote, Prev, decode, error_envelope};
 use crate::edit::{EditError, Place};
 use crate::history::History;
 use crate::id::{Cell, FolderKey, ItemId, KeyAlloc};
@@ -81,23 +81,24 @@ impl Session {
     }
 
     /// Compare the read a write left on the phone with the draft, the target of that write.
-    /// `before` is the read before the write. See [`compare`] for the verdicts.
+    /// `before` is the reply read before the write. See [`compare`] for the verdicts.
     ///
     /// A [`Verdict::Match`] carries the [`TargetHeld`] proof for
     /// [`Session::readback_after_apply`]. It binds this reply's bytes, `grid`, this session and
-    /// the draft's current revision. Nothing in the session changes.
+    /// the draft's current revision. Nothing in the session changes. An error envelope from
+    /// SpringBoard is `Err` (G4).
     pub fn compare_readback(
         &self,
         reply: &RawReply,
         grid: Arc<Grid>,
-        before: &Layout,
+        before: &RawReply,
         used: &WriteFacts,
         p: &ReadbackPolicy,
     ) -> Result<Verdict, DecodeError> {
-        // The keys of the read do not matter to `compare`, so they come from a throwaway
-        // allocator, never from the session's.
-        let (read, _) = decode(reply, grid.clone(), Prev::None, &mut KeyAlloc::new())?;
-        Ok(match compare(&read, self.layout(), before, used, p) {
+        if let Some(msg) = error_envelope(reply) {
+            return Err(DecodeError::DeviceSaid(msg));
+        }
+        Ok(match compare(reply, self.layout(), before, used, p) {
             Verdict::Match {
                 tolerated,
                 unverified,
@@ -347,7 +348,7 @@ mod tests {
             .compare_readback(
                 &r,
                 Arc::new(Grid::default()),
-                &s.base().clone(),
+                &reply(&[&[1, 2], &[3, 4]]),
                 &WriteFacts::default(),
                 &ReadbackPolicy::default(),
             )

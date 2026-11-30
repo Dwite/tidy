@@ -263,8 +263,7 @@ proptest! {
     fn the_target_read_back_is_an_exact_match(
         t in arb_spec(), b in arb_spec(), f in arb_facts(), strict in any::<bool>(),
     ) {
-        let (t, b) = (t.layout(), b.layout());
-        let v = compare(&t, &t, &b, &f, &policy(strict));
+        let v = compare(&t.reply(), &t.layout(), &b.reply(), &f, &policy(strict));
         let exact = matches!(&v, Verdict::Match { tolerated, .. } if tolerated.is_empty());
         prop_assert!(exact, "{:?}", v);
         prop_assert!(v.holds_target());
@@ -276,10 +275,10 @@ proptest! {
         t in arb_spec(), b in arb_spec(), p in arb_perturb(), strict in any::<bool>(),
     ) {
         let Some(perturbed) = apply(&p, &t) else { return Ok(()); };
-        let (tl, pl, bl) = (t.layout(), perturbed.layout(), b.layout());
+        let (pr, br) = (perturbed.reply(), b.reply());
         // `ign1` is in the write's `ignored`; every other app is unknown to the inventory.
-        let v = compare(&pl, &tl, &bl, &facts_with_ignored(), &policy(strict));
-        if canon(&pl) == canon(&bl) {
+        let v = compare(&pr, &t.layout(), &br, &facts_with_ignored(), &policy(strict));
+        if pr.value() == br.value() {
             prop_assert_eq!(v, Verdict::Unchanged);
         } else {
             prop_assert!(matches!(v, Verdict::Mismatch(_)), "{:?} gave {:?}", p, v);
@@ -293,8 +292,9 @@ proptest! {
         t in arb_spec(), p in arb_perturb(),
     ) {
         let Some(perturbed) = apply(&p, &t) else { return Ok(()); };
-        let (tl, pl) = (t.layout(), perturbed.layout());
-        let v = compare(&pl, &tl, &tl, &facts_with_ignored(), &ReadbackPolicy::default());
+        let v = compare(
+            &perturbed.reply(), &t.layout(), &t.reply(), &facts_with_ignored(), &ReadbackPolicy::default(),
+        );
         prop_assert!(matches!(v, Verdict::Mismatch(_)), "{:?} gave {:?}", p, v);
     }
 
@@ -307,7 +307,7 @@ proptest! {
         let mut r = t.clone();
         let n = r.pages.len();
         r.pages[page % n].push(clip("stray"));
-        let v = compare(&r.layout(), &t.layout(), &b.layout(), &WriteFacts::default(), &ReadbackPolicy::default());
+        let v = compare(&r.reply(), &t.layout(), &b.reply(), &WriteFacts::default(), &ReadbackPolicy::default());
         prop_assert!(
             !matches!(v, Verdict::Mismatch(_)),
             "a stray clip gave {:?}", v
@@ -319,13 +319,12 @@ proptest! {
     fn verdicts_follow_the_order_of_the_checks(
         r in arb_spec(), e in arb_spec(), b in arb_spec(), f in arb_facts(),
     ) {
-        let (rl, el, bl) = (r.layout(), e.layout(), b.layout());
-        let v = compare(&rl, &el, &bl, &f, &ReadbackPolicy::default());
-        let (rc, ec, bc) = (canon(&rl), canon(&el), canon(&bl));
-        if rc == ec {
+        let (rr, er, br) = (r.reply(), e.reply(), b.reply());
+        let v = compare(&rr, &e.layout(), &br, &f, &ReadbackPolicy::default());
+        if rr.value() == er.value() {
             let exact = matches!(&v, Verdict::Match { tolerated, .. } if tolerated.is_empty());
             prop_assert!(exact, "{:?}", v);
-        } else if rc == bc {
+        } else if rr.value() == br.value() {
             prop_assert_eq!(v, Verdict::Unchanged);
         } else {
             prop_assert!(!matches!(v, Verdict::Unchanged), "{:?}", v);
@@ -337,11 +336,11 @@ proptest! {
     fn a_match_is_never_the_before_read(
         r in arb_spec(), e in arb_spec(), b in arb_spec(), f in arb_facts(),
     ) {
-        let (rl, el, bl) = (r.layout(), e.layout(), b.layout());
-        let v = compare(&rl, &el, &bl, &f, &ReadbackPolicy::default());
+        let (rr, er, br) = (r.reply(), e.reply(), b.reply());
+        let v = compare(&rr, &e.layout(), &br, &f, &ReadbackPolicy::default());
         prop_assert_eq!(v.holds_target(), matches!(v, Verdict::Match { .. }));
-        if v.holds_target() && canon(&el) != canon(&bl) {
-            prop_assert_ne!(canon(&rl), canon(&bl));
+        if v.holds_target() && er.value() != br.value() {
+            prop_assert_ne!(rr.value(), br.value());
         }
     }
 
@@ -350,10 +349,10 @@ proptest! {
     fn strict_mode_is_never_looser(
         r in arb_spec(), e in arb_spec(), b in arb_spec(), f in arb_facts(),
     ) {
-        let (rl, el, bl) = (r.layout(), e.layout(), b.layout());
-        let strict = compare(&rl, &el, &bl, &f, &ReadbackPolicy::strict());
+        let (rr, el, br) = (r.reply(), e.layout(), b.reply());
+        let strict = compare(&rr, &el, &br, &f, &ReadbackPolicy::strict());
         if strict.holds_target() {
-            let loose = compare(&rl, &el, &bl, &f, &ReadbackPolicy::default());
+            let loose = compare(&rr, &el, &br, &f, &ReadbackPolicy::default());
             let ok = loose.holds_target() || matches!(loose, Verdict::Inconclusive { .. });
             prop_assert!(ok, "{:?}", loose);
         }

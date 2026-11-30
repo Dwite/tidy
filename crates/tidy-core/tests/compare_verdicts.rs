@@ -59,7 +59,7 @@ fn run_with(
     f: &WriteFacts,
     p: ReadbackPolicy,
 ) -> Verdict {
-    compare(&read.layout(), &expect.layout(), &before.layout(), f, &p)
+    compare(&read.reply(), &expect.layout(), &before.reply(), f, &p)
 }
 
 fn tolerated(v: &Verdict) -> &[Tolerance] {
@@ -155,10 +155,20 @@ fn unchanged_is_checked_before_tolerances() {
 }
 
 #[test]
-fn unchanged_ignores_empty_pages_and_session_keys() {
+fn unchanged_ignores_session_keys_but_not_an_empty_page() {
+    // A reply decoded twice gets new page keys: still `Unchanged`.
+    assert_eq!(
+        run(&before(), &expect(), &before(), &none()),
+        Verdict::Unchanged
+    );
+    // `Unchanged` is exact. An extra `[]` page is not `before`, and the transforms cannot make it
+    // the target: a mismatch, never a match.
     let mut r = before();
     r.pages.push(vec![]);
-    assert_eq!(run(&r, &expect(), &before(), &none()), Verdict::Unchanged);
+    assert!(matches!(
+        run(&r, &expect(), &before(), &none()),
+        Verdict::Mismatch(_)
+    ));
 }
 
 // ---- holds_target: the gate for `Session::readback_after_apply` ----------------------------
@@ -497,7 +507,7 @@ fn a_stack_selection_is_not_compared_but_is_unverified() {
     assert_eq!(
         matched(&run(&r, &e, &b, &none())),
         (
-            vec![],
+            vec![Tolerance::StackSelectionReset(vec![did("stack.s1")])],
             vec![Unverifiable::HiddenPages, Unverifiable::StackSelection]
         )
     );
@@ -829,10 +839,10 @@ fn empty_pages_do_not_count() {
     let mut r = expect();
     r.pages.insert(1, vec![]);
     r.pages.push(vec![]);
-    assert!(matches!(
-        run(&r, &expect(), &before(), &none()),
-        Verdict::Match { ref tolerated, .. } if tolerated.is_empty()
-    ));
+    assert_eq!(
+        matched(&run(&r, &expect(), &before(), &none())).0,
+        vec![Tolerance::EmptyPagesDropped(2)]
+    );
 }
 
 #[test]
@@ -928,9 +938,9 @@ fn hint_gaps_closed_on_a_pinned_page() {
     // Screen order on the target: a2 and a3 take cells 0 and 1, a1 sits at cell 5.
     let right = spec(vec![apps(&["a2", "a3", "a1"]), apps(&["a4"])]);
     let v = compare(
-        &right.layout(),
+        &right.reply(),
         &e,
-        &b.layout(),
+        &b.reply(),
         &none(),
         &ReadbackPolicy::default(),
     );
@@ -942,9 +952,9 @@ fn hint_gaps_closed_on_a_pinned_page() {
     // Gaps closed: the phone lists a1 first.
     let closed = spec(vec![apps(&["a1", "a2", "a3"]), apps(&["a4"])]);
     let v = compare(
-        &closed.layout(),
+        &closed.reply(),
         &e,
-        &b.layout(),
+        &b.reply(),
         &none(),
         &ReadbackPolicy::default(),
     );
@@ -1158,13 +1168,13 @@ fn dates_do_not_change_an_anonymous_item() {
 
 // ---- review fixes: a match keeps every draft key -------------------------------------------
 
-/// `Session::compare_readback` of `read` against the draft, with the base as `before`.
-fn readback(session: &Session, read: &Spec) -> Verdict {
+/// `Session::compare_readback` of `read` against the draft. `before` is the base's spec.
+fn readback(session: &Session, before: &Spec, read: &Spec) -> Verdict {
     session
         .compare_readback(
             &read.reply(),
             Arc::new(Grid::default()),
-            &session.base().clone(),
+            &before.reply(),
             &none(),
             &ReadbackPolicy::default(),
         )
@@ -1185,7 +1195,7 @@ fn a_tolerated_match_keeps_every_draft_page_key() {
         apps(&["a1", "a2"]),
         vec![app("a3"), clip("c8"), clip("c9")],
     ]);
-    let v = readback(&session, &r);
+    let v = readback(&session, &b, &r);
     assert_eq!(
         tolerated(&v),
         &[Tolerance::WebClipsAdded(vec![
@@ -1220,7 +1230,7 @@ fn a_tolerated_match_keeps_every_draft_folder_key() {
         apps(&["p1"]),
         apps(&["a3"]),
     ]);
-    let v = readback(&session, &r);
+    let v = readback(&session, &b, &r);
     assert!(v.holds_target(), "{v:?}");
     session
         .readback_after_apply(&r.reply(), grid, v.held().unwrap())
@@ -1238,7 +1248,7 @@ fn a_proof_works_only_for_its_read_and_its_draft() {
     let a3 = ItemId::Display(did("com.example.a3"));
     session.move_to_new_page(&a3, 1).unwrap();
     let r = spec(vec![apps(&["a1", "a2"]), vec![app("a3"), clip("c9")]]);
-    let v = readback(&session, &r);
+    let v = readback(&session, &b, &r);
     let held = v.held().unwrap();
 
     // Another reply.

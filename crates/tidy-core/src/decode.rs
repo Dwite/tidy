@@ -20,7 +20,7 @@ use crate::item::{
     classify, icon_display_id, widget_display_id,
 };
 use crate::keys::{Score, Side, unambiguous_matches};
-use crate::layout::{Exact, Grid, Layout, Page, PageLock, Pins, ReadOnly};
+use crate::layout::{Exact, Grid, Layout, Page, PageLock, Pins, ReadOnly, TopForm};
 use crate::nonempty::NonEmptyVec;
 use crate::place::place_page;
 use crate::raw::{RawDict, RawReply};
@@ -191,11 +191,9 @@ fn split_legacy_dictionary<'a>(
     }
     match d.get("buttonBar") {
         Some(Value::Array(items)) => top.dock = items,
-        other => top.unknown(
-            "buttonBar".to_owned(),
-            other.cloned().unwrap_or(Value::Boolean(false)),
-            notes,
-        ),
+        Some(other) => top.unknown("buttonBar".to_owned(), other.clone(), notes),
+        // Its own key, so a missing entry never reads as a present one.
+        None => top.unknown("no buttonBar".to_owned(), Value::Boolean(true), notes),
     }
     match d.get("iconLists") {
         Some(Value::Array(lists)) => {
@@ -207,11 +205,8 @@ fn split_legacy_dictionary<'a>(
                 }
             }
         }
-        other => top.unknown(
-            "iconLists".to_owned(),
-            other.cloned().unwrap_or(Value::Boolean(false)),
-            notes,
-        ),
+        Some(other) => top.unknown("iconLists".to_owned(), other.clone(), notes),
+        None => top.unknown("no iconLists".to_owned(), Value::Boolean(true), notes),
     }
 }
 
@@ -678,6 +673,13 @@ pub(crate) fn decode(
     }
     let grid_mismatch =
         dock.len() > usize::from(grid.dock_slots) || pages.len() > usize::from(grid.max_pages);
+    let form = match reply.value() {
+        _ if !top.unknown.is_empty() => TopForm::Verbatim(Arc::new(reply.value().clone())),
+        Value::Dictionary(d) => TopForm::Dict {
+            ignored: d.contains_key("ignored"),
+        },
+        _ => TopForm::List,
+    };
     let top_exact = (!top.unknown.is_empty()).then(|| Exact::of(&[Value::Dictionary(top.unknown)]));
     let read_only = if top_exact.is_some() {
         Some(ReadOnly::UnknownTopLevel)
@@ -690,7 +692,7 @@ pub(crate) fn decode(
     };
 
     Ok((
-        Layout::from_decoded(grid, dock, pages, read_only, dock_exact, top_exact),
+        Layout::from_decoded(grid, dock, pages, read_only, dock_exact, top_exact, form),
         notes,
     ))
 }

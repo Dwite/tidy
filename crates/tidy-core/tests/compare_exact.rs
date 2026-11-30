@@ -9,7 +9,7 @@
 mod common;
 
 use plist::Value;
-use tidy_core::{ReadbackPolicy, Site, Verdict, WriteFacts, compare};
+use tidy_core::{DisplayId, ReadbackPolicy, Site, Tolerance, Verdict, WriteFacts, compare};
 
 use common::xml::{It, Spec, app, apps, clip, dict, raw, s, value, widget_with};
 
@@ -28,9 +28,9 @@ fn before_and_expect(dock: Vec<It>, first: Vec<It>) -> (Spec, Spec) {
 
 fn run(read: &Spec, expect: &Spec, before: &Spec) -> Verdict {
     compare(
-        &read.layout(),
+        &read.reply(),
         &expect.layout(),
-        &before.layout(),
+        &before.reply(),
         &WriteFacts::default(),
         &ReadbackPolicy::default(),
     )
@@ -164,7 +164,7 @@ fn a_widget_like_entry_in_the_dock_keeps_its_size_and_selection() {
 }
 
 #[test]
-fn no_tolerance_applies_on_a_page_with_an_opaque_tile() {
+fn an_opaque_tile_is_compared_exactly_and_a_stray_beside_it_is_still_a_stray() {
     let predictions = |selected: &str| {
         raw(dict(vec![
             ("elementType", s("appPredictions")),
@@ -179,12 +179,20 @@ fn no_tolerance_applies_on_a_page_with_an_opaque_tile() {
         vec![predictions("y"), app("l1")],
     );
     assert_eq!(mismatch_sites(&v), [Site::Page(0)]);
-    // A stray web clip next to it.
+    // A stray web clip next to it: the transform's precondition does not look at neighbours.
     let v = page0(
         vec![predictions("x"), app("l1")],
         vec![predictions("x"), app("l1"), clip("new")],
     );
-    assert_eq!(mismatch_sites(&v), [Site::Page(0)]);
+    let Verdict::Match { tolerated, .. } = &v else {
+        panic!("{v:?}");
+    };
+    assert_eq!(
+        tolerated,
+        &[Tolerance::WebClipsAdded(vec![
+            DisplayId::parse("clip.new").unwrap()
+        ])]
+    );
 }
 
 // ---- G8 and C7 count every id the raw tree holds ------------------------------------------
@@ -220,10 +228,17 @@ fn two_widgets_with_one_display_id_and_conflicting_ids_are_inconclusive() {
         vec![w(None), w(Some("b")), app("l1")],
     );
     assert!(matches!(v, Verdict::Inconclusive { .. }), "{v:?}");
-    // One side knows every id the other knows: the missing one can be the other's.
+    // Even when one side knows every id the other knows: the display id repeats, so which
+    // widget lost its id is a guess.
     let v = page0(
         vec![w(Some("a")), w(Some("c")), app("l1")],
         vec![w(Some("a")), w(None), app("l1")],
+    );
+    assert!(matches!(v, Verdict::Inconclusive { .. }), "{v:?}");
+    // Equal widgets with one display id are interchangeable: no guess.
+    let v = page0(
+        vec![w(Some("a")), w(Some("a")), app("l1")],
+        vec![w(Some("a")), w(Some("a")), app("l1")],
     );
     assert!(v.holds_target(), "{v:?}");
 }

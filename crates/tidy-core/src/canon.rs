@@ -1,9 +1,12 @@
 //! Canonical form and fingerprint of a layout (O§6, spec §8.1, §8.5).
 //!
-//! [`canon`] reduces a [`Layout`] to the part a readback can check: the dock and the pages, as
-//! structural keys. It leaves out everything the phone changes or drops on a write: dates,
-//! versions, `iconModDate`, the selection of a stack (P14), pins (P18), the session keys of pages
-//! and folders, the grid, and the raw bytes. [`fingerprint`] hashes the canonical form.
+//! [`canon`] reduces a [`Layout`] to structural keys: the dock and the pages. It leaves out
+//! dates, versions, `iconModDate`, the selection of a stack (P14), pins (P18), the session keys
+//! of pages and folders, the grid, and the raw bytes. [`fingerprint`] hashes the canonical form.
+//!
+//! The canonical form keys pages and folders across reads (G5), stamps plans and backups, and
+//! names what a readback mismatch holds. It never decides that a readback matches: that is
+//! [`compare`](crate::compare()), on the raw trees.
 //!
 //! Rules that hold for the canonical form:
 //!
@@ -87,7 +90,7 @@ pub enum CanonKey {
         body: WidgetKey,
     },
     /// A widget-like item we cannot model (P37). `footprint` is `None` when it has no known size.
-    /// `raw` is the content hash of its dictionary: the comparator sees any change in it.
+    /// `raw` is the content hash of its dictionary.
     Opaque {
         id: ItemId,
         footprint: Option<Shape>,
@@ -106,7 +109,7 @@ pub enum CanonKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WidgetKey {
     /// The id the widget answers to: `uniqueIdentifier`, else `userSelectedElementIdentifier`
-    /// (RJ). `None` when it has neither. The comparator matches `None` with any id (P26).
+    /// (RJ). `None` when it has neither.
     Single(Option<Arc<str>>),
     /// The exact `uniqueIdentifier` of the stack and the ids of every element. The selection is
     /// left out (P14).

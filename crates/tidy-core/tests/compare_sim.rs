@@ -199,8 +199,8 @@ fn facts(w: &Write) -> WriteFacts {
     WriteFacts::new(w.sent_ignored.iter().map(b), w.installed.iter().map(b))
 }
 
-fn read_back(dev: &mut SimDevice) -> Layout {
-    decode(&RawReply::parse(Bytes::from(dev.get_icon_state())).unwrap())
+fn read_back(dev: &mut SimDevice) -> RawReply {
+    RawReply::parse(Bytes::from(dev.get_icon_state())).unwrap()
 }
 
 /// The first page with two plain apps, and their positions.
@@ -221,7 +221,7 @@ fn a_correct_change_matches_on_every_profile() {
     for (name, q) in Quirks::profiles() {
         let mut dev = SimDevice::new(demo(), q);
         let lists = lists_of(&dev.get_icon_state());
-        let before = decode(&reply_of(&lists));
+        let before = reply_of(&lists);
 
         let (p, a, b) = two_apps(&lists);
         let mut target = lists.clone();
@@ -246,6 +246,7 @@ fn a_correct_change_matches_on_every_profile() {
                         Tolerance::WidgetsReflowed { .. }
                             | Tolerance::WebClipsAdded(_)
                             | Tolerance::SingleWidgetIdMissing(_)
+                            | Tolerance::StackSelectionReset(_)
                     ),
                     "{name}: unexpected tolerance {t:?}"
                 );
@@ -261,7 +262,7 @@ fn a_write_that_never_lands_is_unchanged() {
         q.apply_delay_reads = 3;
         let mut dev = SimDevice::new(demo(), q);
         let lists = lists_of(&dev.get_icon_state());
-        let before = decode(&reply_of(&lists));
+        let before = reply_of(&lists);
         let (p, a, b) = two_apps(&lists);
         let mut target = lists.clone();
         target[p].swap(a, b);
@@ -300,12 +301,12 @@ fn a_write_of_the_same_state_is_never_a_mismatch() {
     for (name, q) in Quirks::profiles() {
         let mut dev = SimDevice::new(demo(), q);
         let lists = lists_of(&dev.get_icon_state());
-        let before = decode(&reply_of(&lists));
+        let before = reply_of(&lists);
         let w = send(&mut dev, &lists, false);
         let read = read_back(&mut dev);
         let v = compare(
             &read,
-            &before,
+            &decode(&before),
             &before,
             &facts(&w),
             &ReadbackPolicy::default(),
@@ -325,7 +326,7 @@ fn p02_a_short_ignored_list_is_a_mismatch_with_the_library_hint() {
     ] {
         let mut dev = SimDevice::new(demo(), q);
         let lists = lists_of(&dev.get_icon_state());
-        let before = decode(&reply_of(&lists));
+        let before = reply_of(&lists);
         let (p, a, b) = two_apps(&lists);
         let mut target = lists.clone();
         target[p].swap(a, b);
@@ -361,7 +362,7 @@ fn p10_a_web_clip_left_out_comes_back_and_fails() {
     ] {
         let mut dev = SimDevice::new(demo(), q);
         let lists = lists_of(&dev.get_icon_state());
-        let before = decode(&reply_of(&lists));
+        let before = reply_of(&lists);
         let mut target = lists.clone();
         let clip = target
             .iter_mut()

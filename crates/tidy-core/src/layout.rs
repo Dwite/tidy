@@ -10,62 +10,44 @@ use std::sync::Arc;
 
 use plist::Value;
 
-use crate::id::{Cell, DisplayId, FolderKey, ItemId, PageKey};
+use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, Tile};
 use crate::place::{PlaceError, place_page};
 use crate::raw::{RawDict, entries_hash};
 
 /// The raw content of a container that holds something decode does not fully model (a bare
-/// string, a widget-like entry in a folder or the dock, an empty or malformed folder page), or
-/// of the top-level entries decode does not know (G3). A readback compares such a container by
-/// this content, with no tolerance (O§6).
+/// string, a widget-like entry in a folder or the dock, an empty or malformed folder page).
 ///
 /// Such a container is locked or read-only, so no edit changes it, and the draft keeps the
-/// content of the read it came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// entries of the read it came from. The target of a write holds them as they are (O§6).
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Exact {
-    /// [`entries_hash`] of every entry, in order.
+    /// [`entries_hash`] of every entry, in order. Canonical keys (G5) use it.
     pub(crate) hash: u128,
-    /// Every id in the entries: the `displayIdentifier`, else `bundleIdentifier`, of each
-    /// dictionary at any depth, and each string that is a list entry. The comparator counts
-    /// these with the modeled ids (G8, C7).
-    pub(crate) ids: Arc<[DisplayId]>,
+    /// Every entry, as the phone sent it.
+    pub(crate) entries: Arc<[Value]>,
 }
 
 impl Exact {
     pub(crate) fn of(entries: &[Value]) -> Self {
-        fn list<'a>(items: &'a [Value], ids: &mut Vec<DisplayId>, work: &mut Vec<&'a Value>) {
-            for x in items {
-                match x {
-                    Value::String(s) => ids.extend(DisplayId::parse(s).ok()),
-                    other => work.push(other),
-                }
-            }
-        }
-        let mut ids = Vec::new();
-        let mut work = Vec::new();
-        list(entries, &mut ids, &mut work);
-        while let Some(v) = work.pop() {
-            match v {
-                Value::Array(a) => list(a, &mut ids, &mut work),
-                Value::Dictionary(d) => {
-                    let id = ["displayIdentifier", "bundleIdentifier"]
-                        .iter()
-                        .find_map(|k| match d.get(k) {
-                            Some(Value::String(s)) => DisplayId::parse(s).ok(),
-                            _ => None,
-                        });
-                    ids.extend(id);
-                    work.extend(d.values());
-                }
-                _ => {}
-            }
-        }
         Self {
             hash: entries_hash(entries),
-            ids: Arc::from(ids),
+            entries: Arc::from(entries),
         }
     }
+}
+
+/// The top-level form of the reply a layout came from (spec §2.2). The target of a write is
+/// compared in this form, so a read in another form is a mismatch (O§6).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TopForm {
+    /// `[dock, page, ...]`, the form a phone sends. Also the form of a layout no read made.
+    List,
+    /// The legacy `{buttonBar, iconLists[, ignored]}`. `ignored` says whether the key was there.
+    Dict { ignored: bool },
+    /// A top level decode does not model (G3). The layout is read-only, and its target is the
+    /// whole reply as the phone sent it.
+    Verbatim(Arc<Value>),
 }
 
 /// Where the grid numbers came from.
@@ -270,6 +252,7 @@ pub struct Layout {
     dock_exact: Option<Exact>,
     /// The top-level entries decode does not know (G3). Such a layout is read-only.
     top_exact: Option<Exact>,
+    form: TopForm,
 }
 
 impl Layout {
@@ -325,7 +308,14 @@ impl Layout {
             read_only: None,
             dock_exact: None,
             top_exact: None,
+            form: TopForm::List,
         })
+    }
+
+    /// `self` in another top-level form. Edits keep the form of the read.
+    pub(crate) fn with_form(mut self, form: TopForm) -> Self {
+        self.form = form;
+        self
     }
 
     /// Decode output. Limits are not enforced: device reality outranks our model of it.
@@ -336,6 +326,7 @@ impl Layout {
         read_only: Option<ReadOnly>,
         dock_exact: Option<Exact>,
         top_exact: Option<Exact>,
+        form: TopForm,
     ) -> Self {
         Self {
             grid,
@@ -344,7 +335,12 @@ impl Layout {
             read_only,
             dock_exact,
             top_exact,
+            form,
         }
+    }
+
+    pub(crate) fn form(&self) -> &TopForm {
+        &self.form
     }
 
     pub(crate) fn dock_exact(&self) -> Option<&Exact> {

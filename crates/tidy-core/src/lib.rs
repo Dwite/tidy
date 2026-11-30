@@ -27,8 +27,10 @@ pub mod nonempty;
 pub mod place;
 pub mod raw;
 mod session;
+mod target;
 #[cfg(test)]
 mod testkit;
+mod transform;
 
 pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};
 pub use compare::{

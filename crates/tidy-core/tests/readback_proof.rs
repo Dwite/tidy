@@ -43,7 +43,7 @@ fn readback(s: &Session, reply: &RawReply) -> Verdict {
     s.compare_readback(
         reply,
         grid(),
-        &s.base().clone(),
+        &base().reply(),
         &WriteFacts::default(),
         &ReadbackPolicy::default(),
     )
@@ -192,9 +192,9 @@ fn a_rejected_reply_takes_no_key() {
 fn the_pure_compare_gives_no_proof() {
     let s = drafted();
     let v = tidy_core::compare(
-        &written().layout(),
+        &written().reply(),
         s.layout(),
-        s.base(),
+        &base().reply(),
         &WriteFacts::default(),
         &ReadbackPolicy::default(),
     );

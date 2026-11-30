@@ -335,9 +335,60 @@ pub(crate) fn entries_hash(entries: &[Value]) -> u128 {
     h.0
 }
 
-/// A field a write may change and no user sees.
-fn volatile(key: &str, v: &Value) -> bool {
+/// [`RawDict::content_hash`] of any value: dictionary keys sorted, volatile fields left out.
+/// Equal under [`same_content`] means equal here. A bucket key, never a proof of equality.
+pub(crate) fn value_hash(v: &Value) -> u128 {
+    let mut h = Fnv128(Fnv128::OFFSET);
+    h.walk(vec![Work::Val(v)]);
+    h.0
+}
+
+/// A field a write may change and no user sees: `iconModDate`, and every field whose value is
+/// a date. These are the only fields a readback leaves out (O§6).
+pub(crate) fn volatile(key: &str, v: &Value) -> bool {
     key == "iconModDate" || matches!(v, Value::Date(_))
+}
+
+/// The readback equality (O§6): every key, every value and the order of every list must be
+/// equal. Only dictionary key order and volatile fields (see [`volatile`]) do not count. A date
+/// in a list counts by its place only. Reals compare by bit pattern, integers by value, and
+/// two different value types never match. Iterative, so a deep value cannot overflow the stack.
+pub(crate) fn same_content(left: &Value, right: &Value) -> bool {
+    let kept = |d: &Dictionary| d.iter().filter(|(k, v)| !volatile(k, v)).count();
+    let mut work: Vec<(&Value, &Value)> = vec![(left, right)];
+    while let Some(pair) = work.pop() {
+        let same = match pair {
+            (Value::Dictionary(da), Value::Dictionary(db)) => {
+                kept(da) == kept(db)
+                    && da
+                        .iter()
+                        .filter(|(k, v)| !volatile(k, v))
+                        .all(|(k, va)| match db.get(k) {
+                            Some(vb) if !volatile(k, vb) => {
+                                work.push((va, vb));
+                                true
+                            }
+                            _ => false,
+                        })
+            }
+            (Value::Array(xa), Value::Array(xb)) => {
+                work.extend(xa.iter().zip(xb));
+                xa.len() == xb.len()
+            }
+            (Value::Date(_), Value::Date(_)) => true,
+            (Value::Real(ra), Value::Real(rb)) => ra.to_bits() == rb.to_bits(),
+            (Value::Integer(ia), Value::Integer(ib)) => ia == ib,
+            (Value::Boolean(ba), Value::Boolean(bb)) => ba == bb,
+            (Value::Data(da), Value::Data(db)) => da == db,
+            (Value::String(sa), Value::String(sb)) => sa == sb,
+            (Value::Uid(ua), Value::Uid(ub)) => ua == ub,
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
 }
 
 struct Fnv128(u128);
