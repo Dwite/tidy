@@ -40,9 +40,16 @@ pub enum DecodeError {
     #[error(transparent)]
     KeysExhausted(#[from] KeysExhausted),
     /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) got a reply or a
-    /// draft other than the pair [`compare`](crate::compare()) matched. Nothing changed.
+    /// draft other than the pair
+    /// [`Session::compare_readback`](crate::Session::compare_readback) matched, or the phone
+    /// answered again since. Nothing changed.
     #[error("the reply or the draft is not the pair the readback matched")]
     NotVerified,
+    /// [`Session::compare_readback`](crate::Session::compare_readback) got a reply that is not
+    /// the last answer of the phone in the session's [`Looks`](crate::Looks). A later answer, an
+    /// error or a request since may show another state. Read again.
+    #[error("the reply is not the phone's last answer")]
+    NotTheLastLook,
     /// The grid has no cell, no dock slot or no folder slot, or more than 32 cells. Nothing
     /// decodes against it.
     #[error(transparent)]

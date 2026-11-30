@@ -167,22 +167,25 @@ Encode rebuilds an item only for the transforms in spec §7.2. All other items g
 - Matching needs member overlap. Two empty member sets do not match by overlap: an empty folder reuses a key only by name, and a page with no modeled item (only entries decode drops) only when its raw items are the same. When either side has more than 512 folders or pages, none of that kind reuses a key: scoring only some could hide a tie.
 - One `Session` per phone owns the only key allocator (crate-private `KeyAlloc`), the base (the last `Layout` read from the phone), the draft and its undo stack. Reads and the edits that make a page or a folder go through it, so a key is handed out once per session. Undo does not rewind the allocator. A re-read matches against the base, never the draft: the phone does not hold edits that were not written, and matching an unchanged phone against a draft with two pages swapped would swap their notes. Only the readback after an apply matches against the draft that was written. A key that undo, an edit or a re-read removed never comes back on other content. The allocator never repeats a key: past `u32::MAX` of one kind, reads and edits that need one fail with `KeysExhausted`.
 - A read commits only on success. Decode runs on a copy of the allocator, and the session keeps the copy only on `Ok`, so a rejected or failed read changes nothing, key counters included.
-- The readback after an apply takes the draft's keys only with a `TargetHeld` proof from `Session::compare_readback`. The proof binds the exact inputs of that match: the SHA-256 of the reply bytes, the grid, a per-session id, and the draft revision. The revision goes up on every edit, undo, redo and look at the phone (every read, every readback compare whatever its verdict, every `readback_after_apply`), and never goes down, so a proof never fits another reply, another session, another draft or a phone seen since. Only the proof of the last look can apply. That includes a draft that an undo and the same edit again made equal to the matched one: its new page has a new key. The pure `compare` gives no proof.
+- The readback after an apply takes the draft's keys only with a `TargetHeld` proof from `Session::compare_readback`. The proof binds the exact inputs of that match: the SHA-256 of the reply bytes, the grid, a per-session id, and the draft revision. The revision goes up on every edit, undo, redo and look at the phone (every read, every readback compare whatever its verdict, every `readback_after_apply`), and never goes down, so a proof never fits another reply, another session, another draft or a phone seen since. Only the proof of the last look can apply. That includes a draft that an undo and the same edit again made equal to the matched one: its new page has a new key. A look the session is never handed counts too (review round 8): the session shares the phone's `Looks` (`Device::looks`, one record per phone in the process), where the device records every answer in one place, `exchange`, before the request goes out and again with a whole reply. An error envelope, a transport error or timeout once the request went out, or any other reply voids every earlier proof. `compare_readback` judges only the reply of the last answer (`DecodeError::NotTheLastLook` otherwise), and its proof binds that answer's number; `readback_after_apply` takes it only while that answer is still the last. The comparator itself is crate-private: no reply is judged outside a session.
 
 ```rust
 pub struct Session { /* keys: KeyAlloc, history: undo + redo stacks of Layout */ }
 impl Session {
-    pub fn read(reply: &RawReply, grid: Arc<Grid>)
-        -> Result<(Session, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply
+    pub fn read(reply: &RawReply, grid: Arc<Grid>, looks: &Looks)
+        -> Result<(Session, Vec<DecodeNote>), DecodeError>;   // Err only for a non-icon-state reply;
+                                                              // looks: the phone's, Device::looks
     pub fn reread(&mut self, reply: &RawReply, grid: Arc<Grid>)
         -> Result<Vec<DecodeNote>, DecodeError>;   // prev = base; drops the draft, undo and redo
     pub fn compare_readback(&mut self, reply: &RawReply, grid: Arc<Grid>, before: &RawReply,
                             used: &WriteFacts, p: &ReadbackPolicy)
         -> Result<Verdict, DecodeError>;           // compare(reply, draft, before); a Match holds
-                                                   // the TargetHeld proof for this reply and draft
+                                                   // the TargetHeld proof for this reply and draft;
+                                                   // NotTheLastLook unless reply is the last answer
     pub fn readback_after_apply(&mut self, reply: &RawReply, grid: Arc<Grid>, held: &TargetHeld)
         -> Result<Vec<DecodeNote>, DecodeError>;   // keys from the draft by position; NotVerified
                                                    // unless held fits reply, grid, session, revision
+                                                   // and the reply is still the last answer
     pub fn base(&self) -> &Layout;                 // last read
     pub fn layout(&self) -> &Layout;               // draft
 }
@@ -338,10 +341,12 @@ Restore is the same function with `target = decode(backup.reply)`, fresh invento
 Exact by default, tolerance by named transform. `compare` compares raw trees, never a model of them.
 
 ```rust
-pub fn compare(read: &RawReply, expect: &Layout, before: &RawReply, used: &WriteFacts, p: &ReadbackPolicy) -> Verdict;
+pub(crate) fn compare(read: &RawReply, expect: &Layout, before: &RawReply, used: &WriteFacts,
+                      p: ReadbackPolicy, held: &TargetHeld) -> Verdict;  // only through
+                                                  // Session::compare_readback
 pub enum Verdict {
     Match { tolerated: Vec<Tolerance>, unverified: Vec<Unverifiable>,
-            held: Option<TargetHeld> },           // Some only from Session::compare_readback
+            held: TargetHeld },                   // every Match carries its proof
     Unchanged,                                    // read == before: the write did not land
     Inconclusive { tolerated: Vec<Tolerance>, reason: Unproven },  // keep polling
     Mismatch(Vec<Mismatch>),
@@ -413,7 +418,7 @@ Rules:
 - `Match` is never returned for a read that differs from the target outside the named transforms, nor for one where a widget moved. A mutation property test checks this over generated targets in every shape the phone sends (list and dictionary form; apps with dates, folders of several pages, offloaded icons, web-app-shaped items, web clips, widgets (some sharing a display id), stacks, opaque tiles, bare strings, malformed folders and docks): one random mutation of the read (a leaf value, a key added, removed or given another type, an entry inserted, deleted, moved or swapped in any container, the top-level shape) is never `Match` unless it is exactly one named transform other than `WidgetsReflowed`; widgets moved on a page are `Inconclusive`; changing `iconModDate` alone is `Match`. Compound mutations (one or two that no transform may absorb, plus one or two that one does) are never `Match`, unless the oracle finds that they net out to absorbed changes (an insert and a delete that leave an empty page, say). The oracle places every page itself (first fit on the target's grid: mostly 4 x 6, also 4 x 5, 5 x 6, 3 x 4 and 6 x 5): a read that the transforms make equal must be `Match` when every page of the read and the target places and every widget-like entry keeps its cell, else `Inconclusive`. A fresh stray on a page of icons that fills its grid is generated on purpose (never `Match`). A fresh stray inserted before or among the widgets of a page, and in a folder page (also one that holds a widget; never `Match`), is generated on purpose. The RNG seed is fixed, so every OS explores the same cases. An unparsable `PROPTEST_RNG_SEED` or `PROPTEST_CASES` panics.
 - C7 narrowed: an extra app on a page is tolerated only if it was absent from the inventory used to build `ignored` (installed during the write). An extra entry with an id IN `used.ignored` is the P1/P2 bug signature and always fails, whatever its shape (a web-clip lookalike too). Reason: UJ's broad rule would hide exactly the bug tidy exists to prevent. `ReadbackPolicy::strict()` turns C7 off.
 - `PitfallHint` costs nothing at runtime and turns a failed real-phone test into a named cause. `[inf]` value; cheap to keep.
-- `Session::compare_readback(reply, grid, before_reply, used, p)` first requires `grid` to equal the draft's grid: a draft laid out on one grid proves nothing on another, so any other grid is a `Mismatch` at `Site::Grid`. Decode rejects a degenerate grid (no column, row, dock slot or folder slot, or more than 32 cells) with `DecodeError::BadGrid`, so no session or report is built on one. It gives a `Match` its `TargetHeld` proof: the SHA-256 of the reply bytes, the grid, the session id and the revision of this compare, which goes up on every edit, undo, redo and look at the phone (a read or a compare, whatever its verdict) and never goes down. The apply engine (PR 7) passes that `TargetHeld` to `Session::readback_after_apply`, which takes the draft's page and folder keys by position (see §2.5). A reply the proof does not fit is `NotVerified` and takes no key.
+- `Session::compare_readback(reply, grid, before_reply, used, p)` first requires `grid` to equal the draft's grid: a draft laid out on one grid proves nothing on another, so any other grid is a `Mismatch` at `Site::Grid`. Decode rejects a degenerate grid (no column, row, dock slot or folder slot, or more than 32 cells) with `DecodeError::BadGrid`, so no session or report is built on one. It judges only the phone's last answer in `Looks` (`NotTheLastLook` otherwise). It gives a `Match` its `TargetHeld` proof: the SHA-256 of the reply bytes, the grid, the session id, the number of that answer, and the revision of this compare, which goes up on every edit, undo, redo and look at the phone (a read or a compare, whatever its verdict) and never goes down. The apply engine (PR 7) passes that `TargetHeld` to `Session::readback_after_apply`, which takes the draft's page and folder keys by position (see §2.5). A reply the proof does not fit is `NotVerified` and takes no key.
 - Untested on a phone: whether SpringBoard rewrites any non-date field on a write. If it does, the readback is a false mismatch, which is safe: nothing is ever called verified that is not.
 
 ---

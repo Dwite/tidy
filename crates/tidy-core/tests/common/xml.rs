@@ -122,11 +122,15 @@ impl Spec {
     }
 
     pub fn layout(&self) -> Layout {
-        Session::read(&self.reply(), Arc::new(Grid::default()))
-            .expect("spec decodes")
-            .0
-            .layout()
-            .clone()
+        Session::read(
+            &self.reply(),
+            Arc::new(Grid::default()),
+            &tidy_core::Looks::new(),
+        )
+        .expect("spec decodes")
+        .0
+        .layout()
+        .clone()
     }
 
     pub fn reply(&self) -> RawReply {

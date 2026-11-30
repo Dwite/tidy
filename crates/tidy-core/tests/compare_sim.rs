@@ -5,16 +5,15 @@
 //! a deliberately wrong one) would build them. Synthetic data only.
 #![allow(clippy::many_single_char_names)]
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::io::Cursor;
-use std::sync::Arc;
 
 use bytes::Bytes;
+use common::judge::judge;
 use plist::{Dictionary, Value};
-use tidy_core::{
-    BundleId, Grid, Layout, PitfallHint, RawReply, ReadbackPolicy, Session, Tolerance, Verdict,
-    WriteFacts, compare,
-};
+use tidy_core::{BundleId, PitfallHint, RawReply, ReadbackPolicy, Tolerance, Verdict, WriteFacts};
 use tidy_sim::fixture::demo;
 use tidy_sim::{LookupOptions, Quirks, SimDevice};
 
@@ -46,14 +45,6 @@ fn reply_of(lists: &Lists) -> RawReply {
     let mut out = Vec::new();
     value.to_writer_binary(&mut out).unwrap();
     RawReply::parse(Bytes::from(out)).unwrap()
-}
-
-fn decode(reply: &RawReply) -> Layout {
-    Session::read(reply, Arc::new(Grid::default()))
-        .expect("decodes")
-        .0
-        .layout()
-        .clone()
 }
 
 fn text(d: &Dictionary, key: &str) -> Option<String> {
@@ -226,11 +217,11 @@ fn a_correct_change_matches_on_every_profile() {
         let (p, a, b) = two_apps(&lists);
         let mut target = lists.clone();
         target[p].swap(a, b);
-        let expect = decode(&reply_of(&target));
+        let expect = reply_of(&target);
 
         let w = send(&mut dev, &target, false);
         let read = read_back(&mut dev);
-        let v = compare(
+        let v = judge(
             &read,
             &expect,
             &before,
@@ -265,12 +256,12 @@ fn a_write_that_never_lands_is_unchanged() {
         let (p, a, b) = two_apps(&lists);
         let mut target = lists.clone();
         target[p].swap(a, b);
-        let expect = decode(&reply_of(&target));
+        let expect = reply_of(&target);
 
         let w = send(&mut dev, &target, false);
         // The first reads after the write still return the old state (P24).
         let early = read_back(&mut dev);
-        let v = compare(
+        let v = judge(
             &early,
             &expect,
             &before,
@@ -281,7 +272,7 @@ fn a_write_that_never_lands_is_unchanged() {
         // Polling gets there.
         let mut last = v;
         for _ in 0..4 {
-            last = compare(
+            last = judge(
                 &read_back(&mut dev),
                 &expect,
                 &before,
@@ -303,9 +294,9 @@ fn a_write_of_the_same_state_is_never_a_mismatch() {
         let before = reply_of(&lists);
         let w = send(&mut dev, &lists, false);
         let read = read_back(&mut dev);
-        let v = compare(
+        let v = judge(
             &read,
-            &decode(&before),
+            &before,
             &before,
             &facts(&w),
             &ReadbackPolicy::default(),
@@ -329,12 +320,12 @@ fn p02_a_short_ignored_list_is_a_mismatch_with_the_library_hint() {
         let (p, a, b) = two_apps(&lists);
         let mut target = lists.clone();
         target[p].swap(a, b);
-        let expect = decode(&reply_of(&target));
+        let expect = reply_of(&target);
 
         let w = send(&mut dev, &target, true);
         let read = read_back(&mut dev);
         // The facts name the list that was sent: empty. Every installed app is in the inventory.
-        let v = compare(
+        let v = judge(
             &read,
             &expect,
             &before,
@@ -373,11 +364,11 @@ fn p10_a_web_clip_left_out_comes_back_and_fails() {
             })
             .expect("the demo has a web clip");
         let id = text(&clip, "displayIdentifier").unwrap();
-        let expect = decode(&reply_of(&target));
+        let expect = reply_of(&target);
 
         let w = send(&mut dev, &target, false);
         let read = read_back(&mut dev);
-        let v = compare(
+        let v = judge(
             &read,
             &expect,
             &before,

@@ -157,7 +157,11 @@ pub fn reply(dock: &[Shape], pages: &[Vec<Shape>]) -> RawReply {
 
 /// Open a session on a synthetic state with the default grid.
 pub fn state(dock: &[Shape], pages: &[Vec<Shape>]) -> Session {
-    Session::read(&reply(dock, pages), Arc::new(Grid::default()))
-        .expect("synthetic state decodes")
-        .0
+    Session::read(
+        &reply(dock, pages),
+        Arc::new(Grid::default()),
+        &tidy_core::Looks::new(),
+    )
+    .expect("synthetic state decodes")
+    .0
 }

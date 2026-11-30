@@ -24,6 +24,7 @@ pub mod id;
 pub mod item;
 mod keys;
 pub mod layout;
+mod looks;
 pub mod nonempty;
 pub mod place;
 pub mod raw;
@@ -40,7 +41,7 @@ pub use change::{
 };
 pub use compare::{
     AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, TargetHeld, Tolerance, Unproven,
-    Unverifiable, Verdict, WriteFacts, compare,
+    Unverifiable, Verdict, WriteFacts,
 };
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope, error_envelope_in};
 pub use device::{
@@ -59,6 +60,7 @@ pub use item::{
 pub use layout::{
     Grid, GridSource, Layout, LayoutError, MAX_PLACES, Page, PageLock, Pins, ReadOnly,
 };
+pub use looks::Looks;
 pub use nonempty::NonEmptyVec;
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{DecodeLimits, RawDict, RawError, RawMessage, RawReply};

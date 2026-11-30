@@ -312,7 +312,7 @@ proptest! {
     #[test]
     fn rereading_the_same_reply_keeps_every_key_and_ptr(v in arb_state()) {
         if let Some(r) = to_reply(&v, false)
-            && let Ok((mut s, _)) = Session::read(&r, Arc::new(Grid::default()))
+            && let Ok((mut s, _)) = Session::read(&r, Arc::new(Grid::default()), &tidy_core::Looks::new())
         {
             let first = s.layout().clone();
             let second = reread(&mut s, &r).unwrap();
@@ -329,7 +329,7 @@ proptest! {
     #[test]
     fn decoding_a_different_reply_against_a_previous_layout_keeps_invariants(a in arb_state(), b in arb_state()) {
         if let (Some(ra), Some(rb)) = (to_reply(&a, false), to_reply(&b, true))
-            && let Ok((mut s, _)) = Session::read(&ra, Arc::new(Grid::default()))
+            && let Ok((mut s, _)) = Session::read(&ra, Arc::new(Grid::default()), &tidy_core::Looks::new())
             && let Ok(second) = reread(&mut s, &rb)
         {
             check_invariants(&second);

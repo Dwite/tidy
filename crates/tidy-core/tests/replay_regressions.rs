@@ -74,7 +74,9 @@ fn grid() -> Arc<Grid> {
 }
 
 fn read(r: &RawReply) -> Session {
-    Session::read(r, grid()).unwrap().0
+    Session::read(r, grid(), &tidy_core::Looks::new())
+        .unwrap()
+        .0
 }
 
 fn id(name: &str) -> ItemId {
@@ -756,12 +758,20 @@ fn round_5_finding_5_icon_mod_date_does_not_change_an_anonymous_id() {
 #[test]
 fn round_5_finding_6_an_unpin_uses_the_grid_before() {
     let r = reply(vec![], vec![apps(&["a", "b"])]);
-    let before = Session::read(&r, grid()).unwrap().0.layout().clone();
+    let before = Session::read(&r, grid(), &tidy_core::Looks::new())
+        .unwrap()
+        .0
+        .layout()
+        .clone();
     let wide = Arc::new(Grid {
         cols: 5,
         ..Grid::default()
     });
-    let after = Session::read(&r, wide).unwrap().0.layout().clone();
+    let after = Session::read(&r, wide, &tidy_core::Looks::new())
+        .unwrap()
+        .0
+        .layout()
+        .clone();
     let page = before.pages()[0].key();
     let cell = Cell::new(5).unwrap();
     let names = Names::for_layouts(&before, &after);

@@ -6,7 +6,7 @@
 //!
 //! The canonical form keys pages and folders across reads (G5), stamps plans and backups, and
 //! names what a readback mismatch holds. It never decides that a readback matches: that is
-//! [`compare`](crate::compare()), on the raw trees.
+//! [`Session::compare_readback`](crate::Session::compare_readback), on the raw trees.
 //!
 //! Rules that hold for the canonical form:
 //!

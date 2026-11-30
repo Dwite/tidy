@@ -12,11 +12,10 @@ use bytes::Bytes;
 use plist::{Dictionary, Value};
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed};
-use tidy_core::{
-    Grid, Layout, RawReply, ReadbackPolicy, Session, Verdict, WriteFacts, compare, diff, replay,
-};
+use tidy_core::{Grid, Layout, RawReply, ReadbackPolicy, Session, WriteFacts, diff, replay};
 
 use common::dates::portable_date;
+use common::judge::{judge, plain};
 use common::synth::{Shape, value as synth_value};
 use common::xml::{It, Spec, app, dict, s, value, widget_with};
 
@@ -61,17 +60,20 @@ fn a_nested_icon_mod_date_does_not_make_a_widget_ambiguous() {
         Value::Array(vec![dict(vec![("nested", s("widget.w"))])]),
     );
     let check = |r: &RawReply| {
-        compare(
+        plain(judge(
             r,
-            &target.layout(),
+            &target.reply(),
             &Spec::new(Vec::new(), vec![vec![app("b1")]]).reply(),
             &WriteFacts::default(),
             &ReadbackPolicy::default(),
-        )
+        ))
     };
-    let plain = check(&dropped.reply());
-    assert!(matches!(plain, Verdict::Match { .. }), "{plain:?}");
-    assert_eq!(check(&reply_of(&read)), plain);
+    let clean = check(&dropped.reply());
+    assert!(
+        matches!(clean, common::judge::Plain::Match(..)),
+        "{clean:?}"
+    );
+    assert_eq!(check(&reply_of(&read)), clean);
 }
 
 // ---- arbitrary content under `iconModDate` ------------------------------------------------
@@ -265,7 +267,7 @@ fn changed(v: &Value, cut: usize, rotate: usize) -> Value {
 
 /// `a` and then `b` read by one session: the keys of `b` match those of `a`.
 fn two_reads(a: &Value, b: &Value) -> Option<(Layout, Layout)> {
-    let (mut s, _) = Session::read(&reply_of(a), grid()).ok()?;
+    let (mut s, _) = Session::read(&reply_of(a), grid(), &tidy_core::Looks::new()).ok()?;
     let first = s.layout().clone();
     s.reread(&reply_of(b), grid()).ok()?;
     Some((first, s.layout().clone()))
@@ -303,21 +305,21 @@ proptest! {
         before_junks in arb_junks(),
         strict in any::<bool>(),
     ) {
-        let t = target.layout();
+        let t = target.reply();
         let read = spec_value(if use_dropped { &dropped } else { &target });
         let before = spec_value(&Spec::new(Vec::new(), vec![vec![app("b1")]]));
         let pool = pool(&[&read, &spec_value(&target)]);
         let p = if strict { ReadbackPolicy::strict() } else { ReadbackPolicy::default() };
         let f = WriteFacts::default();
-        let plain = compare(&reply_of(&read), &t, &reply_of(&before), &f, &p);
-        let noisy = compare(
+        let clean = plain(judge(&reply_of(&read), &t, &reply_of(&before), &f, &p));
+        let noisy = plain(judge(
             &reply_of(&garble(&read, &junks, &pool)),
             &t,
             &reply_of(&garble(&before, &before_junks, &pool)),
             &f,
             &p,
-        );
-        prop_assert_eq!(noisy, plain);
+        ));
+        prop_assert_eq!(noisy, clean);
     }
 
     /// `diff` and `replay` of reads with `iconModDate` anywhere give what they give without it.

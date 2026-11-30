@@ -15,11 +15,12 @@ use std::time::{Duration, SystemTime};
 
 use plist::Value;
 use tidy_core::{
-    AddedApps, BundleId, DecodeError, DisplayId, Grid, ItemId, Mismatch, PageKey, PitfallHint,
-    ReadbackPolicy, Session, Site, Tolerance, Unproven, Unverifiable, Verdict, WriteFacts, canon,
-    compare, fingerprint,
+    AddedApps, BundleId, DecodeError, DisplayId, Grid, ItemId, Looks, Mismatch, PageKey,
+    PitfallHint, ReadbackPolicy, Session, Site, Tolerance, Unproven, Unverifiable, Verdict,
+    WriteFacts, canon, fingerprint,
 };
 
+use common::judge::{Judge, judge};
 use common::xml::{
     It, Spec, app, apps, clip, dict, folder, off, raw, s, stack, value, web_app, widget,
     widget_with,
@@ -59,7 +60,7 @@ fn run_with(
     f: &WriteFacts,
     p: ReadbackPolicy,
 ) -> Verdict {
-    compare(&read.reply(), &expect.layout(), &before.reply(), f, &p)
+    judge(&read.reply(), &expect.reply(), &before.reply(), f, &p)
 }
 
 fn tolerated(v: &Verdict) -> &[Tolerance] {
@@ -936,13 +937,13 @@ fn hint_gaps_closed_on_a_pinned_page() {
     let b = spec(vec![apps(&["a1", "a2", "a3", "a4"])]);
     let e_spec = spec(vec![apps(&["a1", "a2", "a3"]), apps(&["a4"])]);
     let a1 = ItemId::Display(did("com.example.a1"));
-    let e = e_spec.layout().pin(&a1, Cell::new(5).unwrap()).unwrap();
+    let mut e = Judge::new(&e_spec.reply());
+    e.session.pin(&a1, Cell::new(5).unwrap()).unwrap();
 
     // Screen order on the target: a2 and a3 take cells 0 and 1, a1 sits at cell 5.
     let right = spec(vec![apps(&["a2", "a3", "a1"]), apps(&["a4"])]);
-    let v = compare(
+    let v = e.judge(
         &right.reply(),
-        &e,
         &b.reply(),
         &none(),
         &ReadbackPolicy::default(),
@@ -954,9 +955,8 @@ fn hint_gaps_closed_on_a_pinned_page() {
 
     // Gaps closed: the phone lists a1 first.
     let closed = spec(vec![apps(&["a1", "a2", "a3"]), apps(&["a4"])]);
-    let v = compare(
+    let v = e.judge(
         &closed.reply(),
-        &e,
         &b.reply(),
         &none(),
         &ReadbackPolicy::default(),
@@ -1171,8 +1171,10 @@ fn dates_do_not_change_an_anonymous_item() {
 
 // ---- review fixes: a match keeps every draft key -------------------------------------------
 
-/// `Session::compare_readback` of `read` against the draft. `before` is the base's spec.
-fn readback(session: &mut Session, before: &Spec, read: &Spec) -> Verdict {
+/// `Session::compare_readback` of `read` against the draft, once the phone answered with it.
+/// `before` is the base's spec.
+fn readback(session: &mut Session, looks: &Looks, before: &Spec, read: &Spec) -> Verdict {
+    looks.saw(&read.reply());
     session
         .compare_readback(
             &read.reply(),
@@ -1188,7 +1190,8 @@ fn readback(session: &mut Session, before: &Spec, read: &Spec) -> Verdict {
 fn a_tolerated_match_keeps_every_draft_page_key() {
     let grid = Arc::new(Grid::default());
     let b = spec(vec![apps(&["a1", "a2", "a3"])]);
-    let (mut session, _) = Session::read(&b.reply(), grid.clone()).unwrap();
+    let looks = Looks::new();
+    let (mut session, _) = Session::read(&b.reply(), grid.clone(), &looks).unwrap();
     let a3 = ItemId::Display(did("com.example.a3"));
     session.move_to_new_page(&a3, 1).unwrap();
     let draft: Vec<PageKey> = session.layout().pages().iter().map(|p| p.key()).collect();
@@ -1198,7 +1201,7 @@ fn a_tolerated_match_keeps_every_draft_page_key() {
         apps(&["a1", "a2"]),
         vec![app("a3"), clip("c8"), clip("c9")],
     ]);
-    let v = readback(&mut session, &b, &r);
+    let v = readback(&mut session, &looks, &b, &r);
     assert_eq!(
         tolerated(&v),
         &[Tolerance::WebClipsAdded(vec![
@@ -1217,7 +1220,8 @@ fn a_tolerated_match_keeps_every_draft_page_key() {
 fn a_tolerated_match_keeps_every_draft_folder_key() {
     let grid = Arc::new(Grid::default());
     let b = spec(vec![apps(&["a1", "a2", "a3"]), apps(&["p1"])]);
-    let (mut session, _) = Session::read(&b.reply(), grid.clone()).unwrap();
+    let looks = Looks::new();
+    let (mut session, _) = Session::read(&b.reply(), grid.clone(), &looks).unwrap();
     let id = |n: &str| ItemId::Display(did(&format!("com.example.{n}")));
     session.create_folder(&id("a1"), &id("a2"), "F").unwrap();
     session.move_to_new_page(&id("a3"), 2).unwrap();
@@ -1233,7 +1237,7 @@ fn a_tolerated_match_keeps_every_draft_folder_key() {
         apps(&["p1"]),
         apps(&["a3"]),
     ]);
-    let v = readback(&mut session, &b, &r);
+    let v = readback(&mut session, &looks, &b, &r);
     assert!(v.holds_target(), "{v:?}");
     session
         .readback_after_apply(&r.reply(), grid, v.held().unwrap())
@@ -1247,11 +1251,12 @@ fn a_tolerated_match_keeps_every_draft_folder_key() {
 fn a_proof_works_only_for_its_read_and_its_draft() {
     let grid = Arc::new(Grid::default());
     let b = spec(vec![apps(&["a1", "a2", "a3"])]);
-    let (mut session, _) = Session::read(&b.reply(), grid.clone()).unwrap();
+    let looks = Looks::new();
+    let (mut session, _) = Session::read(&b.reply(), grid.clone(), &looks).unwrap();
     let a3 = ItemId::Display(did("com.example.a3"));
     session.move_to_new_page(&a3, 1).unwrap();
     let r = spec(vec![apps(&["a1", "a2"]), vec![app("a3"), clip("c9")]]);
-    let v = readback(&mut session, &b, &r);
+    let v = readback(&mut session, &looks, &b, &r);
     let held = v.held().unwrap();
 
     // Another reply.
@@ -1417,7 +1422,8 @@ fn only_icon_mod_date_is_volatile() {
 fn a_readback_on_another_grid_is_a_mismatch() {
     let grid = Arc::new(Grid::default());
     let b = spec(vec![apps(&["a1", "a2", "a3"])]);
-    let (mut session, _) = Session::read(&b.reply(), grid.clone()).unwrap();
+    let looks = Looks::new();
+    let (mut session, _) = Session::read(&b.reply(), grid.clone(), &looks).unwrap();
     let a3 = ItemId::Display(did("com.example.a3"));
     session.move_to_new_page(&a3, 1).unwrap();
     let r = spec(vec![apps(&["a1", "a2"]), apps(&["a3"])]);
@@ -1425,6 +1431,7 @@ fn a_readback_on_another_grid_is_a_mismatch() {
         cols: 5,
         ..Grid::default()
     });
+    looks.saw(&r.reply());
     let v = session
         .compare_readback(
             &r.reply(),
@@ -1436,7 +1443,7 @@ fn a_readback_on_another_grid_is_a_mismatch() {
         .unwrap();
     assert!(matches!(v, Verdict::Mismatch(_)), "{v:?}");
     assert!(v.held().is_none());
-    assert!(readback(&mut session, &b, &r).holds_target());
+    assert!(readback(&mut session, &looks, &b, &r).holds_target());
 }
 
 #[test]
@@ -1460,12 +1467,17 @@ fn a_degenerate_grid_is_rejected() {
             ..Grid::default()
         },
     ];
-    let (mut session, _) = Session::read(&b.reply(), Arc::new(Grid::default())).unwrap();
+    let looks = Looks::new();
+    let (mut session, _) = Session::read(&b.reply(), Arc::new(Grid::default()), &looks).unwrap();
     for g in degenerate {
         let g = Arc::new(g);
-        assert!(Session::read(&b.reply(), g.clone()).is_err(), "{g:?}");
+        assert!(
+            Session::read(&b.reply(), g.clone(), &tidy_core::Looks::new()).is_err(),
+            "{g:?}"
+        );
         assert!(session.reread(&b.reply(), g.clone()).is_err(), "{g:?}");
         // A readback on it is a mismatch, and reporting it does not panic.
+        looks.saw(&b.reply());
         let v = session
             .compare_readback(
                 &b.reply(),

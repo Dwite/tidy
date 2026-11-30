@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use tidy_core::{DecodeLimits, Grid, RawMessage, RawReply, Session};
+use tidy_core::{DecodeLimits, Grid, Looks, RawMessage, RawReply, Session};
 
 fuzz_target!(|data: &[u8]| {
     // A small cap keeps one run fast. The depth and node caps are the defaults.
@@ -22,9 +22,11 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let grid = Arc::new(Grid::default());
-    let read =
-        |r: &RawReply| Session::read(r, grid.clone()).map(|(s, notes)| (s.layout().clone(), notes));
-    let first = Session::read(&reply, grid.clone());
+    let looks = Looks::new();
+    let read = |r: &RawReply| {
+        Session::read(r, grid.clone(), &looks).map(|(s, notes)| (s.layout().clone(), notes))
+    };
+    let first = Session::read(&reply, grid.clone(), &looks);
     // Decode is deterministic. `Layout` equality compares raw dictionaries with
     // `RawDict::same_repr`, so a retained NaN compares equal to itself.
     assert_eq!(

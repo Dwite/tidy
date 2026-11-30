@@ -32,9 +32,13 @@ fn id(s: &str) -> ItemId {
 }
 
 fn open(pages: &[&[&str]]) -> Session {
-    Session::read(&xml_reply(&state(pages)), Arc::new(Grid::default()))
-        .unwrap()
-        .0
+    Session::read(
+        &xml_reply(&state(pages)),
+        Arc::new(Grid::default()),
+        &tidy_core::Looks::new(),
+    )
+    .unwrap()
+    .0
 }
 
 fn reread(s: &mut Session, pages: &[&[&str]]) {
@@ -197,7 +201,9 @@ fn a_reread_after_draft_edits_matches_folders_against_the_phone_not_the_draft() 
         folder("Y", &["d", "e", "f"])
     );
     let grid = || Arc::new(Grid::default());
-    let mut s = Session::read(&xml_reply(&body), grid()).unwrap().0;
+    let mut s = Session::read(&xml_reply(&body), grid(), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     let base = folder_keys(&s);
     let [x, y] = [base[0], base[1]];
     // In the draft, X takes Y's name and members, and Y takes X's.

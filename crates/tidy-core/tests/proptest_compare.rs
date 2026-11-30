@@ -10,8 +10,9 @@ mod common;
 
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
-use tidy_core::{BundleId, ReadbackPolicy, Verdict, WriteFacts, canon, compare, fingerprint};
+use tidy_core::{BundleId, ReadbackPolicy, Verdict, WriteFacts, canon, fingerprint};
 
+use common::judge::judge;
 use common::xml::{It, Spec, app, clip, folder, off, stack, web_app, widget_with};
 
 // ---- generators --------------------------------------------------------------------------
@@ -263,7 +264,7 @@ proptest! {
     fn the_target_read_back_is_an_exact_match(
         t in arb_spec(), b in arb_spec(), f in arb_facts(), strict in any::<bool>(),
     ) {
-        let v = compare(&t.reply(), &t.layout(), &b.reply(), &f, &policy(strict));
+        let v = judge(&t.reply(), &t.reply(), &b.reply(), &f, &policy(strict));
         let exact = matches!(&v, Verdict::Match { tolerated, .. } if tolerated.is_empty());
         prop_assert!(exact, "{:?}", v);
         prop_assert!(v.holds_target());
@@ -277,7 +278,7 @@ proptest! {
         let Some(perturbed) = apply(&p, &t) else { return Ok(()); };
         let (pr, br) = (perturbed.reply(), b.reply());
         // `ign1` is in the write's `ignored`; every other app is unknown to the inventory.
-        let v = compare(&pr, &t.layout(), &br, &facts_with_ignored(), &policy(strict));
+        let v = judge(&pr, &t.reply(), &br, &facts_with_ignored(), &policy(strict));
         if pr.value() == br.value() {
             prop_assert_eq!(v, Verdict::Unchanged);
         } else {
@@ -292,8 +293,8 @@ proptest! {
         t in arb_spec(), p in arb_perturb(),
     ) {
         let Some(perturbed) = apply(&p, &t) else { return Ok(()); };
-        let v = compare(
-            &perturbed.reply(), &t.layout(), &t.reply(), &facts_with_ignored(), &ReadbackPolicy::default(),
+        let v = judge(
+            &perturbed.reply(), &t.reply(), &t.reply(), &facts_with_ignored(), &ReadbackPolicy::default(),
         );
         prop_assert!(matches!(v, Verdict::Mismatch(_)), "{:?} gave {:?}", p, v);
     }
@@ -307,7 +308,7 @@ proptest! {
         let mut r = t.clone();
         let n = r.pages.len();
         r.pages[page % n].push(clip("stray"));
-        let v = compare(&r.reply(), &t.layout(), &b.reply(), &WriteFacts::default(), &ReadbackPolicy::default());
+        let v = judge(&r.reply(), &t.reply(), &b.reply(), &WriteFacts::default(), &ReadbackPolicy::default());
         prop_assert!(
             !matches!(v, Verdict::Mismatch(_)),
             "a stray clip gave {:?}", v
@@ -320,7 +321,7 @@ proptest! {
         r in arb_spec(), e in arb_spec(), b in arb_spec(), f in arb_facts(),
     ) {
         let (rr, er, br) = (r.reply(), e.reply(), b.reply());
-        let v = compare(&rr, &e.layout(), &br, &f, &ReadbackPolicy::default());
+        let v = judge(&rr, &e.reply(), &br, &f, &ReadbackPolicy::default());
         if rr.value() == er.value() {
             let exact = matches!(&v, Verdict::Match { tolerated, .. } if tolerated.is_empty());
             prop_assert!(exact, "{:?}", v);
@@ -337,7 +338,7 @@ proptest! {
         r in arb_spec(), e in arb_spec(), b in arb_spec(), f in arb_facts(),
     ) {
         let (rr, er, br) = (r.reply(), e.reply(), b.reply());
-        let v = compare(&rr, &e.layout(), &br, &f, &ReadbackPolicy::default());
+        let v = judge(&rr, &e.reply(), &br, &f, &ReadbackPolicy::default());
         prop_assert_eq!(v.holds_target(), matches!(v, Verdict::Match { .. }));
         if v.holds_target() && er.value() != br.value() {
             prop_assert_ne!(rr.value(), br.value());
@@ -349,10 +350,10 @@ proptest! {
     fn strict_mode_is_never_looser(
         r in arb_spec(), e in arb_spec(), b in arb_spec(), f in arb_facts(),
     ) {
-        let (rr, el, br) = (r.reply(), e.layout(), b.reply());
-        let strict = compare(&rr, &el, &br, &f, &ReadbackPolicy::strict());
+        let (rr, el, br) = (r.reply(), e.reply(), b.reply());
+        let strict = judge(&rr, &el, &br, &f, &ReadbackPolicy::strict());
         if strict.holds_target() {
-            let loose = compare(&rr, &el, &br, &f, &ReadbackPolicy::default());
+            let loose = judge(&rr, &el, &br, &f, &ReadbackPolicy::default());
             let ok = loose.holds_target() || matches!(loose, Verdict::Inconclusive { .. });
             prop_assert!(ok, "{:?}", loose);
         }

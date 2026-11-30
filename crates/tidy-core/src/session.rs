@@ -16,7 +16,11 @@
 //!
 //! A proof is for the last look at the phone. Every reply the session is handed (a read, a
 //! re-read, a readback compare or a readback taken after an apply) is a new look, whatever comes
-//! of it, so a proof made before it never fits after it ([`Session::observe`]).
+//! of it, so a proof made before it never fits after it ([`Session::observe`]). So is every
+//! answer the phone gives the device, handed in or not: the session shares the device's
+//! [`Looks`], judges only the reply of the last one, and takes a proof only while its look is
+//! still the last. Judging a reply outside a session is not possible: the comparator is
+//! crate-private.
 //!
 //! A read changes no layout until it succeeds: decode runs on a copy of the key allocator, and
 //! the session keeps the copy only on `Ok`.
@@ -34,6 +38,7 @@ use crate::history::History;
 use crate::id::{Cell, FolderKey, ItemId, KeyAlloc};
 use crate::item::Icon;
 use crate::layout::{Grid, Layout};
+use crate::looks::{Looks, digest};
 use crate::raw::RawReply;
 
 /// The reply and grid a base was decoded from, and the notes of that decode.
@@ -69,11 +74,19 @@ pub struct Session {
     source: Source,
     /// The draft: `base` plus the edits, with undo and redo.
     history: History,
+    /// Every answer of the phone, shared with its device.
+    looks: Looks,
 }
 
 impl Session {
     /// Start a session from the first read of a phone. The layout is the base and the draft.
-    pub fn read(reply: &RawReply, grid: Arc<Grid>) -> Result<(Self, Vec<DecodeNote>), DecodeError> {
+    /// `looks` is the phone's record of answers, from its [`Device`](crate::Device): the session
+    /// keeps it for every readback.
+    pub fn read(
+        reply: &RawReply,
+        grid: Arc<Grid>,
+        looks: &Looks,
+    ) -> Result<(Self, Vec<DecodeNote>), DecodeError> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let mut keys = KeyAlloc::new();
         let (layout, notes) = decode(reply, grid.clone(), Prev::None, &mut keys)?;
@@ -85,6 +98,7 @@ impl Session {
                 base: layout.clone(),
                 source: Source::new(reply, grid, &notes),
                 history: History::new(layout),
+                looks: looks.clone(),
             },
             notes,
         ))
@@ -173,14 +187,18 @@ impl Session {
     }
 
     /// Compare the read a write left on the phone with the draft, the target of that write.
-    /// `before` is the reply read before the write. See [`compare`] for the verdicts.
+    /// `before` is the reply read before the write. See [`compare`](crate::compare) for the
+    /// verdicts. This is the only way to judge a reply against a draft.
     ///
     /// A [`Verdict::Match`] carries the [`TargetHeld`] proof for
-    /// [`Session::readback_after_apply`]. It binds this reply's bytes, `grid`, this session and
-    /// the revision of this look at the phone. The layouts and the history do not change, but
-    /// the compare is a look at the phone whatever its verdict, so a proof made before it no
-    /// longer fits: only the proof of the last compare can apply. An error envelope from
-    /// SpringBoard is `Err` (G4).
+    /// [`Session::readback_after_apply`]. It binds this reply's bytes, `grid`, this session,
+    /// the revision of this look at the phone, and the reply's look in [`Looks`]. The layouts
+    /// and the history do not change, but the compare is a look at the phone whatever its
+    /// verdict, so a proof made before it no longer fits: only the proof of the last compare can
+    /// apply. An error envelope from SpringBoard is `Err` (G4).
+    ///
+    /// [`DecodeError::NotTheLastLook`]: `reply` is not the last answer of the phone in
+    /// [`Looks`]. The phone answered since, so the reply may not be what it holds.
     ///
     /// The draft was laid out on its own grid. A `grid` that is not equal to it cannot prove
     /// the draft: the verdict is a [`Verdict::Mismatch`] at [`Site::Grid`].
@@ -196,6 +214,10 @@ impl Session {
         if let Some(msg) = error_envelope(reply) {
             return Err(DecodeError::DeviceSaid(msg));
         }
+        let bytes = digest(reply);
+        let Some(look) = self.looks.last_is(&bytes) else {
+            return Err(DecodeError::NotTheLastLook);
+        };
         if *grid != **self.layout().grid() {
             return Ok(Verdict::Mismatch(vec![Mismatch {
                 at: Site::Grid,
@@ -204,18 +226,8 @@ impl Session {
                 hint: None,
             }]));
         }
-        Ok(match compare(reply, self.layout(), before, used, p) {
-            Verdict::Match {
-                tolerated,
-                unverified,
-                ..
-            } => Verdict::Match {
-                tolerated,
-                unverified,
-                held: Some(TargetHeld::new(reply, grid, self.id, self.revision)),
-            },
-            other => other,
-        })
+        let held = TargetHeld::new(bytes, grid, self.id, self.revision, look);
+        Ok(compare(reply, self.layout(), before, used, *p, &held))
     }
 
     /// Take the read that [`Session::compare_readback`] matched against the current draft.
@@ -228,8 +240,10 @@ impl Session {
     /// cleared. On `Err` the layouts, the history and the key allocator do not change, but the
     /// proof is spent: the reply is a look at the phone.
     /// [`DecodeError::NotVerified`]: `held` is not for this reply, this grid, this session or
-    /// this revision. Any edit, undo or redo, and any other look at the phone (a read or a
-    /// compare, whatever its verdict) since the match changes the revision.
+    /// this revision, or the phone answered since. Any edit, undo or redo, and any other look
+    /// at the phone (a read or a compare, whatever its verdict) since the match changes the
+    /// revision. Any answer of the phone the device recorded in [`Looks`] since the reply (a
+    /// read, an error envelope, a transport error once a request went out) voids the proof.
     pub fn readback_after_apply(
         &mut self,
         reply: &RawReply,
@@ -237,7 +251,9 @@ impl Session {
         held: &TargetHeld,
     ) -> Result<Vec<DecodeNote>, DecodeError> {
         let last = self.observe();
-        if !held.is_for(reply, &grid, self.id, last) {
+        let bytes = digest(reply);
+        let look = self.looks.last_is(&bytes);
+        if !held.is_for(&bytes, &grid, self.id, last, look) {
             return Err(DecodeError::NotVerified);
         }
         let draft = self.history.layout();
@@ -403,9 +419,13 @@ mod tests {
 
     /// A session on `pages` whose next key of each kind is the last one there is.
     fn nearly_exhausted(pages: &[&[u32]]) -> Session {
-        let mut s = Session::read(&reply(pages), Arc::new(Grid::default()))
-            .unwrap()
-            .0;
+        let mut s = Session::read(
+            &reply(pages),
+            Arc::new(Grid::default()),
+            &crate::Looks::new(),
+        )
+        .unwrap()
+        .0;
         s.keys = KeyAlloc::starting_at(NonZeroU32::MAX);
         s
     }
@@ -459,12 +479,17 @@ mod tests {
 
     #[test]
     fn readback_after_apply_keeps_the_keys_of_pages_the_draft_made() {
-        let mut s = Session::read(&reply(&[&[1, 2], &[3, 4]]), Arc::new(Grid::default()))
-            .unwrap()
-            .0;
+        let mut s = Session::read(
+            &reply(&[&[1, 2], &[3, 4]]),
+            Arc::new(Grid::default()),
+            &crate::Looks::new(),
+        )
+        .unwrap()
+        .0;
         s.move_to_new_page(&id(1), 2).unwrap();
         let draft: Vec<_> = s.layout().pages().iter().map(|p| p.key()).collect();
         let r = reply(&[&[2], &[3, 4], &[1]]);
+        s.looks.saw(&r);
         let v = s
             .compare_readback(
                 &r,
@@ -487,6 +512,7 @@ mod tests {
         let mut s = read(&[&[1, 2, 3]]);
         s.move_to_new_page(&id(3), 1).unwrap();
         let two = reply(&[&[1, 2], &[3]]);
+        s.looks.saw(&two);
         let v = s
             .compare_readback(
                 &two,
@@ -549,9 +575,13 @@ mod tests {
 
     #[test]
     fn a_reread_writes_a_locked_page_in_the_key_order_the_phone_sent() {
-        let mut s = Session::read(&work_reply(XY), Arc::new(Grid::default()))
-            .unwrap()
-            .0;
+        let mut s = Session::read(
+            &work_reply(XY),
+            Arc::new(Grid::default()),
+            &crate::Looks::new(),
+        )
+        .unwrap()
+        .0;
         assert!(s.layout().pages()[1].lock().is_some());
         let p1 = s.layout().pages()[0].key();
         s.move_item(&id(2), on_page(p1, 0)).unwrap();
@@ -569,7 +599,7 @@ mod tests {
         use crate::change::{Change, Conflict, Lost};
         use crate::layout::Page;
         let read = |r: &RawReply| {
-            Session::read(r, Arc::new(Grid::default()))
+            Session::read(r, Arc::new(Grid::default()), &crate::Looks::new())
                 .unwrap()
                 .0
                 .layout()
@@ -618,7 +648,7 @@ mod tests {
             .unwrap()
         };
         let grid = || Arc::new(Grid::default());
-        let (mut s, _) = Session::read(&nested(XY), grid()).unwrap();
+        let (mut s, _) = Session::read(&nested(XY), grid(), &crate::Looks::new()).unwrap();
         let base = s.base().clone();
         assert_eq!(base.pages()[1].tiles(), []);
         s.reread(&nested(YX), grid()).unwrap();
@@ -653,9 +683,13 @@ mod tests {
     }
 
     fn read(pages: &[&[u32]]) -> Session {
-        Session::read(&reply(pages), Arc::new(Grid::default()))
-            .unwrap()
-            .0
+        Session::read(
+            &reply(pages),
+            Arc::new(Grid::default()),
+            &crate::Looks::new(),
+        )
+        .unwrap()
+        .0
     }
 
     fn on_page(p: crate::id::PageKey, index: usize) -> Place {

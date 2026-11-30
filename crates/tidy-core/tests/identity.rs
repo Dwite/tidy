@@ -42,7 +42,13 @@ fn read(body: &str, session: &mut Option<Session>) -> Layout {
         Some(s) => {
             s.reread(&reply, grid).unwrap();
         }
-        None => *session = Some(Session::read(&reply, grid).unwrap().0),
+        None => {
+            *session = Some(
+                Session::read(&reply, grid, &tidy_core::Looks::new())
+                    .unwrap()
+                    .0,
+            );
+        }
     }
     session.as_ref().unwrap().layout().clone()
 }

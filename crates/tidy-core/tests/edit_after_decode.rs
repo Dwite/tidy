@@ -36,7 +36,12 @@ fn folder(lists: &str) -> String {
 fn decoded(dock: &str, pages: &[String]) -> (Layout, Vec<DecodeNote>, Session) {
     let pages = pages.join("</array><array>");
     let body = format!("<array><array>{dock}</array><array>{pages}</array></array>");
-    let (s, notes) = Session::read(&xml_reply(&body), Arc::new(Grid::default())).unwrap();
+    let (s, notes) = Session::read(
+        &xml_reply(&body),
+        Arc::new(Grid::default()),
+        &tidy_core::Looks::new(),
+    )
+    .unwrap();
     (s.layout().clone(), notes, s)
 }
 

@@ -516,7 +516,9 @@ impl Run {
             .expect("a synthetic state decodes");
         if usize::from(alt) == self.base_reply {
             // Same reply as the base: keep what a session with no edits keeps.
-            let mut fresh = Session::read(r, Arc::new(Grid::default())).unwrap().0;
+            let mut fresh = Session::read(r, Arc::new(Grid::default()), &tidy_core::Looks::new())
+                .unwrap()
+                .0;
             let fresh_base = fresh.layout().clone();
             fresh.reread(r, Arc::new(Grid::default())).unwrap();
             assert_eq!(

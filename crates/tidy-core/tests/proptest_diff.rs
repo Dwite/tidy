@@ -1895,7 +1895,7 @@ proptest! {
     ) {
         let a_value = value(&dock, &pages);
         let grid = || Arc::new(Grid::default());
-        let mut s = Session::read(&reply_of(&a_value), grid()).unwrap().0;
+        let mut s = Session::read(&reply_of(&a_value), grid(), &tidy_core::Looks::new()).unwrap().0;
         let a = s.layout().clone();
         if s.reread(&phone(&a_value, &theirs), grid()).is_err() {
             return Ok(());
@@ -1986,7 +1986,7 @@ proptest! {
         };
         let base_reply = reply_of(&a_value);
         let grid = || Arc::new(Grid::default());
-        let read = || Session::read(&base_reply, grid()).unwrap().0;
+        let read = || Session::read(&base_reply, grid(), &tidy_core::Looks::new()).unwrap().0;
         let a = read().layout().clone();
         let reread = |edits: &[PhoneEdit]| {
             let mut s = read();
@@ -2030,7 +2030,9 @@ fn the_oracle_needs_a_conflict_for_each_dropped_part() {
         apps(&["x", "p", "q", "r"]),
     ]));
     let grid = || Arc::new(Grid::default());
-    let mut session = Session::read(&base, grid()).unwrap().0;
+    let mut session = Session::read(&base, grid(), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     let a = session.layout().clone();
     let page = a.pages()[0].key();
     let id = |n: &str| display(&format!("com.example.{n}"));
@@ -2074,7 +2076,9 @@ fn the_oracle_sees_a_folder_key_order() {
     let a_value = value(&[], &[vec![Shape::Folder(vec![2]), Shape::App]]);
     let base_reply = reply_of(&a_value);
     let grid = || Arc::new(Grid::default());
-    let mut s = Session::read(&base_reply, grid()).unwrap().0;
+    let mut s = Session::read(&base_reply, grid(), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     let a = s.layout().clone();
     s.reread(
         &phone(&a_value, &[PhoneEdit::FolderKeyOrder { folder: 0 }]),

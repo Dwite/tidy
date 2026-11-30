@@ -1,5 +1,5 @@
 //! The raw tree a write sends for a layout, in the top-level form of the read it came from
-//! (O§5, O§6). [`compare`](crate::compare()) compares a readback with this tree.
+//! (O§5, O§6). [`Session::compare_readback`](crate::Session::compare_readback) compares a readback with this tree.
 //!
 //! It follows the pass-through rule (O§2.4): an icon, a widget, a stack and an opaque tile go out
 //! as their raw dictionary, unchanged. A folder is its raw dictionary with `iconLists` and a

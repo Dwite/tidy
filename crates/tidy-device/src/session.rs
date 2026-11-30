@@ -3,6 +3,10 @@
 //! Each call opens a new connection, sends one request, reads one reply and drops the connection. Nothing
 //! is reused (P22). Every call has a timeout. Every reply is checked for a SpringBoard error envelope
 //! before anything else sees it (G4).
+//!
+//! Every request is a look at the phone, recorded in [`Looks`] in one place, [`Session::exchange`]:
+//! before the request goes out, so an error envelope, a transport error or a timeout voids every earlier
+//! proof, and again with the reply once a one-message reply is whole.
 
 use std::fmt;
 use std::time::Duration;
@@ -10,8 +14,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use plist::Value;
 use tidy_core::{
-    BundleId, Device, DeviceError, DeviceInfo, Op, RawError, RawInventory, RawMessage, RawMetrics,
-    RawReply, Udid, error_envelope_in,
+    BundleId, Device, DeviceError, DeviceInfo, Looks, Op, RawError, RawInventory, RawMessage,
+    RawMetrics, RawReply, Udid, error_envelope_in,
 };
 
 use crate::command::Command;
@@ -51,6 +55,7 @@ pub struct Session<C> {
     connector: C,
     info: DeviceInfo,
     limits: Limits,
+    looks: Looks,
 }
 
 impl<C> fmt::Debug for Session<C> {
@@ -99,6 +104,11 @@ pub(crate) trait Replies {
     /// Takes one checked reply. `Some` ends the exchange; `None` asks for the next message.
     fn push(&mut self, reply: Self::Msg) -> Result<Option<Self::Out>, DeviceError>;
 
+    /// The reply a session may judge, if `out` is one: the last look in [`Looks`].
+    fn judged(_out: &Self::Out) -> Option<&RawReply> {
+        None
+    }
+
     /// The most messages one request may get.
     fn max_messages(&self) -> usize;
 }
@@ -114,6 +124,10 @@ impl Replies for Single {
         Ok(Some(reply))
     }
 
+    fn judged(out: &RawReply) -> Option<&RawReply> {
+        Some(out)
+    }
+
     fn max_messages(&self) -> usize {
         1
     }
@@ -122,6 +136,7 @@ impl Replies for Single {
 impl<C: Connector> Session<C> {
     pub fn new(connector: C, info: DeviceInfo) -> Self {
         Self {
+            looks: Looks::of_phone(&info.udid),
             connector,
             info,
             limits: Limits::default(),
@@ -139,6 +154,10 @@ impl<C: Connector> Session<C> {
     }
 
     /// One request on a fresh connection, and its reply messages until `replies` says the reply is whole.
+    ///
+    /// The one place that records looks: the request may reach the phone, so earlier proofs die before it
+    /// goes out, whatever comes back (an error envelope, a transport error, a timeout). A whole one-message
+    /// reply is then the last look.
     async fn exchange<R: Replies + Send>(
         &self,
         command: &Command,
@@ -159,9 +178,14 @@ impl<C: Connector> Session<C> {
             }
             Err(DeviceError::Protocol("too many reply messages"))
         };
-        tokio::time::timeout(timeout, run)
+        self.looks.saw_other();
+        let out = tokio::time::timeout(timeout, run)
             .await
-            .map_err(|_| DeviceError::Timeout(op))?
+            .map_err(|_| DeviceError::Timeout(op))??;
+        if let Some(reply) = R::judged(&out) {
+            self.looks.saw(reply);
+        }
+        Ok(out)
     }
 
     /// Parse a reply within core's limits and turn an error envelope into `DeviceSaid` (G4).
@@ -196,6 +220,10 @@ impl<C: Connector> Session<C> {
 impl<C: Connector> Device for Session<C> {
     fn info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    fn looks(&self) -> &Looks {
+        &self.looks
     }
 
     async fn identify(&self) -> Result<Udid, DeviceError> {
