@@ -45,6 +45,17 @@ impl Exact {
         self.same(other, Volatile::Skipped)
     }
 
+    /// The raw entries of two versions of one container (the dock or a page) are unchanged:
+    /// both modeled whole, or both kept raw and [`Exact::unchanged`]. `diff` and `replay` judge
+    /// every container's unmodeled content with this one predicate.
+    pub(crate) fn both_unchanged(a: Option<&Self>, b: Option<&Self>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.unchanged(b),
+            _ => false,
+        }
+    }
+
     fn same(&self, other: &Self, v: Volatile) -> bool {
         // The hash leaves out key order and the volatile field, so it is a filter only.
         Arc::ptr_eq(&self.entries, &other.entries)
@@ -244,12 +255,7 @@ impl Page {
     /// same raw entries ([`Exact::unchanged`]) when decode did not fully model it. A page with
     /// no modeled tile can differ here only. `diff` and `replay` both use this.
     pub(crate) fn same_untiled(&self, other: &Self) -> bool {
-        self.lock == other.lock
-            && match (&self.exact, &other.exact) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.unchanged(b),
-                _ => false,
-            }
+        self.lock == other.lock && Exact::both_unchanged(self.exact.as_ref(), other.exact.as_ref())
     }
 
     /// No items at all. A locked page is never empty: it holds the item that locked it, even
@@ -417,6 +423,20 @@ impl Layout {
 
     pub(crate) fn dock_exact(&self) -> Option<&Exact> {
         self.dock_exact.as_ref()
+    }
+
+    /// The dock's entries as the phone sent them, when decode did not fully model the dock (an
+    /// item no dock type holds, such as a nested list). Such a layout is view-only
+    /// ([`ReadOnly::DockDoesNotFitModel`]). `None` for a dock decode modeled whole.
+    pub fn dock_raw_entries(&self) -> Option<&[Value]> {
+        self.dock_exact.as_ref().map(|e| &*e.entries)
+    }
+
+    /// No one changed what the dock holds apart from its tiles: the same raw entries
+    /// ([`Exact::unchanged`]) when decode did not fully model it, as [`Page::same_untiled`] for
+    /// a page. `diff` and `replay` both use this.
+    pub(crate) fn same_untiled_dock(&self, other: &Self) -> bool {
+        Exact::both_unchanged(self.dock_exact(), other.dock_exact())
     }
 
     pub(crate) fn top_exact(&self) -> Option<&Exact> {

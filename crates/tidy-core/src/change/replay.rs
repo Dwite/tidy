@@ -7,9 +7,13 @@
 //! The dock and a page hold each of their folders whole, not by key: a read can give a folder the
 //! phone made again under the same name the old folder's key.
 //!
+//! A view-only layout is refused ([`ReplayRefused`]), as base, draft or new read: it can hold
+//! what no part models (an unknown top-level key, a dock entry no dock type holds).
+//!
 //! A part is user-changed when the draft's version differs from the base's, and phone-changed
 //! when the fresh version does. Versions compare exactly: item ids, kinds, and the dictionaries
-//! and raw entries of a page with key order and value types, except the field the phone
+//! and the raw entries of the dock and of a page (what decode does not model, folders on it
+//! included) with key order and value types, except the field the phone
 //! rewrites on its own at any depth ([`volatile`](crate::raw::volatile)). A part one
 //! side does not have is a version too, so a page the phone removed is phone-changed. A change
 //! inside a folder changes the folder and the dock or page that holds it.
@@ -49,10 +53,10 @@ use std::iter;
 use std::sync::Arc;
 
 use super::{Change, ChangeSet, ItemKind, diff};
-use crate::edit::{Container, EditError};
+use crate::edit::Container;
 use crate::id::{FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, Icon, Tile, anon_hash};
-use crate::layout::{Grid, Layout, Page};
+use crate::layout::{Exact, Grid, Layout, Page, ReadOnly};
 use crate::raw::{RawDict, same_key_order};
 
 /// A part of a layout that the merge takes whole from one side.
@@ -96,6 +100,7 @@ impl Part {
             Change::FolderDissolved { key, from } => {
                 vec![Part::Folder(*key), Part::of(from.container)]
             }
+            Change::DockEdited => vec![Part::Dock],
             Change::PageCount { .. } => vec![Part::Pages],
             Change::PageAdded { key, .. } => vec![Part::Pages, Part::Page(*key)],
             Change::PageEdited { key, .. } => vec![Part::Page(*key)],
@@ -134,8 +139,25 @@ pub enum ConflictReason {
     GridChanged,
     /// The merged layout failed a whole-layout check, so no edit was kept.
     Unmergeable,
-    /// The new read is view-only: no edit applies. Only [`Session`](crate::Session) reports this.
-    BaseRefused(EditError),
+    /// [`replay`] refused to merge: a layout it was given is view-only. Only
+    /// [`Session`](crate::Session) reports this.
+    Refused(ReplayRefused),
+}
+
+/// Why [`replay`] merges nothing: one of its three layouts is view-only.
+///
+/// A view-only layout holds what decode does not model where tidy cannot lock a page (an
+/// unknown top-level key, a dock entry no dock type holds) or breaks a limit, and no edit
+/// applies to it. A merge into it or out of it could keep only the modeled part and drop the
+/// rest without a word, so there is none.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReplayRefused {
+    #[error("the base is view-only: {0:?}")]
+    Base(ReadOnly),
+    #[error("the draft is view-only: {0:?}")]
+    Draft(ReadOnly),
+    #[error("the new read is view-only: {0:?}")]
+    Fresh(ReadOnly),
 }
 
 /// The result of [`replay`]: the layout to use as the new draft, and the user's edits it does
@@ -149,10 +171,18 @@ pub struct Replayed {
 
 /// Merge the user's edits (`base` to `draft`) into the new read `fresh`. See the module docs.
 ///
-/// `Err` only when `fresh` is view-only.
-pub fn replay(base: &Layout, draft: &Layout, fresh: &Layout) -> Result<Replayed, EditError> {
-    if let Some(r) = fresh.read_only() {
-        return Err(EditError::ReadOnly(r.clone()));
+/// `Err` when any of the three is view-only (see [`ReplayRefused`]). The new read is checked
+/// first, then the draft, then the base.
+pub fn replay(base: &Layout, draft: &Layout, fresh: &Layout) -> Result<Replayed, ReplayRefused> {
+    let view_only = |l: &Layout| l.read_only().cloned();
+    if let Some(r) = view_only(fresh) {
+        return Err(ReplayRefused::Fresh(r));
+    }
+    if let Some(r) = view_only(draft) {
+        return Err(ReplayRefused::Draft(r));
+    }
+    if let Some(r) = view_only(base) {
+        return Err(ReplayRefused::Base(r));
     }
     let (b, d, f) = (parts(base), parts(draft), parts(fresh));
     let all: BTreeSet<Part> = b.keys().chain(d.keys()).chain(f.keys()).copied().collect();
@@ -320,7 +350,7 @@ fn holders(side: &Parts<'_>) -> BTreeMap<FolderKey, Part> {
     let mut out = BTreeMap::new();
     for (p, v) in side {
         let keys: Vec<FolderKey> = match v {
-            View::Dock(t) => t
+            View::Dock(t, _) => t
                 .iter()
                 .filter_map(|t| match t {
                     DockTile::Folder(f) => Some(f.key()),
@@ -446,7 +476,8 @@ fn same_grid(a: &Grid, b: &Grid) -> bool {
 #[derive(Clone, Copy, Debug)]
 enum View<'a> {
     Pages(&'a [Arc<Page>]),
-    Dock(&'a [DockTile]),
+    /// The dock's tiles, and its raw entries when decode did not fully model it.
+    Dock(&'a [DockTile], Option<&'a Exact>),
     Page(&'a Page),
     Folder(&'a Folder),
 }
@@ -456,7 +487,7 @@ type Parts<'a> = HashMap<Part, View<'a>>;
 fn parts(l: &Layout) -> Parts<'_> {
     let mut out = HashMap::new();
     out.insert(Part::Pages, View::Pages(l.pages()));
-    out.insert(Part::Dock, View::Dock(l.dock()));
+    out.insert(Part::Dock, View::Dock(l.dock(), l.dock_exact()));
     let in_dock = l.dock().iter().filter_map(|t| match t {
         DockTile::Folder(f) => Some(f),
         DockTile::Icon(_) => None,
@@ -563,8 +594,9 @@ fn same(a: Option<View<'_>>, b: Option<View<'_>>) -> bool {
         (Some(View::Pages(x)), Some(View::Pages(y))) => {
             x.iter().map(|p| p.key()).eq(y.iter().map(|p| p.key()))
         }
-        (Some(View::Dock(x)), Some(View::Dock(y))) => {
-            same_entries(x.iter().map(Entry::dock), y.iter().map(Entry::dock))
+        (Some(View::Dock(x, xe)), Some(View::Dock(y, ye))) => {
+            Exact::both_unchanged(xe, ye)
+                && same_entries(x.iter().map(Entry::dock), y.iter().map(Entry::dock))
         }
         (Some(View::Page(x)), Some(View::Page(y))) => {
             x.same_untiled(y)
@@ -599,7 +631,7 @@ impl View<'_> {
         let hit = |e: &Entry<'_>| matches!(e.id, ItemId::Anon(_)) || ids.contains(&ident(e));
         match self {
             View::Pages(_) => false,
-            View::Dock(t) => t.iter().map(Entry::dock).any(|e| hit(&e)),
+            View::Dock(t, _) => t.iter().map(Entry::dock).any(|e| hit(&e)),
             View::Page(p) => p.tiles().iter().map(Entry::tile).any(|e| hit(&e)),
             View::Folder(f) => f.icons().map(Entry::icon).any(|e| hit(&e)),
         }
@@ -685,7 +717,9 @@ fn compose(chosen: &HashMap<Part, View<'_>>, fresh: &Layout) -> Option<Layout> {
         Some(View::Folder(f)) => Some((*f).clone()),
         _ => None,
     };
-    let Some(View::Dock(dock)) = chosen.get(&Part::Dock) else {
+    // A dock with raw entries comes only from a view-only layout, which `replay` refuses.
+    // `Layout::new` would drop them, so such a dock does not compose.
+    let Some(View::Dock(dock, None)) = chosen.get(&Part::Dock) else {
         return None;
     };
     let dock = dock

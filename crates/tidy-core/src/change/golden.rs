@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::EditError;
 use crate::WidgetSize;
 use crate::id::{DisplayId, KeyAlloc};
 use crate::item::{DockTile, Tile};
@@ -530,8 +529,8 @@ fn a_view_only_read_refuses_the_merge() {
         None,
         crate::layout::TopForm::List,
     );
-    assert!(matches!(
+    assert_eq!(
         replay(&a, &draft, &view_only),
-        Err(EditError::ReadOnly(_))
-    ));
+        Err(ReplayRefused::Fresh(crate::ReadOnly::TooLarge))
+    );
 }

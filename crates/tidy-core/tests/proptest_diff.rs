@@ -12,11 +12,13 @@
 //! added and removed, a folder's icons replaced under the same key, a page locked by an item tidy
 //! does not model, the page of a folder locked, an item given another field, a folder given a
 //! field or another key order, two pages swapped, and `iconModDate` rewritten in an item or in
-//! the dictionaries nested in it). The user edits include an app put back
+//! the dictionaries nested in it, an entry decode does not model put in the dock or in a folder,
+//! and such entries rewritten where they are). The user edits include an app put back
 //! with its id and other data, a folder moved on its page, and an item put next to a folder.
 //! Pins come only from the draft: a read never holds pins (P18). A third property makes the
 //! draft a read too, with the phone edits as the user's, so a draft can hold what no edit op
-//! makes; there the phone often makes the user's edits again.
+//! makes; there the phone often makes the user's edits again. Replay must refuse exactly when
+//! one of the three layouts is view-only.
 //!
 //! The oracle works from the three layouts alone, never from the replay code or the fields of a
 //! change. It splits each layout into parts (the page list, the dock, each page, each folder) and
@@ -50,8 +52,8 @@ use plist::Value;
 use proptest::prelude::*;
 use proptest::test_runner::{FileFailurePersistence, RngSeed, TestCaseError};
 use tidy_core::{
-    Cell, Change, Container, DockTile, EditError, Folder, FolderKey, FolderName, Grid, Icon,
-    ItemId, ItemKind, Layout, Lost, Names, PageKey, PageLock, Place, RawDict, RawReply, Replayed,
+    Cell, Change, Container, DockTile, Folder, FolderKey, FolderName, Grid, Icon, ItemId, ItemKind,
+    Layout, Lost, Names, PageKey, PageLock, Place, RawDict, RawReply, ReplayRefused, Replayed,
     Session, Tile, diff, replay,
 };
 
@@ -106,6 +108,8 @@ fn arb_state_with(twins: bool) -> impl Strategy<Value = (Vec<Shape>, Vec<Vec<Sha
                 12 => Just(Shape::App),
                 2 => prop::collection::vec(1usize..5, 1..4).prop_map(Shape::Folder),
                 u32::from(twins) => Just(Shape::Twin),
+                // An entry no dock type holds: the layout is view-only.
+                1 => Just(Shape::Nested),
             ],
             0..5,
         ),
@@ -312,6 +316,24 @@ enum PhoneEdit {
     NestedKeyOrder {
         page: usize,
     },
+    /// A list holding `{stable: "user value <value>"}` goes into the dock: decode keeps the
+    /// dock's raw entries and the layout is view-only.
+    UnmodeledInDock {
+        index: usize,
+        value: u8,
+    },
+    /// The same list goes into a page of a folder, in the dock or on a page: the folder's page
+    /// locks, or the layout is view-only.
+    UnmodeledInFolder {
+        list: usize,
+        index: usize,
+        value: u8,
+    },
+    /// Every `stable` value in the reply becomes `user value <value>`: unmodeled entries change
+    /// where they are.
+    RewriteUnmodeled {
+        value: u8,
+    },
     /// The phone rewrites `iconModDate` of an item: in its own dictionary, or in every
     /// dictionary nested in it (a stack's elements, say). Not a change for `diff` or `replay`.
     ModDate {
@@ -348,6 +370,9 @@ fn arb_phone_edit() -> impl Strategy<Value = PhoneEdit> {
         1 => n.clone().prop_map(|page| PhoneEdit::SwapPages { page }),
         1 => n.clone().prop_map(|page| PhoneEdit::NestedKeyOrder { page }),
         2 => arb_mod_date(),
+        1 => (0usize..6, 0u8..2).prop_map(|(index, value)| PhoneEdit::UnmodeledInDock { index, value }),
+        1 => (n.clone(), 0usize..12, 0u8..2).prop_map(|(list, index, value)| PhoneEdit::UnmodeledInFolder { list, index, value }),
+        1 => (0u8..2).prop_map(|value| PhoneEdit::RewriteUnmodeled { value }),
     ]
 }
 
@@ -769,6 +794,18 @@ fn phone(v: &Value, edits: &[PhoneEdit]) -> RawReply {
                     }
                 }
             }
+            PhoneEdit::UnmodeledInDock { index, value } => {
+                let l = list_mut(&mut v, (0, None)).unwrap();
+                l.insert((*index).min(l.len()), unmodeled(*value));
+            }
+            PhoneEdit::UnmodeledInFolder { list, index, value } => {
+                let inner: Vec<ListPath> = paths.into_iter().filter(|p| p.1.is_some()).collect();
+                if let Some(path) = pick(&inner, *list) {
+                    let l = list_mut(&mut v, path).unwrap();
+                    l.insert((*index).min(l.len()), unmodeled(*value));
+                }
+            }
+            PhoneEdit::RewriteUnmodeled { value } => rewrite_stable(&mut v, *value),
             PhoneEdit::Flag { item } => {
                 let plain = matching(&v, all, |d| !d.contains_key("iconLists"));
                 if let Some((path, i)) = pick(&plain, *item) {
@@ -783,6 +820,33 @@ fn phone(v: &Value, edits: &[PhoneEdit]) -> RawReply {
     let mut bytes = Vec::new();
     v.to_writer_binary(&mut bytes).unwrap();
     RawReply::parse(Bytes::from(bytes)).unwrap()
+}
+
+/// An entry decode does not model: a list that holds `{stable: "user value <value>"}`.
+fn unmodeled(value: u8) -> Value {
+    let mut d = plist::Dictionary::new();
+    d.insert(
+        "stable".to_owned(),
+        Value::String(format!("user value {value}")),
+    );
+    Value::Array(vec![Value::Dictionary(d)])
+}
+
+/// Every `stable` value in `v`, at any depth, becomes `user value <value>`.
+fn rewrite_stable(v: &mut Value, value: u8) {
+    match v {
+        Value::Dictionary(d) => {
+            for (k, x) in d.iter_mut() {
+                if k == "stable" {
+                    *x = Value::String(format!("user value {value}"));
+                } else {
+                    rewrite_stable(x, value);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| rewrite_stable(x, value)),
+        _ => {}
+    }
 }
 
 /// Set `iconModDate` in every dictionary nested in `d`, at any depth. A folder's `iconLists`
@@ -1247,7 +1311,11 @@ fn item(t: &Tile) -> Item {
 #[derive(Clone, Debug, PartialEq)]
 enum Version {
     Pages(Vec<PageKey>),
-    Dock(Vec<Item>),
+    Dock {
+        tiles: Vec<Item>,
+        /// The raw entries of a dock decode did not fully model, as [`entries_bytes`] gives them.
+        exact: Option<Vec<u8>>,
+    },
     Page {
         tiles: Vec<Item>,
         pins: Vec<(ItemId, Cell)>,
@@ -1272,7 +1340,13 @@ fn versions(l: &Layout) -> BTreeMap<Part, Version> {
             DockTile::Folder(f) => Item::Folder(folder_version(f)),
         })
         .collect();
-    out.insert(Part::Dock, Version::Dock(dock));
+    out.insert(
+        Part::Dock,
+        Version::Dock {
+            tiles: dock,
+            exact: l.dock_raw_entries().map(entries_bytes),
+        },
+    );
     for p in l.pages() {
         let mut pins: Vec<_> = p.pins().iter().cloned().collect();
         pins.sort();
@@ -1382,10 +1456,47 @@ fn named_here(c: &Change) -> Vec<Part> {
         }
         Change::FolderRenamed { key, .. } => vec![Part::Folder(*key)],
         Change::FolderDissolved { key, from } => vec![Part::Folder(*key), of(from.container)],
+        Change::DockEdited => vec![Part::Dock],
         Change::PageCount { .. } => vec![Part::Pages],
         Change::PageAdded { key, .. } => vec![Part::Pages, Part::Page(*key)],
         Change::PageEdited { key, .. } => vec![Part::Page(*key)],
         Change::Pinned { page, .. } | Change::Unpinned { page, .. } => vec![Part::Page(*page)],
+    }
+}
+
+/// What `replay(base, draft, fresh)` must refuse: the first view-only layout of `fresh`,
+/// `draft` and `base`, in that order.
+fn refusal(base: &Layout, draft: &Layout, fresh: &Layout) -> Option<ReplayRefused> {
+    let ro = |l: &Layout| l.read_only().cloned();
+    ro(fresh)
+        .map(ReplayRefused::Fresh)
+        .or_else(|| ro(draft).map(ReplayRefused::Draft))
+        .or_else(|| ro(base).map(ReplayRefused::Base))
+}
+
+/// `replay(base, draft, fresh)`, checked to refuse exactly when a layout is view-only, and to
+/// give the same result twice. `None` when it refused.
+fn replayed(
+    base: &Layout,
+    draft: &Layout,
+    fresh: &Layout,
+) -> Result<Option<Replayed>, TestCaseError> {
+    match (replay(base, draft, fresh), refusal(base, draft, fresh)) {
+        (Err(e), Some(want)) => {
+            prop_assert_eq!(e, want);
+            Ok(None)
+        }
+        (Ok(r), None) => {
+            prop_assert_eq!(
+                &r,
+                &replay(base, draft, fresh).unwrap(),
+                "replay is deterministic"
+            );
+            Ok(Some(r))
+        }
+        (got, want) => Err(TestCaseError::fail(format!(
+            "replay gave {got:?}, the refusal due is {want:?}"
+        ))),
     }
 }
 
@@ -1722,8 +1833,9 @@ proptest! {
         let a = s.layout().clone();
         run(&mut s, &mut library_icons(), &ops);
         let b = s.layout().clone();
-        if a.read_only().is_some() {
-            prop_assert!(matches!(replay(&a, &b, &a), Err(EditError::ReadOnly(_))));
+        if let Some(r) = a.read_only() {
+            prop_assert_eq!(replay(&a, &b, &a), Err(ReplayRefused::Fresh(r.clone())));
+            prop_assert_eq!(replay(&a, &a, &b), Err(ReplayRefused::Fresh(r.clone())));
             return Ok(());
         }
         let mine = replay(&a, &b, &a).unwrap();
@@ -1823,15 +1935,9 @@ proptest! {
         run(&mut s, &mut library_icons(), &theirs);
         let c = s.layout().clone();
 
-        let r = match replay(&a, &b, &c) {
-            Ok(r) => r,
-            Err(e) => {
-                prop_assert!(matches!(e, EditError::ReadOnly(_)));
-                prop_assert!(c.read_only().is_some());
-                return Ok(());
-            }
+        let Some(r) = replayed(&a, &b, &c)? else {
+            return Ok(());
         };
-        prop_assert_eq!(&r, &replay(&a, &b, &c).unwrap(), "replay is deterministic");
         check_merge(&a, &b, &c, &r)?;
     }
 
@@ -1851,14 +1957,10 @@ proptest! {
             .reread_keeping_edits(&phone(&a_value, &theirs), Arc::new(Grid::default()))
             .unwrap();
         let c = s.base().clone();
-        let r = match replay(&a, &b, &c) {
-            Ok(r) => r,
-            Err(e) => {
-                prop_assert!(matches!(e, EditError::ReadOnly(_)));
-                prop_assert_eq!(s.layout(), &c);
-                prop_assert_eq!(conflicts.len(), diff(&a, &b).len());
-                return Ok(());
-            }
+        let Some(r) = replayed(&a, &b, &c)? else {
+            prop_assert_eq!(s.layout(), &c);
+            prop_assert_eq!(conflicts.len(), diff(&a, &b).len());
+            return Ok(());
         };
         prop_assert_eq!(&conflicts, &r.conflicts);
         prop_assert_eq!(s.layout(), &r.layout);
@@ -1894,18 +1996,9 @@ proptest! {
         let (Some(b), Some(c)) = (reread(&ours), reread(&theirs)) else {
             return Ok(());
         };
-        if a.read_only().is_some() || b.read_only().is_some() {
+        let Some(r) = replayed(&a, &b, &c)? else {
             return Ok(());
-        }
-        let r = match replay(&a, &b, &c) {
-            Ok(r) => r,
-            Err(e) => {
-                prop_assert!(matches!(e, EditError::ReadOnly(_)));
-                prop_assert!(c.read_only().is_some());
-                return Ok(());
-            }
         };
-        prop_assert_eq!(&r, &replay(&a, &b, &c).unwrap(), "replay is deterministic");
         check_merge(&a, &b, &c, &r)?;
     }
 }

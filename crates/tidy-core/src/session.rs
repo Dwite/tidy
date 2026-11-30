@@ -166,8 +166,8 @@ impl Session {
                 }
                 r.conflicts
             }
-            // The new base is view-only: it refuses every edit.
-            Err(e) => refused(&old, &draft, &self.base, &ConflictReason::BaseRefused(e)),
+            // A view-only layout takes no edit: the new base, or an old base with no edits.
+            Err(e) => refused(&old, &draft, &self.base, &ConflictReason::Refused(e)),
         };
         Ok((notes, conflicts))
     }
@@ -820,7 +820,7 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert!(matches!(
             conflicts[0].reason,
-            ConflictReason::BaseRefused(EditError::ReadOnly(_))
+            ConflictReason::Refused(crate::change::ReplayRefused::Fresh(_))
         ));
         assert_eq!(s.layout(), s.base());
     }

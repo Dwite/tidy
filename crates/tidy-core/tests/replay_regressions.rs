@@ -18,7 +18,7 @@ use bytes::Bytes;
 use plist::{Dictionary, Value};
 use tidy_core::{
     Cell, Change, Conflict, ConflictReason, Container, DockTile, FolderName, Grid, ItemId, Layout,
-    Lost, Names, Part, Place, RawReply, Session, Tile, diff, replay,
+    Lost, Names, Part, Place, RawReply, ReadOnly, ReplayRefused, Session, Tile, diff, replay,
 };
 
 use common::{display, folders};
@@ -870,4 +870,68 @@ fn round_6_finding_3_icon_mod_date_in_a_folder_is_no_phone_change() {
         page_ids(session.layout(), 0)[0],
         ItemId::Folder(_)
     ));
+}
+
+/// An entry decode does not model: a list that holds `{stable: "user value"}`.
+fn nested() -> Value {
+    Value::Array(vec![dict(&[("stable", s("user value"))])])
+}
+
+/// Round 8, finding 2. Base and fresh: dock `[A]`, page `[B]`. The draft is a read whose dock
+/// also holds a nested list: decode keeps the dock's raw entries and makes the draft view-only.
+/// `diff` saw only the modeled tiles and was empty, and `replay` returned `fresh` with no
+/// conflict: the user's dock content was dropped without a word.
+#[test]
+fn round_8_an_unmodeled_dock_change_is_named_and_refused() {
+    let base = read(&reply(vec![app("a")], vec![apps(&["b"])]))
+        .layout()
+        .clone();
+    let draft = read(&reply(vec![app("a"), nested()], vec![apps(&["b"])]))
+        .layout()
+        .clone();
+    assert_eq!(draft.read_only(), Some(&ReadOnly::DockDoesNotFitModel));
+    assert_eq!(diff(&base, &draft).changes(), &[Change::DockEdited]);
+    assert_eq!(diff(&draft, &base).changes(), &[Change::DockEdited]);
+    assert_eq!(
+        diff(&base, &draft).describe(&Names::for_layouts(&base, &draft)),
+        "1. Change data tidy does not show in the dock"
+    );
+    let fresh = base.clone();
+    assert_eq!(
+        replay(&base, &draft, &fresh),
+        Err(ReplayRefused::Draft(ReadOnly::DockDoesNotFitModel))
+    );
+    assert_eq!(
+        replay(&draft, &base, &fresh),
+        Err(ReplayRefused::Base(ReadOnly::DockDoesNotFitModel))
+    );
+}
+
+/// Round 8, finding 2, in a folder. A nested list in a folder on a page locks the page and keeps
+/// its raw entries: the page is edited, and a draft that changed it keeps it only when the
+/// phone did not.
+#[test]
+fn round_8_an_unmodeled_folder_change_is_named_with_its_page() {
+    let plain = || folder("F", vec![apps(&["c", "d"])]);
+    let base = read(&reply(vec![app("a")], vec![vec![app("b"), plain()]]))
+        .layout()
+        .clone();
+    let draft = read(&reply(
+        vec![app("a")],
+        vec![vec![
+            app("b"),
+            folder("F", vec![vec![app("c"), app("d"), nested()]]),
+        ]],
+    ))
+    .layout()
+    .clone();
+    assert!(draft.pages()[0].lock().is_some());
+    let p = draft.pages()[0].key();
+    assert!(
+        diff(&base, &draft)
+            .iter()
+            .any(|c| *c == Change::PageEdited { key: p, index: 0 })
+    );
+    let r = replay(&base, &draft, &draft).unwrap();
+    assert_eq!(r.layout, draft);
 }

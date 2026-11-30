@@ -19,9 +19,12 @@
 //! `from` is a place in `before`, `to` is a place in `after`.
 //!
 //! An item with one id on both sides and other content is [`Change::Edited`], a folder with
-//! one key on both sides and another dictionary or key order is [`Change::FolderEdited`], and a
+//! one key on both sides and another dictionary or key order is [`Change::FolderEdited`], a
 //! page with one key on both sides and another lock or other raw entries decode does not model
-//! is [`Change::PageEdited`]. Raw
+//! is [`Change::PageEdited`], and a dock with other such raw entries is [`Change::DockEdited`].
+//! A folder holds no raw entries of its own: an entry in it that decode does not model locks
+//! its page, or makes the layout view-only in the dock, and is in that page's or the dock's raw
+//! entries. Raw
 //! content compares with [`RawDict::unchanged`](crate::raw::RawDict): key order and value types
 //! count. Not compared by `diff`: the field the phone rewrites on its own (`iconModDate`, at any
 //! depth, see [`volatile`](crate::raw::volatile)), and the order of
@@ -42,7 +45,7 @@ use crate::item::{FolderName, Icon, IconKind, Tile, WidgetBody};
 pub use describe::{Names, UNTRUSTED_NOTICE};
 pub use diff::diff;
 pub(crate) use replay::refused;
-pub use replay::{Conflict, ConflictReason, Lost, Part, Replayed, replay};
+pub use replay::{Conflict, ConflictReason, Lost, Part, ReplayRefused, Replayed, replay};
 
 /// What an item is. A widget and an app may share a display id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -143,6 +146,11 @@ pub enum Change {
     FolderEdited { key: FolderKey, at: Place },
     /// The folder is gone. Its icons are in `Moved` changes.
     FolderDissolved { key: FolderKey, from: Place },
+    /// The dock holds other raw entries where decode does not fully model it (an item no dock
+    /// type holds, such as a nested list). Raw entries compare as items do: key order and value
+    /// types count, `iconModDate` does not. Such a layout is view-only, so no edit op makes
+    /// one: it comes from a read.
+    DockEdited,
     /// The page count changed. A summary for people. See `PageAdded`.
     PageCount { from: usize, to: usize },
     /// A page that `before` has no page for. `index` is its position among the pages of `after`.
@@ -166,8 +174,8 @@ pub enum Change {
     },
 }
 
-/// The changes between two layouts, in reading order: the page count and new pages, then the
-/// dock, the pages in order and their folders, then renames and pins. The order is stable: the
+/// The changes between two layouts, in reading order: the page count, the dock's raw entries
+/// and new pages, then the dock, the pages in order and their folders, then renames and pins. The order is stable: the
 /// same two layouts always give the same list. Only [`diff`] makes one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangeSet {

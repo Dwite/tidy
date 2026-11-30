@@ -334,6 +334,7 @@ impl Change {
             Change::PageCount { from, to } => {
                 format!("Change the page count from {from} to {to}")
             }
+            Change::DockEdited => "Change data tidy does not show in the dock".to_owned(),
             Change::PageAdded { index, .. } => format!("Add page {}", index + 1),
             Change::PageEdited { index, .. } => {
                 format!("Change data tidy does not show on page {}", index + 1)
@@ -396,7 +397,7 @@ impl ConflictReason {
             ConflictReason::Unmergeable => {
                 "the edits do not merge safely with the phone, so none was kept".to_owned()
             }
-            ConflictReason::BaseRefused(_) => "the layout is view-only".to_owned(),
+            ConflictReason::Refused(_) => "the layout is view-only".to_owned(),
         }
     }
 }

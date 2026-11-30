@@ -35,8 +35,8 @@ mod transform;
 
 pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};
 pub use change::{
-    Change, ChangeSet, Conflict, ConflictReason, ItemKind, Lost, Names, Part, Replayed, diff,
-    replay,
+    Change, ChangeSet, Conflict, ConflictReason, ItemKind, Lost, Names, Part, ReplayRefused,
+    Replayed, diff, replay,
 };
 pub use compare::{
     AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, TargetHeld, Tolerance, Unproven,

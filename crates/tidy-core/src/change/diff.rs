@@ -434,10 +434,13 @@ fn renames(a: &Index, b: &Index, out: &mut Vec<Change>) {
     }
 }
 
-/// The page count, new pages, and pages whose lock or unmodeled raw entries changed
-/// ([`Page::same_untiled`](crate::layout::Page), as `replay` sees them). `shared` pages are the
-/// same `Arc` on both sides.
+/// The dock and the pages whose unmodeled raw entries or lock changed, as `replay` sees them
+/// ([`Layout::same_untiled_dock`], [`Page::same_untiled`](crate::layout::Page)), the page
+/// count, and new pages. `shared` pages are the same `Arc` on both sides.
 fn page_changes(before: &Layout, after: &Layout, shared: &HashSet<PageKey>, out: &mut Vec<Change>) {
+    if !before.same_untiled_dock(after) {
+        out.push(Change::DockEdited);
+    }
     if before.pages().len() != after.pages().len() {
         out.push(Change::PageCount {
             from: before.pages().len(),
@@ -522,8 +525,8 @@ fn container_rank(
     }
 }
 
-/// Group, container, position. Groups: page count, new and edited pages, placed changes,
-/// renames, pins.
+/// Group, container, position. Groups: page count, the edited dock and new and edited pages,
+/// placed changes, renames, pins.
 fn sort_key(
     c: &Change,
     pos_before: &HashMap<PageKey, usize>,
@@ -535,8 +538,9 @@ fn sort_key(
     };
     match c {
         Change::PageCount { .. } => (0, 0, 0, 0, 0, 0),
-        Change::PageAdded { index, .. } => (1, 0, 0, 0, *index, 0),
-        Change::PageEdited { index, .. } => (1, 0, 0, 0, *index, 1),
+        Change::DockEdited => (1, 0, 0, 0, 0, 0),
+        Change::PageAdded { index, .. } => (1, 1, 0, 0, *index, 0),
+        Change::PageEdited { index, .. } => (1, 1, 0, 0, *index, 1),
         Change::Moved { to: p, .. }
         | Change::ToLibrary { from: p, .. }
         | Change::FromLibrary { to: p, .. }
