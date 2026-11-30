@@ -13,8 +13,13 @@ use plist::{Dictionary, Value};
 
 /// Bounds on one reply (G2).
 ///
-/// The 4-byte frame length cap belongs to the device crate. `max_bytes` here is a second guard
-/// for callers that hold bytes from somewhere else (a backup file, a fixture, a fuzzer).
+/// The 4-byte frame length cap belongs to the device crate, which enforces it before any
+/// decode. That cap bounds the total input size. `max_bytes` here is a second guard for callers
+/// that hold bytes from somewhere else (a backup file, a fixture, a fuzzer).
+///
+/// `max_depth` and `max_nodes` bound the value we build. They do not bound memory that the
+/// `plist` binary reader allocates for its own offset table before it emits the first event.
+/// That allocation is bounded only by the input size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeLimits {
     /// Largest accepted input, in bytes.
@@ -53,11 +58,18 @@ pub enum RawError {
 
 /// One reply: the bytes as the phone sent them, and their parse.
 ///
-/// Backups store `bytes`, never a re-encode of `value` (P33).
-#[derive(Clone, Debug, PartialEq)]
+/// Backups store `bytes`, never a re-encode of `value` (P33). Two replies are equal when their
+/// bytes are equal.
+#[derive(Clone, Debug)]
 pub struct RawReply {
     bytes: Bytes,
     value: Value,
+}
+
+impl PartialEq for RawReply {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
 }
 
 impl RawReply {
@@ -181,8 +193,19 @@ fn build_value(bytes: &[u8], limits: &DecodeLimits) -> Result<Value, RawError> {
 /// `plist::Dictionary` is backed by an `IndexMap`, so it keeps insertion order. Never call
 /// `Dictionary::remove` on a copy: it is `swap_remove` and moves the last key into the gap.
 /// Build a filtered copy instead (see `without_keys`).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// `==` is [`RawDict::same_repr`], not `plist` equality. Every model type that holds a
+/// `RawDict` derives its `==` from this, and decode reuses a previous read's `Arc` only when
+/// the new read is `==` to it. So `==` must be false whenever the write path would send
+/// different bytes.
+#[derive(Clone, Debug)]
 pub struct RawDict(Arc<Dictionary>);
+
+impl PartialEq for RawDict {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_repr(other)
+    }
+}
 
 impl RawDict {
     pub fn new(d: Dictionary) -> Self {
@@ -220,6 +243,66 @@ impl RawDict {
         }
         Self::new(out)
     }
+
+    /// Same representation: the write path would send the same plist for both.
+    ///
+    /// Stricter than `plist` equality, which ignores dictionary key order and compares reals
+    /// with `f64` `==`. Here dictionaries match only with the same keys in the same order, and
+    /// reals match by bit pattern: `0.0` and `-0.0` differ, a NaN matches the same NaN.
+    /// Integers match by value, so `-1` and `u64::MAX` differ. Dates, data, strings, booleans and
+    /// UIDs match exactly. Arrays match element by element, in order.
+    pub fn same_repr(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || same_repr_dict(&self.0, &other.0)
+    }
+}
+
+/// Iterative, so a deep value cannot overflow the stack. See [`RawDict::same_repr`].
+fn same_repr_dict(a: &Dictionary, b: &Dictionary) -> bool {
+    let mut work: Vec<(&Value, &Value)> = Vec::new();
+    if !push_dict_pairs(a, b, &mut work) {
+        return false;
+    }
+    while let Some(pair) = work.pop() {
+        let same = match pair {
+            (Value::Dictionary(x), Value::Dictionary(y)) => push_dict_pairs(x, y, &mut work),
+            (Value::Array(x), Value::Array(y)) => {
+                work.extend(x.iter().zip(y));
+                x.len() == y.len()
+            }
+            (Value::Real(x), Value::Real(y)) => x.to_bits() == y.to_bits(),
+            // `plist::Integer` holds an `i128`, so this is exact value equality.
+            (Value::Integer(x), Value::Integer(y)) => x == y,
+            (Value::Boolean(x), Value::Boolean(y)) => x == y,
+            (Value::Data(x), Value::Data(y)) => x == y,
+            (Value::Date(x), Value::Date(y)) => x == y,
+            (Value::String(x), Value::String(y)) => x == y,
+            (Value::Uid(x), Value::Uid(y)) => x == y,
+            // Different variants, or a variant `RawReply::parse` never builds.
+            (x, y) => x == y,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compare lengths and keys in order, and queue the value pairs.
+fn push_dict_pairs<'a>(
+    a: &'a Dictionary,
+    b: &'a Dictionary,
+    work: &mut Vec<(&'a Value, &'a Value)>,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+        if ka != kb {
+            return false;
+        }
+        work.push((va, vb));
+    }
+    true
 }
 
 impl RawDict {
@@ -402,6 +485,126 @@ mod tests {
     fn garbage_is_an_error_not_a_panic() {
         assert!(RawReply::parse(Bytes::from_static(b"\x00\x01not a plist")).is_err());
         assert!(RawReply::parse(Bytes::new()).is_err());
+    }
+
+    fn dict(pairs: &[(&str, Value)]) -> Dictionary {
+        let mut d = Dictionary::new();
+        for (k, v) in pairs {
+            d.insert((*k).to_string(), v.clone());
+        }
+        d
+    }
+
+    fn raw(pairs: &[(&str, Value)]) -> RawDict {
+        RawDict::new(dict(pairs))
+    }
+
+    #[test]
+    fn same_repr_sees_top_level_key_order() {
+        let a = raw(&[("a", Value::Boolean(true)), ("b", Value::Boolean(true))]);
+        let b = raw(&[("b", Value::Boolean(true)), ("a", Value::Boolean(true))]);
+        assert_eq!(
+            a.as_dictionary(),
+            b.as_dictionary(),
+            "plist equality ignores order"
+        );
+        assert!(!a.same_repr(&b));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn same_repr_sees_nested_key_order() {
+        let inner = |swap: bool| {
+            let mut kv = vec![("x", Value::from(1)), ("y", Value::from(2))];
+            if swap {
+                kv.reverse();
+            }
+            Value::Array(vec![Value::Dictionary(dict(&kv))])
+        };
+        let a = raw(&[("elements", inner(false))]);
+        let b = raw(&[("elements", inner(true))]);
+        assert!(!a.same_repr(&b));
+    }
+
+    #[test]
+    fn same_repr_sees_zero_sign() {
+        let a = raw(&[("r", Value::Real(0.0))]);
+        let b = raw(&[("r", Value::Real(-0.0))]);
+        assert_eq!(
+            a.as_dictionary(),
+            b.as_dictionary(),
+            "f64 == ignores the sign"
+        );
+        assert!(!a.same_repr(&b));
+    }
+
+    #[test]
+    fn same_repr_sees_integer_signedness() {
+        let a = raw(&[("i", Value::from(-1i64))]);
+        let b = raw(&[("i", Value::from(u64::MAX))]);
+        assert!(!a.same_repr(&b));
+        assert!(!a.same_repr(&raw(&[("i", Value::Real(-1.0))])));
+    }
+
+    #[test]
+    fn same_repr_matches_nan_with_itself() {
+        let a = raw(&[("r", Value::Real(f64::NAN))]);
+        let b = raw(&[("r", Value::Real(f64::NAN))]);
+        assert_ne!(
+            a.as_dictionary(),
+            b.as_dictionary(),
+            "f64 == says NaN != NaN"
+        );
+        assert!(a.same_repr(&b));
+        assert!(a.same_repr(&a));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn same_repr_matches_identical_and_rejects_changed_values() {
+        let full = || {
+            raw(&[
+                ("s", Value::String("x".into())),
+                ("d", Value::Data(vec![1, 2])),
+                ("b", Value::Boolean(false)),
+                ("a", Value::Array(vec![Value::from(1), Value::from(2)])),
+            ])
+        };
+        assert!(full().same_repr(&full()));
+        let arr = raw(&[("a", Value::Array(vec![Value::from(2), Value::from(1)]))]);
+        let arr2 = raw(&[("a", Value::Array(vec![Value::from(1), Value::from(2)]))]);
+        assert!(!arr.same_repr(&arr2), "array order matters");
+        let short = raw(&[("a", Value::Array(vec![Value::from(1)]))]);
+        assert!(!short.same_repr(&arr2), "array length matters");
+        let data = raw(&[("s", Value::Data(b"x".to_vec()))]);
+        let string = raw(&[("s", Value::String("x".into()))]);
+        assert!(!data.same_repr(&string), "data and string differ");
+    }
+
+    #[test]
+    fn same_repr_survives_deep_values() {
+        let deep = || {
+            let mut v = Value::Boolean(true);
+            for _ in 0..100_000 {
+                v = Value::Array(vec![v]);
+            }
+            let mut d = Dictionary::new();
+            d.insert("deep".to_string(), v);
+            RawDict::new(d)
+        };
+        let (a, b) = (deep(), deep());
+        assert!(a.same_repr(&b));
+        // Clone and drop recurse, so leak both instead.
+        std::mem::forget(a);
+        std::mem::forget(b);
+    }
+
+    #[test]
+    fn replies_compare_by_bytes() {
+        let a = RawReply::parse(xml("<dict><key>r</key><real>0.0</real></dict>")).unwrap();
+        let b = RawReply::parse(xml("<dict><key>r</key><real>-0.0</real></dict>")).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a, RawReply::parse(a.bytes().clone()).unwrap());
     }
 
     #[test]
