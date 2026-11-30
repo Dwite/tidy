@@ -29,14 +29,14 @@ use std::sync::Arc;
 use bytes::Bytes;
 use plist::{Dictionary, Value};
 
-use crate::decode::{DecodeNote, decode_value};
+use crate::decode::{DecodeNote, Prev, decode_value};
 use crate::id::{Cell, DisplayId, ItemId, KeyAlloc};
 use crate::inventory::{InstalledApp, Inventory};
 use crate::item::{DockTile, Folder, Icon, Tile, raw_footing};
 use crate::layout::{Grid, Layout, Page, Pins, ReadOnly};
 use crate::payload::{KeepRule, PageUuid, SelfCheckError, wire_icon, wire_widget};
 use crate::place::{Footing, place_page, placement_provable};
-use crate::raw::{RawDict, RawReply, same_repr_value};
+use crate::raw::{RawDict, RawMessage, same_repr_value};
 use crate::validate::{Validated, phone_cells};
 use crate::wire::{DatePrecision, StateForm, WriteLimits};
 
@@ -64,7 +64,9 @@ pub(crate) fn check(
     if usize::try_from(u32::from_be_bytes(*head)) != Ok(framed.len() - 4) {
         return Err(Fail::Frame);
     }
-    let reply = RawReply::parse_with(framed.slice(4..), &limits.decode_limits())
+    // A request is XML or binary: the strict message parse reads both, and refuses any XML a
+    // reader could take two ways (CDATA, comments, loose dates; see `RawMessage`).
+    let reply = RawMessage::parse_with(framed.slice(4..), &limits.decode_limits())
         .map_err(|_| Fail::Unparseable)?;
     let Value::Dictionary(request) = reply.value() else {
         return Err(Fail::Frame);
@@ -230,7 +232,7 @@ fn decode(wire: &Wire<'_>, v: &Validated) -> Result<Layout, Fail> {
     let (layout, notes) = decode_value(
         wire.state,
         Arc::new(v.grid().clone()),
-        None,
+        Prev::None,
         &mut KeyAlloc::new(),
     )
     .map_err(|_| Fail::Unparseable)?;
@@ -914,8 +916,8 @@ mod tests {
     use crate::device::RawInventory;
     use crate::inventory::{HelperList, decode_inventory};
 
-    fn doc(body: &str) -> RawReply {
-        RawReply::parse(Bytes::from(format!(
+    fn doc(body: &str) -> crate::raw::RawMessage {
+        crate::raw::RawMessage::parse(Bytes::from(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
         )))
         .unwrap()

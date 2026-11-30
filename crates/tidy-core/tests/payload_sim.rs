@@ -1231,7 +1231,7 @@ fn raw_pages(r: &tidy_core::RawReply) -> Vec<Vec<Value>> {
 /// The inventory of the sim, or `None` when core refuses it (an unknown `ApplicationType`).
 fn try_inventory(dev: &SimDevice) -> Option<tidy_core::Inventory> {
     let bytes = dev.lookup(&tidy_sim::LookupOptions::for_write());
-    let raw = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).ok()?;
+    let raw = tidy_core::RawMessage::parse(bytes::Bytes::from(bytes)).ok()?;
     let raw = tidy_core::RawInventory::new(raw.clone(), &raw).ok()?;
     tidy_core::decode_inventory(&raw, &tidy_core::HelperList::default()).ok()
 }

@@ -21,10 +21,16 @@ use tidy_sim::{Quirks, SetNote, SetOutcome, SimDevice};
 // ---- fixtures ---------------------------------------------------------------------------------
 
 fn xml(body: &str) -> RawReply {
-    RawReply::parse(Bytes::from(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
-    )))
-    .unwrap()
+    sim_kit::xml_reply(&doc(body))
+}
+
+fn doc(body: &str) -> String {
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>")
+}
+
+/// An inventory message from XML: `RawInventory` takes a protocol message, XML or binary.
+fn xml_message(body: &str) -> tidy_core::RawMessage {
+    sim_kit::xml_message(&doc(body))
 }
 
 fn read_of(reply: RawReply) -> Read {
@@ -61,7 +67,7 @@ fn inventory_of(entries: &[Entry<'_>]) -> Inventory {
             },
         );
     }
-    let raw = xml(&format!(
+    let raw = xml_message(&format!(
         "<dict><key>Status</key><string>Complete</string>\
          <key>LookupResult</key><dict>{body}</dict></dict>"
     ));
@@ -553,35 +559,52 @@ fn dated(element: &str) -> Bytes {
 }
 
 /// Finding 6: `<date a="/>">` ended the hand scanner's tag at the quoted `/>`, so it skipped
-/// the date, and `plist` panicked on a date past year 9999 in UTC. A typed error now, with
-/// attributes, comments, CDATA and processing instructions around it.
+/// the date, and `plist` panicked on a date past year 9999 in UTC. A reply is binary only now,
+/// and an XML message passes the strict grammar first: an attribute, comment, CDATA section or
+/// processing instruction is refused before `plist` reads a date, and a bare late date is
+/// `DateOutOfRange`. None panics.
 #[test]
 fn r3_f6_a_date_behind_an_attribute_is_checked() {
     let late = "9999-12-31T23:30:00-01:00";
-    for element in [
-        format!("<date a=\"/>\">{late}</date>"),
-        format!("<date a='/>'>{late}</date>"),
-        format!("<!-- <date> --><date>{late}</date>"),
-        format!("<![CDATA[ <date/> ]]><date>{late}</date>"),
-        format!("<?x <date/> ?><date>{late}</date>"),
+    for (element, want) in [
+        (
+            format!("<date a=\"/>\">{late}</date>"),
+            RawError::XmlForm("an attribute"),
+        ),
+        (
+            format!("<date a='/>'>{late}</date>"),
+            RawError::XmlForm("an attribute"),
+        ),
+        (
+            format!("<!-- <date> --><date>{late}</date>"),
+            RawError::XmlForm("a comment"),
+        ),
+        (
+            format!("<![CDATA[ <date/> ]]><date>{late}</date>"),
+            RawError::XmlCdata,
+        ),
+        (
+            format!("<?x <date/> ?><date>{late}</date>"),
+            RawError::XmlForm("a processing instruction"),
+        ),
+        (format!("<date>{late}</date>"), RawError::DateOutOfRange),
+        (
+            "<date><![CDATA[2026-09-01T10:00:01Z]]></date>".to_owned(),
+            RawError::XmlCdata,
+        ),
+        (
+            "<date><!-- x -->2026-09-01T10:00:01Z</date>".to_owned(),
+            RawError::XmlForm("a comment"),
+        ),
     ] {
+        assert_eq!(RawReply::parse(dated(&element)), Err(RawError::NotBinary));
         assert_eq!(
-            RawReply::parse(dated(&element)),
-            Err(RawError::DateOutOfRange),
+            tidy_core::RawMessage::parse(dated(&element)).unwrap_err(),
+            want,
             "{element}"
         );
     }
-    // Text tidy cannot read inside a date is refused, not passed on.
-    for element in [
-        "<date><![CDATA[2026-09-01T10:00:01Z]]></date>",
-        "<date><!-- x -->2026-09-01T10:00:01Z</date>",
-    ] {
-        assert!(
-            matches!(RawReply::parse(dated(element)), Err(RawError::Plist(_))),
-            "{element}"
-        );
-    }
-    assert!(RawReply::parse(dated("<date a=\"/>\">2026-09-01T10:00:01Z</date>")).is_ok());
+    assert!(tidy_core::RawMessage::parse(dated("<date>2026-09-01T10:00:01Z</date>")).is_ok());
 }
 
 // ---- 8: one table, redacted Debug -------------------------------------------------------------
@@ -592,7 +615,7 @@ fn r3_f6_a_date_behind_an_attribute_is_checked() {
 fn r3_f8_application_types_come_from_one_table() {
     for name in ["User", "System", "Internal", "Hidden", "Usr", "user", ""] {
         let parsed = tidy_core::AppType::parse(name);
-        let raw = xml(&format!(
+        let raw = xml_message(&format!(
             "<dict><key>Status</key><string>Complete</string><key>LookupResult</key><dict>\
              <key>x.one</key><dict><key>CFBundleIdentifier</key><string>x.one</string>\
              <key>ApplicationType</key><string>User</string></dict>\

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use plist::{Dictionary, Value};
-use tidy_core::{DecodeLimits, DeviceError, RawReply, Udid};
+use tidy_core::{DecodeLimits, DeviceError, RawMessage, Udid};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::scrub::detail;
@@ -160,7 +160,7 @@ pub(crate) async fn exchange<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     }
     let mut body = vec![0u8; len as usize];
     socket.read_exact(&mut body).await.map_err(io)?;
-    let reply = RawReply::parse_with(Bytes::from(body), &LIMITS)
+    let reply = RawMessage::parse_with(Bytes::from(body), &LIMITS)
         .map_err(|_| DeviceError::Protocol("usbmuxd reply is not a usable plist"))?;
     match reply.value() {
         Value::Dictionary(d) => Ok(d.clone()),

@@ -25,10 +25,10 @@ sha2 = "0.11"
 # `stream` (event reader) is gated behind the unstable feature in plist 1.10.5. tidy-core needs it to
 # cap nesting depth and node count while parsing. The exact pin keeps the unstable API from moving.
 plist = { version = "=1.10.5", default-features = false, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
-# The XML tokenizer plist 1.10.5 reads with. tidy-core's date pre-check tokenizes XML with the same
-# crate, version and settings, so it sees every `<date>` element plist will parse. Keep it equal to
-# plist's own `quick-xml` requirement when the plist pin moves.
-quick-xml = "=0.42.0"
+# The XML tokenizer `plist` 1.10.5 reads with, at the same exact version: tidy-core checks an XML
+# message's events against an allowlist before `plist` reads them, so both see one tokenization.
+# Keep it equal to plist's own `quick-xml` requirement when the plist pin moves.
+quick-xml = { version = "=0.42.0", default-features = false }
 
 # Rune's own `[patch.crates-io]` table at the same rev. Cargo does not inherit patches from a
 # dependency, and every line must name the same URL and rev as the `rune` dependency above.

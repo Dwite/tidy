@@ -10,7 +10,7 @@
 //! key (two `LookupResult`s in one message, say) fails the core parse before this code sees the message.
 
 use plist::Value;
-use tidy_core::{AppType, BundleId, DeviceError, InventoryFault, RawInventory, RawReply};
+use tidy_core::{AppType, BundleId, DeviceError, InventoryFault, RawInventory, RawMessage};
 
 use crate::session::Replies;
 
@@ -21,13 +21,14 @@ const MAX_MESSAGES: usize = 16;
 /// `DeviceSaid` before it pushes a message (G4).
 #[derive(Default)]
 pub(crate) struct Lookup {
-    result: Option<RawReply>,
+    result: Option<RawMessage>,
 }
 
 impl Replies for Lookup {
+    type Msg = RawMessage;
     type Out = RawInventory;
 
-    fn push(&mut self, reply: RawReply) -> Result<Option<RawInventory>, DeviceError> {
+    fn push(&mut self, reply: RawMessage) -> Result<Option<RawInventory>, DeviceError> {
         let Value::Dictionary(root) = reply.value() else {
             return Err(DeviceError::Protocol("inventory reply is not a dictionary"));
         };
@@ -107,11 +108,11 @@ mod tests {
 
     use super::*;
 
-    fn reply(xml_body: &str) -> RawReply {
+    fn reply(xml_body: &str) -> RawMessage {
         let doc = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{xml_body}</plist>"
         );
-        RawReply::parse(Bytes::from(doc)).unwrap()
+        RawMessage::parse(Bytes::from(doc)).unwrap()
     }
 
     fn app(id: &str, kind: &str) -> String {
@@ -121,7 +122,7 @@ mod tests {
         )
     }
 
-    fn lookup(status: &str, apps: &str) -> RawReply {
+    fn lookup(status: &str, apps: &str) -> RawMessage {
         let status = if status.is_empty() {
             String::new()
         } else {
@@ -132,12 +133,12 @@ mod tests {
         ))
     }
 
-    fn complete() -> RawReply {
+    fn complete() -> RawMessage {
         reply("<dict><key>Status</key><string>Complete</string></dict>")
     }
 
     /// Feeds messages in order, as the session does, and returns the first end.
-    fn run(messages: Vec<RawReply>) -> Result<Option<RawInventory>, DeviceError> {
+    fn run(messages: Vec<RawMessage>) -> Result<Option<RawInventory>, DeviceError> {
         let mut l = Lookup::default();
         for m in messages {
             if let Some(out) = l.push(m)? {

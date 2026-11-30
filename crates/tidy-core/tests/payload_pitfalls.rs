@@ -181,7 +181,7 @@ fn p03_an_inventory_without_placeholders_is_refused() {
     // placeholder on its screen, which that inventory does not list: K4 refuses the write.
     let mut d = dev(&Quirks::ios26_6());
     let src = read(&mut d);
-    let raw = RawReply::parse(Bytes::from(
+    let raw = tidy_core::RawMessage::parse(Bytes::from(
         d.lookup(&tidy_sim::LookupOptions::without_placeholders()),
     ))
     .unwrap();
@@ -717,10 +717,16 @@ fn app_xml(id: &str) -> String {
 }
 
 fn xml_doc(body: &str) -> RawReply {
-    RawReply::parse(Bytes::from(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
-    )))
-    .unwrap()
+    sim_kit::xml_reply(&doc(body))
+}
+
+fn doc(body: &str) -> String {
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>")
+}
+
+/// An inventory message from XML: `RawInventory` takes a protocol message, XML or binary.
+fn xml_doc_message(body: &str) -> tidy_core::RawMessage {
+    sim_kit::xml_message(&doc(body))
 }
 
 /// `[dock, page...]` from item XML.
@@ -744,7 +750,7 @@ fn xml_inventory(ids: &[&str]) -> tidy_core::Inventory {
         );
         out
     });
-    let raw = xml_doc(&format!(
+    let raw = xml_doc_message(&format!(
         "<dict><key>Status</key><string>Complete</string>\
          <key>LookupResult</key><dict>{entries}</dict></dict>"
     ));

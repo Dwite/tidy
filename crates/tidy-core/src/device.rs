@@ -12,7 +12,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::id::BundleId;
-use crate::raw::RawReply;
+use crate::raw::{RawMessage, RawReply};
 
 /// A device UDID. Display and Debug show only the first and last 4 characters (nothing for a short one), so
 /// a log line or a panic message never carries the full value. [`Udid::as_str`] gives the full value.
@@ -93,10 +93,13 @@ pub struct DeviceInfo {
 /// the message whose `Status` is `Complete`. They are one message when the phone sends both
 /// together. A reply that never said `Complete` (a progress message such as
 /// `BrowsingApplications`) cannot become a `RawInventory`, so it cannot feed a write.
+///
+/// A [`RawMessage`], not a [`RawReply`]: the form Installation Proxy replies in was never measured on a
+/// phone, so XML is read too (strict: no CDATA, no loose dates). It is never a layout.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RawInventory(RawReply);
+pub struct RawInventory(RawMessage);
 
-fn root_dict(reply: &RawReply) -> Result<&plist::Dictionary, InventoryFault> {
+fn root_dict(reply: &RawMessage) -> Result<&plist::Dictionary, InventoryFault> {
     reply.value().as_dictionary().ok_or(InventoryFault::Partial(
         "a lookup message is not a dictionary",
     ))
@@ -106,7 +109,7 @@ impl RawInventory {
     /// `result` is the message with `LookupResult`. `complete` is the message with `Status`
     /// `Complete`: the same message, or a later one with no `LookupResult` of its own. A status in
     /// `result` other than `Complete` is fine only when a separate `complete` follows it.
-    pub fn new(result: RawReply, complete: &RawReply) -> Result<Self, InventoryFault> {
+    pub fn new(result: RawMessage, complete: &RawMessage) -> Result<Self, InventoryFault> {
         let root = root_dict(&result)?;
         if !root.contains_key("LookupResult") {
             return Err(InventoryFault::Partial("no LookupResult"));
@@ -123,7 +126,7 @@ impl RawInventory {
     }
 
     /// The message that holds `LookupResult`.
-    pub fn reply(&self) -> &RawReply {
+    pub fn reply(&self) -> &RawMessage {
         &self.0
     }
 

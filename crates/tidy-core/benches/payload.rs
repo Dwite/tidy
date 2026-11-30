@@ -15,8 +15,9 @@ use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
 use synth::{Shape, reply};
 use tidy_core::{
-    Container, Grid, HelperList, ItemId, Layout, PageUuid, Place, RawInventory, RawReply, Session,
-    Source, Udid, Validator, WireFlags, WriteContext, build_payload, decode_inventory, validate,
+    Container, Grid, HelperList, ItemId, Layout, PageUuid, Place, RawInventory, RawMessage,
+    RawReply, Session, Source, Udid, Validator, WireFlags, WriteContext, build_payload,
+    decode_inventory, validate,
 };
 
 const PAGES: usize = 15;
@@ -50,7 +51,7 @@ fn inventory(apps: usize) -> tidy_core::Inventory {
          <key>Status</key><string>Complete</string>\
          <key>LookupResult</key><dict>{entries}</dict></dict></plist>"
     );
-    let raw = RawReply::parse(Bytes::from(doc)).expect("the inventory parses");
+    let raw = RawMessage::parse(Bytes::from(doc)).expect("the inventory parses");
     let raw = RawInventory::new(raw.clone(), &raw).expect("the inventory is complete");
     decode_inventory(&raw, &HelperList::default()).expect("it decodes")
 }

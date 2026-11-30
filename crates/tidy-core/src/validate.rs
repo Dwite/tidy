@@ -1333,7 +1333,7 @@ mod tests {
             body.push_str(&list(p));
         }
         body.push_str("</array>");
-        RawReply::parse(xml(&body)).unwrap()
+        RawReply::parse(crate::raw::xml_body_to_binary(&body)).unwrap()
     }
 
     fn inventory(apps: &[(&str, &str)]) -> Inventory {
@@ -1345,7 +1345,7 @@ mod tests {
             );
             out
         });
-        let raw = RawReply::parse(xml(&format!(
+        let raw = crate::raw::RawMessage::parse(xml(&format!(
             "<dict><key>Status</key><string>Complete</string>\
              <key>LookupResult</key><dict>{entries}</dict></dict>"
         )))

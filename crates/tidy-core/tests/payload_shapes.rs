@@ -129,7 +129,7 @@ fn lookup(extra: &[(&str, &[(&str, bool)])]) -> RawInventory {
         ("LookupResult", Value::Dictionary(apps)),
         ("Status", s("Complete")),
     ]);
-    let raw = RawReply::parse(binary(&root)).unwrap();
+    let raw = tidy_core::RawMessage::parse(binary(&root)).unwrap();
     RawInventory::new(raw.clone(), &raw).unwrap()
 }
 
@@ -216,7 +216,7 @@ fn an_offloaded_icon_missing_from_the_inventory_is_refused() {
     apps.remove("x.off");
     let inv = decode_inventory(
         &{
-            let raw = RawReply::parse(binary(&Value::Dictionary(root))).unwrap();
+            let raw = tidy_core::RawMessage::parse(binary(&Value::Dictionary(root))).unwrap();
             RawInventory::new(raw.clone(), &raw).unwrap()
         },
         &HelperList::default(),

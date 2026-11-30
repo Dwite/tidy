@@ -197,7 +197,7 @@ pub enum FrameError {
 /// What one plist value adds to a request on its own, its children not included: events
 /// (the value, every dictionary key, the end of a container) and expanded bytes (string, key
 /// and data bytes, one per other event). The same counts as the parse in
-/// [`crate::RawReply::parse_with`].
+/// [`crate::RawMessage::parse_with`].
 fn own_cost(v: &Value) -> (usize, usize) {
     match v {
         Value::String(s) => (1, s.len()),
@@ -319,7 +319,7 @@ impl Budget {
 }
 
 /// Walk `state` as the icon state of a request (depth 2) and check it against `limits`, before
-/// anything copies or writes it. Counts match the parse in [`crate::RawReply::parse_with`].
+/// anything copies or writes it. Counts match the parse in [`crate::RawMessage::parse_with`].
 fn check_request(state: &Value, limits: &WriteLimits) -> Result<(), FrameError> {
     Budget::new(limits).charge(state, 2)
 }

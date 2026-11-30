@@ -358,10 +358,10 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::raw::RawReply;
+    use crate::raw::RawMessage;
 
-    fn doc(body: &str) -> RawReply {
-        RawReply::parse(Bytes::from(format!(
+    fn doc(body: &str) -> RawMessage {
+        RawMessage::parse(Bytes::from(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
         )))
         .unwrap()

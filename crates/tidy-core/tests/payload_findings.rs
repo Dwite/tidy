@@ -22,10 +22,16 @@ use tidy_core::{
 // ---- fixtures ---------------------------------------------------------------------------------
 
 fn xml(body: &str) -> RawReply {
-    RawReply::parse(Bytes::from(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
-    )))
-    .unwrap()
+    sim_kit::xml_reply(&doc(body))
+}
+
+fn doc(body: &str) -> String {
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>")
+}
+
+/// An inventory message from XML: `RawInventory` takes a protocol message, XML or binary.
+fn xml_message(body: &str) -> tidy_core::RawMessage {
+    sim_kit::xml_message(&doc(body))
 }
 
 /// An app as a real read shows it: fractional `iconModDate`.
@@ -65,7 +71,7 @@ fn typed_inventory(apps: &[(&str, &str)]) -> Result<Inventory, InventoryError> {
         );
         out
     });
-    let raw = xml(&format!(
+    let raw = xml_message(&format!(
         "<dict><key>Status</key><string>Complete</string>\
          <key>LookupResult</key><dict>{entries}</dict></dict>"
     ));
@@ -464,7 +470,9 @@ proptest! {
             4 => format!("<![CDATA[<date>]]><date>{text}</date>"),
             _ => format!("<?x <date/> ?><date>{text}</date>"),
         };
-        match RawReply::parse(xml_element(&element)) {
+        // A reply is binary only; the XML path is the strict message parse.
+        prop_assert_eq!(RawReply::parse(xml_element(&element)), Err(RawError::NotBinary));
+        match tidy_core::RawMessage::parse(xml_element(&element)) {
             Ok(reply) => {
                 let mut dates = Vec::new();
                 collect_dates(reply.value(), &mut dates);
@@ -476,9 +484,16 @@ proptest! {
                     prop_assert!(ok, "{text}");
                 }
             }
-            // Out of range, or a day the month does not have.
+            // Out of range, a date outside the strict form (a leap second, a day the month
+            // does not have), or a wrapper the strict grammar refuses.
             Err(e) => prop_assert!(
-                e == RawError::DateOutOfRange || matches!(e, RawError::Plist(_)),
+                matches!(
+                    e,
+                    RawError::DateOutOfRange
+                        | RawError::XmlDate
+                        | RawError::XmlCdata
+                        | RawError::XmlForm(_)
+                ),
                 "{text}: {e:?}"
             ),
         }
@@ -791,11 +806,12 @@ fn xml_element(element: &str) -> Bytes {
 /// typed error, as is a binary date at year 10000.
 #[test]
 fn r2_f5_dates_past_the_range_are_typed_errors() {
+    let message = |d: &str| tidy_core::RawMessage::parse(xml_dated(d)).map(|_| ());
     assert_eq!(
-        RawReply::parse(xml_dated("9999-12-31T23:30:00-01:00")),
+        message("9999-12-31T23:30:00-01:00"),
         Err(RawError::DateOutOfRange)
     );
-    assert!(RawReply::parse(xml_dated("9999-12-31T22:30:00-01:00")).is_ok());
+    assert_eq!(message("9999-12-31T22:30:00-01:00"), Ok(()));
     let year_10000 = UNIX_EPOCH + Duration::from_secs(LAST_SECOND + 1);
     assert_eq!(
         RawReply::parse(binary(&dated_state(Date::from(year_10000)))),

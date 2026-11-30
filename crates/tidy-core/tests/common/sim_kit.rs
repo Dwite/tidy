@@ -9,9 +9,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use plist::{Dictionary, Value};
 use tidy_core::{
-    Grid, HelperList, Inventory, Layout, PageUuid, RawInventory, RawReply, Rejection, Session,
-    Source, Udid, Validated, Validator, WireFlags, WirePayload, WriteContext, build_payload,
-    decode_inventory, validate,
+    Grid, HelperList, Inventory, Layout, PageUuid, RawInventory, RawMessage, RawReply, Rejection,
+    Session, Source, Udid, Validated, Validator, WireFlags, WirePayload, WriteContext,
+    build_payload, decode_inventory, validate,
 };
 use tidy_sim::{LookupOptions, SbState, SetNote, SetOutcome, SetResult, SimDevice, Slot};
 
@@ -35,6 +35,25 @@ pub fn widgets_alone(mut state: SbState) -> SbState {
     }
     state.pages = pages;
     state
+}
+
+/// A reply from the XML text of a test fixture. Replies are binary only (`RawReply`), so the
+/// XML's events are written as a binary plist first, key order and repeated keys kept. Never
+/// for device bytes.
+pub fn xml_reply(xml: &str) -> RawReply {
+    use plist::stream::{BinaryWriter, Writer, XmlReader};
+    let mut out = Vec::new();
+    let mut w = BinaryWriter::new(&mut out);
+    for e in XmlReader::new(std::io::Cursor::new(xml.as_bytes())) {
+        w.write(e.expect("test XML reads")).expect("binary write");
+    }
+    drop(w);
+    RawReply::parse(Bytes::from(out)).expect("test plist parses")
+}
+
+/// A protocol message (an inventory) from XML text, through the strict XML check.
+pub fn xml_message(xml: &str) -> RawMessage {
+    RawMessage::parse(Bytes::from(xml.to_owned())).expect("test XML is strict")
 }
 
 pub fn udid() -> Udid {
@@ -67,7 +86,7 @@ pub fn inventory(dev: &SimDevice) -> Inventory {
 
 pub fn inventory_with(dev: &SimDevice, helpers: &HelperList) -> Inventory {
     let bytes = dev.lookup(&LookupOptions::for_write());
-    let raw = RawReply::parse(Bytes::from(bytes)).expect("the sim writes plists");
+    let raw = RawMessage::parse(Bytes::from(bytes)).expect("the sim writes plists");
     let raw = RawInventory::new(raw.clone(), &raw).expect("the sim inventory is complete");
     decode_inventory(&raw, helpers).expect("the sim inventory decodes")
 }

@@ -765,12 +765,7 @@ mod tests {
         use crate::validate::{Source, WriteContext, validate};
         use crate::wire::WireFlags;
 
-        let doc = |body: &str| {
-            RawReply::parse(Bytes::from(format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
-            )))
-            .unwrap()
-        };
+        let doc = |body: &str| RawReply::parse(crate::raw::xml_body_to_binary(body)).unwrap();
         let good = doc(
             "<array><array/><array><dict><key>bundleIdentifier</key><string>x.a</string>\
             <key>displayIdentifier</key><string>x.a</string></dict></array></array>",
@@ -785,10 +780,14 @@ mod tests {
         let view_only = Session::read(&unknown, grid).unwrap().0.base().clone();
         assert!(view_only.read_only().is_some());
 
-        let lookup = doc("<dict><key>Status</key><string>Complete</string>\
+        let lookup = crate::raw::RawMessage::parse(Bytes::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">\
+            <dict><key>Status</key><string>Complete</string>\
             <key>LookupResult</key><dict><key>x.a</key><dict>\
             <key>CFBundleIdentifier</key><string>x.a</string>\
-            <key>ApplicationType</key><string>User</string></dict></dict></dict>");
+            <key>ApplicationType</key><string>User</string></dict></dict></dict></plist>",
+        ))
+        .unwrap();
         let inv = decode_inventory(
             &RawInventory::new(lookup.clone(), &lookup).unwrap(),
             &HelperList::default(),
@@ -831,10 +830,7 @@ mod tests {
         use crate::wire::{StateForm, WireFlags};
 
         fn doc(body: &str) -> RawReply {
-            RawReply::parse(Bytes::from(format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{body}</plist>"
-            )))
-            .unwrap()
+            RawReply::parse(crate::raw::xml_body_to_binary(body)).unwrap()
         }
 
         fn app(id: &str) -> String {
@@ -853,10 +849,12 @@ mod tests {
                      <key>ApplicationType</key><string>User</string></dict>"
                 );
             }
-            let raw = doc(&format!(
-                "<dict><key>Status</key><string>Complete</string>\
-                 <key>LookupResult</key><dict>{entries}</dict></dict>"
-            ));
+            let raw = crate::raw::RawMessage::parse(Bytes::from(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">\
+                 <dict><key>Status</key><string>Complete</string>\
+                 <key>LookupResult</key><dict>{entries}</dict></dict></plist>"
+            )))
+            .unwrap();
             decode_inventory(
                 &RawInventory::new(raw.clone(), &raw).unwrap(),
                 &HelperList::default(),
