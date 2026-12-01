@@ -21,9 +21,9 @@ use sim_kit::{
     widgets_alone, with_validator,
 };
 use tidy_core::{
-    Cell, Container, DockTile, Folder, Icon, IconKind, ItemId, Layout, Place, PlistFormat,
-    ReadbackPolicy, Session, StateForm, Tile, Tolerance, Validator, Verdict, Violation, WidgetBody,
-    WireFlags, WriteFacts, build_payload, place_page,
+    Cell, Container, DockTile, Folder, FolderKey, Icon, IconKind, ItemId, Layout, Place,
+    PlistFormat, ReadbackPolicy, Session, StateForm, Tile, Tolerance, Validator, Verdict,
+    Violation, WidgetBody, WireFlags, WriteFacts, build_payload, place_page,
 };
 use tidy_sim::fixture::synth;
 use tidy_sim::{Quirks, SetNote, SimDevice};
@@ -184,7 +184,7 @@ fn folder_dict(f: &Folder, side: Side) -> Dictionary {
     let mut d = f.rest().as_dictionary().clone();
     d.insert("listType".to_owned(), Value::from("folder"));
     if let tidy_core::FolderName::Custom(name) = f.name() {
-        d.insert("displayName".to_owned(), Value::from(name.to_string()));
+        d.insert("displayName".to_owned(), Value::from(name.as_str()));
     }
     let pages = f
         .pages()
@@ -210,7 +210,10 @@ fn sent_widget(w: &tidy_core::Widget) -> Dictionary {
     } = w.body()
         && !d.contains_key(rewrites::UNIQUE)
     {
-        d.insert(rewrites::UNIQUE.to_owned(), Value::String(s.to_string()));
+        d.insert(
+            rewrites::UNIQUE.to_owned(),
+            Value::String(s.as_str().to_owned()),
+        );
     }
     d
 }
@@ -337,7 +340,7 @@ fn expect(
             locked(i, e)?;
         }
         lists.push(page_entries(&grid, e, side).map_err(|m| format!("page {i}: {m}"))?);
-        pages.push(match kept_cells(e, quirks, before) {
+        pages.push(match kept_cells(e, profile, before) {
             Some(old) => Cells {
                 at: sorted(old.slots.iter().map(|s| (sim_key(&s.icon), s.cell))),
                 pins: old.pins.clone(),
@@ -492,20 +495,32 @@ fn draft_pins(e: &tidy_core::Page) -> BTreeMap<String, u8> {
 /// in the `selfcheck` module docs (PR 11 rounds 5 and 7, finding 1), word for word: "on a
 /// profile that keeps gaps, a page sent without pins whose icons and order equal an old page
 /// keeps that page's old cells (pinned or not); the three iOS profiles compact it". `tidy-sim`
-/// `apply.rs` `build_page` decides it the same way: no pins sent, `gaps_close_without_pins`
-/// off, and the first page before the write with the same icon keys in the same order. The
+/// `apply.rs` `build_page` decides it the same way: no pins sent, a profile that keeps gaps
+/// (`ideal`, named here, not read from the sim's flag, so the oracle stays apart from the sim),
+/// and the first page before the write with the same icon keys in the same order. The
 /// page then holds exactly that old page's cells; every other page is checked against
 /// `place_page`. An edited page matches no old page and packs, as on the iOS profiles.
 fn kept_cells<'a>(
     e: &tidy_core::Page,
-    quirks: &Quirks,
+    profile: &str,
     before: &'a [tidy_sim::Page],
 ) -> Option<&'a tidy_sim::Page> {
-    if !e.pins().is_empty() || quirks.gaps_close_without_pins {
+    if !e.pins().is_empty() || !keeps_gaps(profile) {
         return None;
     }
     let keys: Vec<tidy_sim::IconKey> = e.tiles().iter().map(icon_key).collect();
     before.iter().find(|p| p.keys() == keys)
+}
+
+/// Whether the phone of `profile` keeps the gaps of a page sent without pins (`ideal`) or
+/// compacts it (the three iOS profiles). By name, never by the sim's flag. A name not listed
+/// panics: a new profile needs its rule here before any oracle runs on it.
+fn keeps_gaps(profile: &str) -> bool {
+    match profile {
+        "ideal" => true,
+        "ios26_6" | "ios27_0" | "ios27_2" => false,
+        other => panic!("keeps_gaps: no rule for profile {other:?}; add one"),
+    }
 }
 
 /// The key `tidy-sim` matches a page's icons by (`IconKey`): an item's wire id, or a folder's
@@ -514,7 +529,7 @@ fn icon_key(t: &Tile) -> tidy_sim::IconKey {
     match t {
         Tile::Folder(f) => {
             let name = match f.name() {
-                tidy_core::FolderName::Custom(n) => n.to_string(),
+                tidy_core::FolderName::Custom(n) => n.as_str().to_owned(),
                 tidy_core::FolderName::Default { .. } => String::new(),
             };
             let members: Vec<String> = f
@@ -886,6 +901,7 @@ proptest! {
         let src = read(&mut dev);
         let inv = inventory(&dev);
         let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()), &tidy_core::Looks::new()).unwrap().0;
+        let source_layout = session.layout().clone();
         let flags = WireFlags::default();
         with_validator(&src, &inv, flags, |v| edit(&mut session, Some(v), &inv, ALL, &steps));
         let built = payload(&src, &inv, session.layout(), flags);
@@ -894,6 +910,22 @@ proptest! {
         }
         prop_assert!(built.is_ok(), "{:?}", built.err());
         let built = built.unwrap();
+
+        // A folder the edits kept has the unknown keys the phone sent. The draft is judged against
+        // the read, not against itself: a rename that emptied `rest` would still match its own
+        // payload. Folders match by their session key. A folder an edit made has a new one.
+        let source_folders = folder_map(&source_layout);
+        for (key, now) in folder_map(session.layout()) {
+            if let Some(old) = source_folders.get(&key) {
+                prop_assert!(
+                    now.rest().same_repr(old.rest()),
+                    "folder {} changed its unknown keys: {:?}, want {:?}",
+                    key.get(),
+                    now.rest(),
+                    old.rest()
+                );
+            }
+        }
 
         // Every leaf dictionary of the source, by id, with whole-second dates.
         let mut before = src.reply.value().clone();
@@ -1103,6 +1135,23 @@ fn collect(v: &Value, out: &mut HashMap<String, Dictionary>) {
         }
         _ => {}
     }
+}
+
+/// Every folder of a layout by its session key, the dock's and the pages'.
+fn folder_map(l: &Layout) -> HashMap<FolderKey, &Folder> {
+    let dock = l.dock().iter().filter_map(|t| match t {
+        DockTile::Folder(f) => Some(f),
+        DockTile::Icon(_) => None,
+    });
+    let pages = l
+        .pages()
+        .iter()
+        .flat_map(|p| p.tiles())
+        .filter_map(|t| match t {
+            Tile::Folder(f) => Some(f),
+            _ => None,
+        });
+    dock.chain(pages).map(|f| (f.key(), f)).collect()
 }
 
 /// The leaf dictionaries of a layout by display id, with whole-second dates and without
@@ -1882,15 +1931,21 @@ fn refuse_or_land(
     let mut reply = back.reply.value().clone();
     let mut sim = dev.state().pages.clone();
     let mut no_room = false;
+    let profile = profile_name(dev.quirks());
     if clip {
         // The one exclusion, P25 (`tidy-sim` `apply.rs`, `stray_web_clips`): after the write the
         // phone put a web clip on a page that neither the source read nor the inventory shows,
-        // a lone widget's page included. No check before the write can see it.
+        // a lone widget's page included. No check before the write can see it. Only a profile
+        // known to do so may: on any other, the clip is a failure, not an exclusion.
+        prop_assert!(
+            places_stray_clips(profile),
+            "P25: profile {profile} put the hidden clip on a page"
+        );
         let verdict = readback(&back, &target, &src, &built, &inv);
         take_out_the_clip(&mut reply, &mut sim, dev.state(), held.as_ref(), &verdict)
             .map_err(TestCaseError::fail)?;
         notes.retain(|n| !is_clip(n));
-    } else if held.is_some() && dev.quirks().stray_webclip_after_write {
+    } else if held.is_some() && places_stray_clips(profile) {
         // The profile places the clip wherever its rule finds room, so none was left.
         let room = first_free_after_last(&sim, dev.state().grid);
         prop_assert!(
@@ -1915,6 +1970,18 @@ fn refuse_or_land(
         no_room,
         ..shapes
     }))
+}
+
+/// Whether the phone of `profile` puts a web clip it does not report on a page after a write
+/// (P25). The one rule for the exclusion and for the no-room check of [`refuse_or_land`]: by the
+/// profile's name, never by the sim's quirk flag, so the oracle stays independent of the sim. A
+/// name not listed panics.
+fn places_stray_clips(profile: &str) -> bool {
+    match profile {
+        "ios27_0" | "ios27_2" => true,
+        "ideal" | "ios26_6" => false,
+        other => panic!("places_stray_clips: no rule for profile {other:?}; add one"),
+    }
 }
 
 /// A locked page went out as read: locked page `i` of the target, `page`, is the source's page,
@@ -2369,6 +2436,20 @@ fn r6_f1_an_edited_page_is_checked_cell_by_cell() {
 /// page goes out without pins and its icons and order equal the old page, so `ideal` (gaps
 /// kept) keeps the old cells `[0, 8]` and the three iOS profiles compact it to `[0, 1]`. The
 /// oracle's [`kept_cells`] covers the page on `ideal` and checks the old cells exactly.
+/// Each profile rule of the oracle names every profile the sim runs, and refuses a name it
+/// does not know instead of taking it for one of them.
+#[test]
+fn profile_rules_cover_every_profile_and_refuse_unknown_names() {
+    for (name, _) in Quirks::profiles() {
+        keeps_gaps(name);
+        places_stray_clips(name);
+    }
+    for rule in [keeps_gaps, places_stray_clips] {
+        let caught = std::panic::catch_unwind(|| rule("ios99_0"));
+        assert!(caught.is_err(), "an unknown profile name passed");
+    }
+}
+
 #[test]
 fn r7_f1_an_unchanged_unpinned_page_keeps_its_gap_on_ideal_only() {
     use tidy_sim::{App, Icon as SimIcon, SbState};
@@ -2405,7 +2486,7 @@ fn r7_f1_an_unchanged_unpinned_page_keeps_its_gap_on_ideal_only() {
         };
         assert_eq!(cells, want, "{name}");
         assert_eq!(
-            kept_cells(&target.pages()[0], dev.quirks(), &before).is_some(),
+            kept_cells(&target.pages()[0], name, &before).is_some(),
             name == "ideal",
             "{name}"
         );

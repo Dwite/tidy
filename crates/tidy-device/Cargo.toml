@@ -10,7 +10,9 @@ description = "tidy device: read-only iPhone access over USB (usbmuxd) through i
 [dependencies]
 tidy-core = { path = "../tidy-core" }
 bytes.workspace = true
-plist.workspace = true
+# `serde` on: the pair record reads into a struct whose field types are idevice's (`pairing.rs`).
+plist = { workspace = true, features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "time"] }
 # Pinned exactly: the API moves between 0.1.x releases (O§1). Only `ring`, for the lockdown TLS session.
@@ -18,9 +20,14 @@ tokio = { workspace = true, features = ["io-util", "net", "time"] }
 # readers allocate whatever a length field says. No service feature is on: every request is tidy's own.
 # `read_only_guard` checks this line.
 idevice = { version = "=0.1.68", default-features = false, features = ["ring"] }
+# PEM to DER for the pair record, which tidy parses itself (`pairing.rs`). Already in the build through
+# rustls.
+rustls-pki-types = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 tidy-sim = { path = "../tidy-sim" }
+# A counting subscriber proves the pair record parse logs nothing. No subscriber crate, no `log`.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 
 [lints]

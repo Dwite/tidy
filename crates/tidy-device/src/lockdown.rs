@@ -24,8 +24,8 @@ const LIMITS: DecodeLimits = DecodeLimits {
 
 const LABEL: &str = "tidy";
 
-/// One lockdown request.
-#[derive(Debug)]
+/// One lockdown request. No `Debug`: `StartSession` holds the host id and the system BUID of the
+/// pair record.
 pub(crate) enum LockdownRequest<'a> {
     /// Starts a TLS session with the host identity from the pair record.
     StartSession {

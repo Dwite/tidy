@@ -31,6 +31,7 @@ mod frame;
 mod inventory;
 mod lockdown;
 mod mux;
+mod pairing;
 #[cfg(unix)]
 pub mod private;
 mod scrub;
@@ -39,7 +40,7 @@ pub mod usb;
 pub mod wire;
 
 #[cfg(unix)]
-pub use backup::{BackupError, BackupStore, read_and_backup};
+pub use backup::{BackupError, BackupPath, BackupStore, read_and_backup};
 pub use command::Command;
 pub use session::{Limits, Session};
 pub use usb::{DISCOVER_TIMEOUT, IdeviceDevice, UsbConnector, UsbWire};

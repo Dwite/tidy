@@ -4002,10 +4002,13 @@ dependencies = [
  "bytes",
  "idevice",
  "plist",
+ "rustls-pki-types",
+ "serde",
  "thiserror 2.0.21",
  "tidy-core",
  "tidy-sim",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

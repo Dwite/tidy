@@ -9,8 +9,11 @@
 //! store does not exist, so no code path writes phone data without private permissions.
 //!
 //! The store does blocking file I/O on small files. Call it from `spawn_blocking` if the caller cares.
+//!
+//! A backup path holds the UDID, so the store hands it out as a [`BackupPath`], which never prints it.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,10 +47,55 @@ pub enum BackupError {
     Device(#[from] DeviceError),
 }
 
+/// Where one backup is. The path holds the phone's UDID, so `Debug` and `Display` show only the
+/// length of the path. [`BackupPath::as_path`] gives the path, for file operations.
+///
+/// The store hands out the paths of its own backups. [`BackupPath::from_user_path`] takes a file
+/// the user picked, such as a backup they renamed or exported, for [`BackupStore::load`].
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BackupPath(PathBuf);
+
+impl BackupPath {
+    /// A backup file the user picked. Any path: [`BackupStore::load`] checks the size and the
+    /// plist, as for a path from the store.
+    pub fn from_user_path(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+
+    /// The path, for file operations. Never for a message: it names the phone.
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl fmt::Debug for BackupPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BackupPath(<{} bytes>)", self.0.as_os_str().len())
+    }
+}
+
+impl fmt::Display for BackupPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
 /// A directory of backups, one subdirectory per phone.
-#[derive(Clone, Debug)]
+///
+/// The root is the user's choice and may name the phone, so `Debug` shows only its length.
+#[derive(Clone)]
 pub struct BackupStore {
     root: PathBuf,
+}
+
+impl fmt::Debug for BackupStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "BackupStore {{ root: <{} bytes> }}",
+            self.root.as_os_str().len()
+        )
+    }
 }
 
 impl BackupStore {
@@ -64,13 +112,13 @@ impl BackupStore {
         self.root.join(udid.as_str())
     }
 
-    /// Saves the exact bytes of `reply` and returns the file path. `at` names the file.
+    /// Saves the exact bytes of `reply` and returns where. `at` names the file.
     pub fn save_icon_state(
         &self,
         udid: &Udid,
         reply: &RawReply,
         at: SystemTime,
-    ) -> Result<PathBuf, BackupError> {
+    ) -> Result<BackupPath, BackupError> {
         if error_envelope(reply).is_some() {
             return Err(BackupError::NotAState);
         }
@@ -82,11 +130,15 @@ impl BackupStore {
                 format!("{PREFIX}{ms:015}-{n}{SUFFIX}").into()
             }
         });
-        Ok(write_private_new(&self.dir(udid), reply.bytes(), names)?)
+        Ok(BackupPath(write_private_new(
+            &self.dir(udid),
+            reply.bytes(),
+            names,
+        )?))
     }
 
     /// Backups of one phone, oldest first. A phone with none gives an empty list.
-    pub fn list(&self, udid: &Udid) -> Result<Vec<PathBuf>, BackupError> {
+    pub fn list(&self, udid: &Udid) -> Result<Vec<BackupPath>, BackupError> {
         let entries = match std::fs::read_dir(self.dir(udid)) {
             Ok(e) => e,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -100,15 +152,18 @@ impl BackupStore {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX));
             if ours {
-                found.push(path);
+                found.push(BackupPath(path));
             }
         }
         found.sort();
         Ok(found)
     }
 
-    /// Reads a backup back. The size is checked before the file is read.
-    pub fn load(&self, path: &Path) -> Result<RawReply, BackupError> {
+    /// Reads a backup back: one from this store, or a file from
+    /// [`BackupPath::from_user_path`]. The size is checked before the file is read, and the file
+    /// must be a binary plist within the decode limits.
+    pub fn load(&self, path: &BackupPath) -> Result<RawReply, BackupError> {
+        let path = path.as_path();
         let limits = tidy_core::DecodeLimits::default();
         let len = std::fs::metadata(path)?.len();
         if usize::try_from(len).map_or(true, |l| l > limits.max_bytes) {
@@ -133,7 +188,7 @@ pub async fn read_and_backup<D: Device>(
     device: &D,
     store: &BackupStore,
     at: SystemTime,
-) -> Result<(RawReply, PathBuf), BackupError> {
+) -> Result<(RawReply, BackupPath), BackupError> {
     let who = device.identify().await?;
     if !who.same_device(&device.info().udid) {
         return Err(BackupError::WrongPhone);
@@ -178,10 +233,10 @@ mod tests {
         let r = reply("<array>\n <date>2026-11-30T10:11:12.375Z</date>\n</array>");
         let at = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
         let path = s.save_icon_state(&udid(), &r, at).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), r.bytes().as_ref());
+        assert_eq!(std::fs::read(path.as_path()).unwrap(), r.bytes().as_ref());
         assert_eq!(s.load(&path).unwrap(), r);
         assert_eq!(
-            path.file_name().unwrap().to_str().unwrap(),
+            path.as_path().file_name().unwrap().to_str().unwrap(),
             "icon-state-001700000000123.plist"
         );
         std::fs::remove_dir_all(&root).unwrap();
@@ -197,7 +252,7 @@ mod tests {
             .unwrap();
         assert_ne!(a, b);
         assert_eq!(
-            std::fs::read(&a).unwrap(),
+            std::fs::read(a.as_path()).unwrap(),
             reply("<array/>").bytes().as_ref()
         );
         let listed = s.list(&udid()).unwrap();
@@ -223,14 +278,14 @@ mod tests {
                 })
             })
             .collect();
-        let saved: Vec<(PathBuf, RawReply)> =
+        let saved: Vec<(BackupPath, RawReply)> =
             handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let mut paths: Vec<&PathBuf> = saved.iter().map(|(p, _)| p).collect();
+        let mut paths: Vec<&BackupPath> = saved.iter().map(|(p, _)| p).collect();
         paths.sort();
         paths.dedup();
         assert_eq!(paths.len(), writers, "two writers got the same name");
         for (path, r) in &saved {
-            assert_eq!(std::fs::read(path).unwrap(), r.bytes().as_ref());
+            assert_eq!(std::fs::read(path.as_path()).unwrap(), r.bytes().as_ref());
         }
         assert_eq!(s.list(&udid()).unwrap().len(), writers);
         std::fs::remove_dir_all(&root).unwrap();
@@ -239,7 +294,7 @@ mod tests {
     #[test]
     fn list_is_oldest_first_and_empty_for_a_new_phone() {
         let (s, root) = store("backup-list");
-        assert_eq!(s.list(&udid()).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(s.list(&udid()).unwrap(), Vec::<BackupPath>::new());
         let late = s
             .save_icon_state(
                 &udid(),
@@ -275,9 +330,65 @@ mod tests {
             .save_icon_state(&udid(), &reply("<array/>"), UNIX_EPOCH)
             .unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&path), 0o600);
-        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(path.as_path()), 0o600);
+        assert_eq!(mode(path.as_path().parent().unwrap()), 0o700);
         assert_eq!(mode(&root), 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_backup_path_never_prints_the_udid() {
+        let (s, root) = store("backup-print");
+        let u = Udid::parse("00008110-001A2B3C4D5E6F70").unwrap();
+        let path = s
+            .save_icon_state(&u, &reply("<array/>"), UNIX_EPOCH)
+            .unwrap();
+        assert!(path.as_path().to_str().unwrap().contains(u.as_str()));
+        let n = path.as_path().as_os_str().len();
+        for shown in [format!("{path}"), format!("{path:?}"), format!("{path:#?}")] {
+            assert_eq!(shown, format!("BackupPath(<{n} bytes>)"));
+        }
+        let listed = format!("{:?}", s.list(&u).unwrap());
+        assert!(!listed.contains("6F70"), "{listed}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_store_never_prints_its_root() {
+        let root = std::env::temp_dir().join("00008110-001A2B3C4D5E6F70");
+        let s = BackupStore::new(&root);
+        let n = root.as_os_str().len();
+        for shown in [format!("{s:?}"), format!("{s:#?}")] {
+            assert_eq!(shown, format!("BackupStore {{ root: <{n} bytes> }}"));
+        }
+    }
+
+    #[test]
+    fn a_renamed_backup_loads_from_the_users_path() {
+        let (s, root) = store("backup-user-path");
+        let r = reply("<array><string>x</string></array>");
+        let saved = s.save_icon_state(&udid(), &r, UNIX_EPOCH).unwrap();
+        let renamed = root.join("exported home screen.plist");
+        std::fs::rename(saved.as_path(), &renamed).unwrap();
+        let picked = BackupPath::from_user_path(&renamed);
+        assert_eq!(s.load(&picked).unwrap(), r);
+        // A file the user picked gets the same checks as one from the store.
+        std::fs::write(&renamed, b"<plist version=\"1.0\"><array/></plist>").unwrap();
+        assert!(matches!(
+            s.load(&picked),
+            Err(BackupError::Unreadable(RawError::NotBinary))
+        ));
+        // Sparse: the size check runs before any read.
+        let limits = tidy_core::DecodeLimits::default();
+        let over = u64::try_from(limits.max_bytes).unwrap() + 1;
+        std::fs::File::create(&renamed)
+            .unwrap()
+            .set_len(over)
+            .unwrap();
+        assert!(matches!(
+            s.load(&picked),
+            Err(BackupError::Unreadable(RawError::TooLarge { .. }))
+        ));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
