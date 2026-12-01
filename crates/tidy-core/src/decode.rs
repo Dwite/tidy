@@ -328,7 +328,12 @@ impl Cx<'_> {
                 default_display_name: raw.get_str("defaultDisplayName").map(Arc::from),
             },
         };
-        let mut drop = vec!["iconLists", "listType", "iconType"];
+        // Only the legacy marker goes: the encoder writes `listType` in its place (P5). Any other
+        // `iconType` stays in `rest`, so it is never lost in silence; the write refuses it.
+        let mut drop = vec!["iconLists", "listType"];
+        if raw.get_str("iconType") == Some("folder") {
+            drop.push("iconType");
+        }
         if custom.is_some() {
             drop.push("displayName");
         }
@@ -606,9 +611,20 @@ pub(crate) fn decode(
     if let Some(msg) = error_envelope(reply) {
         return Err(DecodeError::DeviceSaid(msg));
     }
+    decode_value(reply.value(), grid, prev, keys)
+}
+
+/// [`decode`] of a value that is known not to be an error envelope: the icon state of a payload
+/// tidy built, for the self-check before a send.
+pub(crate) fn decode_value(
+    root: &Value,
+    grid: Arc<Grid>,
+    prev: Prev<'_>,
+    keys: &mut KeyAlloc,
+) -> Result<(Layout, Vec<DecodeNote>), DecodeError> {
     check_grid(&grid).map_err(DecodeError::BadGrid)?;
     let mut notes = Vec::new();
-    let top = split_top_level(reply.value(), &mut notes);
+    let top = split_top_level(root, &mut notes);
     let mut cx = Cx {
         grid: &grid,
         notes,
@@ -685,8 +701,8 @@ pub(crate) fn decode(
     }
     let grid_mismatch =
         dock.len() > usize::from(grid.dock_slots) || pages.len() > usize::from(grid.max_pages);
-    let form = match reply.value() {
-        _ if !top.unknown.is_empty() => TopForm::Verbatim(Arc::new(reply.value().clone())),
+    let form = match root {
+        _ if !top.unknown.is_empty() => TopForm::Verbatim(Arc::new(root.clone())),
         Value::Dictionary(d) => TopForm::Dict {
             ignored: d.contains_key("ignored"),
         },

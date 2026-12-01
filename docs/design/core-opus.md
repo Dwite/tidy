@@ -156,7 +156,7 @@ Decode is lenient: device reality never fails decode. A page that breaks our mod
 
 ### 2.4 Pass-through rule (P6, P12, spec §7)
 
-Encode rebuilds an item only for the transforms in spec §7.2. All other items go out as `raw` unchanged (`Arc` clone, same `plist::Value`). Folders are rebuilt by walking the original folder dict keys in order, replacing `iconLists`/`displayName`, dropping `iconType`, adding `listType: "folder"` (P5). New keys go at the end. Byte-for-byte at plist-value level is the contract (spec §7.1). Byte-for-byte on the whole wire is not possible, because the payload is a new dictionary.
+Encode rebuilds an item only for the transforms in spec §7.2. All other items go out as `raw` unchanged (`Arc` clone, same `plist::Value`). Folders are rebuilt by walking the original folder dict keys in order, replacing `iconLists`/`displayName`, dropping `iconType: "folder"`, adding `listType: "folder"` (P5). Any other `iconType` value is kept in the model and the write is refused (`KeepRule::FolderIconType`): the phone's handling of it is not known. New keys go at the end. Byte-for-byte at plist-value level is the contract (spec §7.1). Byte-for-byte on the whole wire is not possible, because the payload is a new dictionary.
 
 ### 2.5 Identity across reads
 
@@ -252,8 +252,10 @@ pub struct Rejection(Vec<Violation>);
 | --- | --- | --- |
 | `ReadOnly`, `PageLocked(PageKey)` touched | Locked page/layout must equal source | P37, decode leniency |
 | `WebItemRemoved(DisplayId)` | Every web clip and web app in `source` is still on screen | P10, C2 |
-| `HelperPlaced(BundleId)` | App new to screen is hidden (`SBAppTags` has `hidden`) or on the helper list | P11 |
-| `NotInstalled(BundleId)` | `FromLibrary` app is in the fresh inventory | P4 |
+| `HelperPlaced(BundleId)` | No app on screen is hidden (`SBAppTags` has `hidden`) or on the helper list | P11 |
+| `NotInstalled(BundleId)` | Every app on screen, new or not, is in the fresh inventory | P4 |
+| `DuplicateId(DisplayId)` | No id is an item twice, even when the source read repeats it | §2.5 |
+| `NotKept { item, rule }` | Every item is in the form SpringBoard keeps unchanged: rules K1 to K7 of `selfcheck::Keep`, which the payload self-check applies to the whole wire state | P4, P5, P7, P10 to P12, P15 to P17 |
 | `WidgetCreated(DisplayId)` | Widgets only move or leave; never appear | P6 |
 | `PinNotPinnable(ItemId)` | Pins only on apps, offloaded apps and web clips | spec §6, OQ15 |
 | `PinGridUnsupported` | Pins only when grid is 4 x 6 | spec §6 (RJ gate) |
@@ -297,7 +299,7 @@ Steps:
    - `home_eligible` = `ApplicationType ∈ {User, System}`, placeholders included (P2, P3). Hidden apps in or out per C1 flag (default in).
    - `on_screen_app_ids` = `displayIdentifier`-first ids of `App` and `Offloaded` icons in dock, pages and folder pages. Web clips, web apps and widgets add nothing (spec §5.2).
 4. Overlap check: `ignored ∩ on_screen = ∅`, else `PayloadError::Overlap` (IS refuses; never silently drop).
-5. Pins: if any page has pins, `listUniqueIdentifiers` = one fresh uppercase `PageUuid` per page; `listMetadata` only for pinned pages with `fixedLocations`, `fixedLocationsGridColumns: 4`, `fixedLocationsGridRows: 6` (spec §5.1).
+5. Pins: if any page has pins, `listUniqueIdentifiers` = one fresh uppercase `PageUuid` per page; `listMetadata` only for pinned pages with `fixedLocations`, `fixedLocationsGridColumns: 4`, `fixedLocationsGridRows: 6` (spec §5.1). Cells the phone keeps are a documented limit (PR 11 rounds 5 and 7, finding 1; user decision 2026-12-01): on a profile that keeps gaps, a page sent without pins whose icons and order equal an old page keeps that page's old cells (pinned or not); the three iOS profiles compact it. A read shows neither pins nor gaps (P18), so tidy sends only the draft's pins, and the readback cannot see cells. Writes do not pin every item: that changes how the phone reflows after an app delete (untested). Obligation for the editor and the apply UI: on a page sent without pins whose icons and order equal a page the phone held, the app must not claim exact cells.
 6. Serialize to XML, normalize dates, frame. Hash the bytes.
 
 Inventory read (P34). `idevice::get_apps` cannot send `ShowPlaceholders`. Decision: send a raw Installation Proxy `Lookup` through `InstallationProxyClient.idevice` with our framing and `ClientOptions {ApplicationType: "Any", ShowPlaceholders: true, ReturnAttributes: [CFBundleIdentifier, CFBundleDisplayName, CFBundleName, ApplicationType, SBAppTags, IsDemotedApp, IsPlaceholder]}` (spec §5.2). `browse(Some(options))` is the fallback if OQ8 shows it honours the options.

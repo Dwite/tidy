@@ -33,8 +33,8 @@ pub mod session;
 pub use apply::{Reject, SetNote, SetOutcome, SetResult};
 pub use device::{LookupOptions, SimDevice};
 pub use model::{
-    App, AppKind, FAKE_UDID, Footprint, Grid, GridError, Icon, IconKind, Page, SbState, Slot,
-    Where, Widget,
+    App, AppKind, FAKE_UDID, Footprint, Grid, GridError, Icon, IconKey, IconKind, Page, SbState,
+    Slot, Where, Widget,
 };
 pub use quirks::{Quirks, ReplyMode, WebReturn};
 #[cfg(feature = "faults")]

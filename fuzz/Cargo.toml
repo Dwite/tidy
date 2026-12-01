@@ -21,3 +21,10 @@ path = "fuzz_targets/raw_reply_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "inventory_decode"
+path = "fuzz_targets/inventory_decode.rs"
+test = false
+doc = false
+bench = false

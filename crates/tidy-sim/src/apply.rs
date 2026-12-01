@@ -10,7 +10,7 @@ use plist::stream::{Event, Reader};
 use plist::{Dictionary, Value};
 
 use crate::dates;
-use crate::model::{App, Footprint, Grid, Icon, IconKind, Page, SbState, Slot, Widget};
+use crate::model::{App, Footprint, Grid, Icon, IconKey, IconKind, Page, SbState, Slot, Widget};
 use crate::place::place;
 use crate::quirks::{Quirks, ReplyMode, WebReturn};
 
@@ -318,11 +318,14 @@ impl Applier<'_> {
         let pin_sets = self.pin_sets(inc, uuids.is_some());
         let mut pages: Vec<Page> = Vec::new();
         for (icons, uuid) in raw_pages {
+            // A `fixedLocations` key is an item id: it never names a folder (P35).
             let pins = uuid
                 .as_ref()
                 .and_then(|u| pin_sets.get(u))
-                .cloned()
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .map(|(id, cell)| (IconKey::Item(id.clone()), *cell))
+                .collect();
             self.build_page(icons, uuid, pins, &mut pages)?;
         }
 
@@ -615,11 +618,14 @@ impl Applier<'_> {
 
     // ---- pages -------------------------------------------------------------------------------
 
+    /// Lay out one page. `fixed` holds the cells the icons must take: the write's pins, or the
+    /// cells of a page the sim rebuilds. Keyed by [`IconKey`], so an item never takes a folder's
+    /// cell or the other way round.
     fn build_page(
         &mut self,
         mut icons: Vec<Icon>,
         uuid: Option<String>,
-        pins: BTreeMap<String, u8>,
+        fixed: BTreeMap<IconKey, u8>,
         out: &mut Vec<Page>,
     ) -> Result<(), Reject> {
         if icons.is_empty() {
@@ -633,20 +639,22 @@ impl Applier<'_> {
         if let Some(big) = icons.iter().find(|i| !grid.holds(i.footprint())) {
             return Err(Reject::Unplaceable(big.id.clone()));
         }
-        let ids: Vec<&str> = icons.iter().map(|i| i.id.as_str()).collect();
-        let same_old = self.old.pages.iter().find(|p| p.ids() == ids);
-        let explicit = !pins.is_empty();
-        let mut kept_pins = pins;
-        let mut cells: BTreeMap<String, u8> = kept_pins.clone();
+        let keys: Vec<IconKey> = icons.iter().map(Icon::key).collect();
+        let same_old = self.old.pages.iter().find(|p| p.keys() == keys);
+        let explicit = !fixed.is_empty();
+        let mut kept_pins: BTreeMap<String, u8> = fixed
+            .iter()
+            .filter_map(|(k, cell)| match k {
+                IconKey::Item(id) => Some((id.clone(), *cell)),
+                IconKey::Folder(_) => None,
+            })
+            .collect();
+        let mut cells = fixed;
         if !explicit {
             match same_old {
                 Some(old) if !self.q.gaps_close_without_pins => {
                     // Untouched page, no hazard: the gaps stay.
-                    cells = old
-                        .slots
-                        .iter()
-                        .map(|s| (s.icon.id.clone(), s.cell))
-                        .collect();
+                    cells = old.slots.iter().map(|s| (s.icon.key(), s.cell)).collect();
                     kept_pins = old.pins.clone();
                 }
                 Some(old) if old.has_gap(grid.cols()) => {
@@ -655,19 +663,21 @@ impl Applier<'_> {
                 _ => {}
             }
         }
-        kept_pins.retain(|id, _| icons.iter().any(|i| &i.id == id));
+        kept_pins.retain(|id, _| keys.contains(&IconKey::Item(id.clone())));
         if !explicit && cells.is_empty() {
             self.reflow(&mut icons, out.len());
         }
 
         let items: Vec<(Footprint, Option<u8>)> = icons
             .iter()
-            .map(|i| (i.footprint(), cells.get(&i.id).copied()))
+            .map(|i| (i.footprint(), cells.get(&i.key()).copied()))
             .collect();
         let fit = place(grid, &items);
         for &i in &fit.bad_pins {
             self.notes.push(SetNote::BadPinIgnored(icons[i].id.clone()));
-            kept_pins.remove(&icons[i].id);
+            if !icons[i].is_folder() {
+                kept_pins.remove(&icons[i].id);
+            }
         }
         let mut pool: Vec<Option<Icon>> = icons.into_iter().map(Some).collect();
         let slots: Vec<Slot> = fit
@@ -840,11 +850,8 @@ impl Applier<'_> {
             None => self.build_page(icons, None, BTreeMap::new(), pages)?,
             Some(last) => {
                 let start = pages.len();
-                let cells: BTreeMap<String, u8> = last
-                    .slots
-                    .iter()
-                    .map(|s| (s.icon.id.clone(), s.cell))
-                    .collect();
+                let cells: BTreeMap<IconKey, u8> =
+                    last.slots.iter().map(|s| (s.icon.key(), s.cell)).collect();
                 let mut all: Vec<Icon> = last.slots.into_iter().map(|s| s.icon).collect();
                 all.extend(icons);
                 self.build_page(all, Some(last.id), cells, pages)?;

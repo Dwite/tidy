@@ -40,6 +40,9 @@ pub struct Session {
     keys: KeyAlloc,
     /// The last layout read from the phone. Re-reads match keys against it.
     base: Layout,
+    /// The reply `base` was decoded from. A write sends locked pages back out of it (G3), so the
+    /// two are only ever set together.
+    base_reply: RawReply,
     /// The draft: `base` plus the edits, with undo and redo.
     history: History,
 }
@@ -56,6 +59,7 @@ impl Session {
                 revision: 0,
                 keys,
                 base: layout.clone(),
+                base_reply: reply.clone(),
                 history: History::new(layout),
             },
             notes,
@@ -76,7 +80,7 @@ impl Session {
         let mut keys = self.keys.clone();
         let (layout, notes) = decode(reply, grid, Prev::Matched(&self.base), &mut keys)?;
         self.keys = keys;
-        self.set_base(layout);
+        self.set_base(reply, layout);
         Ok(notes)
     }
 
@@ -145,12 +149,13 @@ impl Session {
         let mut keys = self.keys.clone();
         let (layout, notes) = decode(reply, grid, Prev::Held(self.layout()), &mut keys)?;
         self.keys = keys;
-        self.set_base(layout);
+        self.set_base(reply, layout);
         Ok(notes)
     }
 
-    fn set_base(&mut self, layout: Layout) {
+    fn set_base(&mut self, reply: &RawReply, layout: Layout) {
         self.base = layout.clone();
+        self.base_reply = reply.clone();
         self.history = History::new(layout);
         self.revision += 1;
     }
@@ -171,6 +176,11 @@ impl Session {
     /// The last layout read from the phone.
     pub fn base(&self) -> &Layout {
         &self.base
+    }
+
+    /// The reply [`Session::base`] was decoded from.
+    pub fn base_reply(&self) -> &RawReply {
+        &self.base_reply
     }
 
     pub fn can_undo(&self) -> bool {
