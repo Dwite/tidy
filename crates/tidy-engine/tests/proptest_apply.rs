@@ -442,8 +442,8 @@ proptest! {
                 let make = async || {
                     let Case { p, mut s, .. } = setup(q, script, &moves).await.unwrap();
                     let b = Bench::new();
-                    let r = b.run_with(&p, &mut s, cfg(), None).await.unwrap();
-                    let offer = r.restore_offer().cloned().unwrap();
+                    let mut r = b.run_with(&p, &mut s, cfg(), None).await.unwrap();
+                    let offer = r.take_restore_offer().unwrap();
                     (p, b, offer)
                 };
                 restore_holds(make, &before).await?;

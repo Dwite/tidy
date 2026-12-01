@@ -230,14 +230,14 @@ async fn runner_values(shown: &mut Shown) {
         1,
         Box::new(|d: &mut SimDevice| rename_folder(&mut d.state_mut().pages, RENAMED)),
     ));
-    let r = b.run(&p, &mut s).await;
+    let mut r = b.run(&p, &mut s).await;
     assert!(matches!(r.outcome, Outcome::Failed(_)), "{:?}", r.outcome);
     assert!(
         !r.difference().is_empty(),
         "the difference names the folder"
     );
     shown.add("Report changed", &r);
-    let offer = r.restore_offer().expect("a Restore is offered").clone();
+    let offer = r.take_restore_offer().expect("a Restore is offered");
     shown.add("RestoreOffer", &offer);
     let r = b.restore(&p, offer).await;
     assert!(

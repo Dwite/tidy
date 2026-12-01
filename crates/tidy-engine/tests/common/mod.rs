@@ -39,6 +39,8 @@ pub struct Hooks {
     pub after_read: Vec<(usize, Change)>,
     /// These icon-state reads (from 1) never answer.
     pub stall_reads: Vec<usize>,
+    /// A stalled read before the adapter records an answer.
+    pub silent_stall_reads: Vec<usize>,
     /// These sends (from 1) apply on the phone and then never answer.
     pub stall_sends_applied: Vec<usize>,
     /// These sends (from 1) never answer, and the phone keeps its state.
@@ -210,12 +212,18 @@ impl Device for SimPhone {
 
     async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
         let n = usize::try_from(self.reads.fetch_add(1, Ordering::SeqCst) + 1).unwrap();
-        let stall = {
+        let (silent_stall, stall) = {
             let mut h = self.hooks();
             let mut sim = self.sim();
             Self::fire(&mut h.before_read, n, sim.device_mut());
-            h.stall_reads.contains(&n)
+            (
+                h.silent_stall_reads.contains(&n),
+                h.stall_reads.contains(&n),
+            )
         };
+        if silent_stall {
+            return std::future::pending().await;
+        }
         if stall {
             self.looks.saw_other();
             return std::future::pending().await;

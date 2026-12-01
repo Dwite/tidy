@@ -19,8 +19,8 @@ use common::{
     restore_on, session,
 };
 use tidy_core::{
-    AbortReason, ApplyConfig, CanonKey, Cell, DeviceError, Ended, FailKind, Op, Outcome, PinStatus,
-    PitfallHint, Record, Recovery, Storage, Tolerance, Unproven, canon, fingerprint,
+    AbortReason, ApplyConfig, CanonKey, Cell, Device, DeviceError, Ended, FailKind, Op, Outcome,
+    PinStatus, PitfallHint, Record, Recovery, Storage, Tolerance, Unproven, canon, fingerprint,
 };
 use tidy_engine::{Journals, Locks, PinLedger, Report, RestoreOffer};
 use tidy_sim::{Faults, Icon, Quirks, SimDevice, Slot, WireEvent};
@@ -110,12 +110,12 @@ fn an_app_updates(d: &mut SimDevice) {
 
 /// The write is checked as `RecoveryRequired(Changed)` with no send after it, a difference to
 /// show, and a Restore to offer.
-fn needs_a_human(r: &Report, p: &SimPhone) -> RestoreOffer {
+fn needs_a_human(r: &Report, p: &SimPhone) {
     assert_eq!(r.outcome, CHANGED);
     assert_eq!(p.sends(), 1, "no automatic send after the write");
     assert_eq!(p.send_calls(), 1);
     assert!(!r.difference().is_empty(), "the difference is shown");
-    r.restore_offer().expect("a Restore is offered").clone()
+    assert!(r.restore_offer().is_some(), "a Restore is offered");
 }
 
 /// The journal of the only apply ends with `end`.
@@ -468,8 +468,9 @@ async fn a_known_side_effect_needs_a_human_and_an_approved_restore_lands() {
         .after_send
         .push((1, Box::new(library_app_appended)));
     let b = Bench::new();
-    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
-    let offer = needs_a_human(&r, &p);
+    let mut r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    needs_a_human(&r, &p);
+    let offer = r.take_restore_offer().unwrap();
     assert!(
         r.difference()
             .iter()
@@ -651,95 +652,77 @@ async fn an_app_installed_during_the_write_is_tolerated_or_left_to_a_human() {
 /// state the human saw.
 #[tokio::test(start_paused = true)]
 async fn a_restore_refuses_a_phone_that_changed_since_the_human_saw_it() {
-    let p = phone(Quirks::ios27_2());
-    let mut s = drafted(&p).await;
-    p.hooks()
-        .after_send
-        .push((1, Box::new(library_app_appended)));
-    let b = Bench::new();
-    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
-    let offer = needs_a_human(&r, &p);
-    // Before the human approves, they edit the phone again.
-    someone_moves_an_app(p.sim().device_mut());
-    let r = b.restore(&p, offer.clone()).await;
-    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
-    // `force` does not apply to a Restore.
-    let forced = ApplyConfig {
-        force: true,
-        ..cfg(2)
-    };
-    let r = b
-        .restore_with(&p, offer.clone(), forced, None)
-        .await
-        .unwrap();
-    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
-    assert_eq!(p.send_calls(), 1, "no Restore was sent");
+    for force in [false, true] {
+        let p = phone(Quirks::ios27_2());
+        let b = Bench::new();
+        let offer = offer_after_a_side_effect(&p, &b).await;
+        someone_moves_an_app(p.sim().device_mut());
+        let r = b
+            .restore_with(&p, offer, ApplyConfig { force, ..cfg(2) }, None)
+            .await
+            .unwrap();
+        assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
+        assert_eq!(p.send_calls(), 1, "no Restore was sent");
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_restore_checks_identity_and_inventory_first() {
     let p = phone(Quirks::ios27_2());
-    let mut s = drafted(&p).await;
-    p.hooks()
-        .after_send
-        .push((1, Box::new(library_app_appended)));
     let b = Bench::new();
-    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
-    let offer = needs_a_human(&r, &p);
+    let offer = offer_after_a_side_effect(&p, &b).await;
     p.hooks().identify_fail = 1;
-    let r = b.restore(&p, offer.clone()).await;
+    let r = b.restore(&p, offer).await;
     assert_eq!(
         r.outcome,
         Outcome::Aborted(AbortReason::Device(DeviceError::Timeout(Op::Identify)))
     );
+    assert_eq!(p.send_calls(), 1);
+
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
     p.hooks().inventory_fail = 1;
-    let r = b.restore(&p, offer.clone()).await;
+    let r = b.restore(&p, offer).await;
     assert_eq!(
         r.outcome,
         Outcome::Aborted(AbortReason::Device(DeviceError::Timeout(Op::Inventory)))
     );
+    assert_eq!(p.send_calls(), 1);
+
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
     p.sim().device_mut().state_mut().udid = "00000001-0000000000000000".to_owned();
     let r = b.restore(&p, offer).await;
     assert_eq!(r.outcome, Outcome::Aborted(AbortReason::OtherDevice));
     assert_eq!(p.send_calls(), 1);
 }
 
-/// G11: a Restore is sent once. One whose outcome is unknown is read back, never sent again;
-/// one that never connected ends, and only a new approval sends it.
+/// G11: a Restore has one send call even if it never connects or has an uncertain outcome.
 #[tokio::test(start_paused = true)]
 async fn g11_a_restore_is_sent_at_most_once_per_approval() {
     let p = phone(Quirks::ios27_2());
-    let mut s = drafted(&p).await;
-    p.hooks()
-        .after_send
-        .push((1, Box::new(library_app_appended)));
     let b = Bench::new();
-    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
-    let offer = needs_a_human(&r, &p);
-    // Send call 2, the first Restore, never connects.
+    let offer = offer_after_a_side_effect(&p, &b).await;
     p.hooks().not_sent_at.push(2);
-    let r = b.restore(&p, offer.clone()).await;
+    let r = b.restore(&p, offer).await;
     assert_eq!(r.outcome, Outcome::Aborted(AbortReason::NotSent));
     assert_eq!(p.send_calls(), 2);
-    // A new approval: send call 3 is lost, its outcome unknown.
-    p.hooks().lost.push(3);
-    let r = b.restore(&p, offer.clone()).await;
-    assert_eq!(r.outcome, Outcome::NotApplied);
-    assert_eq!(p.send_calls(), 3, "no second send of one approval");
-    // And a third approval lands.
-    let r = b.restore(&p, offer).await;
-    assert!(
-        matches!(r.outcome, Outcome::Restored { .. }),
-        "{:?}",
-        r.outcome
-    );
-    assert_eq!(p.send_calls(), 4);
+
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let mut r = side_effect_report(&p, &b).await;
+    p.hooks().lost.push(2);
+    let offer = r.take_restore_offer().unwrap();
+    let restored = b.restore(&p, offer).await;
+    assert_eq!(restored.outcome, Outcome::NotApplied);
+    assert!(r.take_restore_offer().is_none(), "the offer is spent");
+    assert!(restored.restore_offer().is_none());
+    assert_eq!(p.send_calls(), 2, "one apply and one Restore attempt");
 }
 
-/// Review round 1 (PR 15): a Restore marks the pin book unknown before it sends, and sends the
-/// pins tidy knew for the backup's pages.
-#[tokio::test(start_paused = true)]
-async fn review_a_restore_invalidates_pins_before_its_send_and_sends_the_known_ones() {
+async fn restore_with_known_pins() -> (SimPhone, Bench, RestoreOffer) {
     let p = phone(Quirks::ideal());
     let mut s = session(&p).await;
     let first = common::movable(s.layout())
@@ -768,20 +751,28 @@ async fn review_a_restore_invalidates_pins_before_its_send_and_sends_the_known_o
     p.hooks()
         .after_send
         .push((2, Box::new(library_app_appended)));
-    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    let mut r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
     assert_eq!(r.outcome, CHANGED);
-    let offer = r.restore_offer().unwrap().clone();
+    let offer = r.take_restore_offer().unwrap();
     assert!(offer.pins_known());
+    (p, b, offer)
+}
+
+/// Review round 1 (PR 15): a Restore marks the pin book unknown before it sends.
+#[tokio::test(start_paused = true)]
+async fn review_a_restore_invalidates_pins_before_its_send() {
+    let (p, b, offer) = restore_with_known_pins().await;
+    let u = p.udid();
     // The Restore stops right after its pin book line: lock, identify, look, backup, intent,
     // pins. Nothing went out, and the book claims no pin.
     let stopped = b
-        .restore_with(&p, offer.clone(), cfg(2), Some(6))
+        .restore_with(&p, offer, cfg(2), Some(6))
         .await
         .unwrap_err();
     assert_eq!(stopped.effects, 6);
     assert_eq!(p.send_calls(), 2);
     let book = b.store.load(&u).unwrap();
-    let mut phone_now = session(&p).await;
+    let phone_now = session(&p).await;
     assert_eq!(book.reattach(phone_now.layout()).len(), 0);
     let shown = format!("{book:?}");
     let counts: Vec<&str> = shown
@@ -793,7 +784,13 @@ async fn review_a_restore_invalidates_pins_before_its_send_and_sends_the_known_o
     assert_ne!(counts[0], "0", "{shown}");
     let rec = b.recover(&p).await;
     assert_eq!(rec[0].outcome, Outcome::NotApplied);
-    // The approved Restore runs: it sends the backup with the pin tidy knew.
+}
+
+/// Review round 1 (PR 15): Restore sends the pins tidy knew for the backup's pages.
+#[tokio::test(start_paused = true)]
+async fn review_a_restore_sends_the_known_pins() {
+    let (p, b, offer) = restore_with_known_pins().await;
+    let u = p.udid();
     let r = b.restore(&p, offer).await;
     assert!(
         matches!(
@@ -806,7 +803,7 @@ async fn review_a_restore_invalidates_pins_before_its_send_and_sends_the_known_o
         "{:?}",
         r.outcome
     );
-    phone_now = session(&p).await;
+    let phone_now = session(&p).await;
     let book = b.store.load(&u).unwrap();
     let back = book.reattach(phone_now.layout());
     assert_eq!(back.len(), 1, "the pinned page has its pin again");
@@ -976,6 +973,7 @@ async fn g9_a_tolerance_the_state_before_meets_too_is_inconclusive() {
 async fn an_apply_cut_short_after_the_send_blocks_writes_until_recovered() {
     let p = phone(Quirks::ios26_6());
     let mut s = drafted(&p).await;
+    let limits = s.target_limits();
     let b = Bench::new();
     // Effects: lock, identify, look, backup, intent, pins, send.
     let stopped = b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
@@ -986,7 +984,10 @@ async fn an_apply_cut_short_after_the_send_blocks_writes_until_recovered() {
     assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Unresolved));
     let rec = b.recover(&p).await;
     assert_eq!(rec.len(), 1);
-    assert!(verified(&rec[0].outcome), "{:?}", rec[0].outcome);
+    let Outcome::Verified { unverified, .. } = &rec[0].outcome else {
+        panic!("{:?}", rec[0].outcome);
+    };
+    assert_eq!(unverified, &limits);
     assert!(rec[0].closed);
     assert_eq!(p.sends(), 1, "recovery never writes");
     assert_eq!(b.recover(&p).await, vec![]);
@@ -1041,7 +1042,7 @@ async fn review_recovery_needs_the_exact_content_of_the_target() {
     let rec = b.recover(&p).await;
     assert_eq!(rec[0].outcome, CHANGED);
     assert!(rec[0].closed);
-    let offer = rec[0].offer.clone().expect("a Restore is offered");
+    let offer = rec[0].offer.as_ref().expect("a Restore is offered");
     assert!(
         !offer.pins_known(),
         "the book before the write died with the process"
@@ -1101,6 +1102,80 @@ async fn recovery_keeps_the_journal_open_when_a_read_fails_mid_window() {
     let rec = b.recover(&p).await;
     assert!(!rec[0].closed, "{rec:?}");
     assert_eq!(b.recover(&p).await[0].outcome, Outcome::NotApplied);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review3_recovery_checks_identity_after_the_last_read() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    let next = usize::try_from(p.reads()).unwrap() + 1;
+    let last = next + usize::from(ApplyConfig::default().readbacks) - 1;
+    p.hooks().before_read.push((
+        last,
+        Box::new(|d| d.state_mut().udid = "00000001-0000000000000000".to_owned()),
+    ));
+    let rec = b.recover(&p).await;
+    assert_eq!(p.reads(), u64::try_from(last).unwrap());
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].outcome, Outcome::Failed(FailKind::DeviceChanged));
+    assert!(!rec[0].closed && rec[0].offer.is_none());
+    let udid = p.udid();
+    let journal = b.store.records(&udid, &rec[0].apply).unwrap();
+    assert!(tidy_core::pending(&journal).is_some());
+    assert_eq!(p.send_calls(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review3_recovery_offers_the_original_backup_for_restore() {
+    let p = phone(Quirks::ios26_6());
+    let shape_before = p.shape();
+    let name_before = first_folder_name(&p);
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    assert_ne!(p.shape(), shape_before, "the apply went out");
+    someone_renames_a_folder(p.sim().device_mut());
+    assert_ne!(first_folder_name(&p), name_before);
+    let mut recovered = b.recover(&p).await;
+    assert_eq!(recovered.len(), 1);
+    let rec = recovered.pop().unwrap();
+    assert_eq!(rec.outcome, CHANGED);
+    assert!(rec.closed);
+    assert_eq!(p.send_calls(), 1, "recovery never sends");
+    let offer = rec.offer.expect("recovery offers a Restore");
+    assert!(!offer.pins_known());
+    let r = b.restore(&p, offer).await;
+    assert!(
+        matches!(r.outcome, Outcome::Restored { .. }),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(p.shape(), shape_before);
+    assert_eq!(first_folder_name(&p), name_before);
+    assert_eq!(p.send_calls(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_reads_past_a_failure_and_a_mismatch_without_closing() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    let before = usize::try_from(p.reads()).unwrap();
+    p.hooks().stall_reads.push(before + 1);
+    p.hooks()
+        .before_read
+        .push((before + 2, Box::new(someone_renames_a_folder)));
+    let rec = b.recover(&p).await;
+    assert_eq!(rec[0].outcome, CHANGED);
+    assert!(!rec[0].closed && rec[0].offer.is_none());
+    assert_eq!(
+        p.reads(),
+        u64::try_from(before).unwrap() + u64::from(ApplyConfig::default().readbacks)
+    );
+    assert_eq!(p.send_calls(), 1);
 }
 
 /// Review round 1 (PR 15): a torn end line in the journal; recovery appended after it and the
@@ -1166,6 +1241,29 @@ async fn a_stalled_read_in_the_look_refuses_and_frees_the_lock() {
     assert_eq!(start.elapsed(), ApplyConfig::default().deadline);
     assert_eq!(p.send_calls(), 0);
     assert!(b.store.try_lock(&p.udid()).unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn review3_a_timeout_invalidates_the_last_look() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    p.hooks().silent_stall_reads.push(2);
+    let b = Bench::new();
+    let (r, reply) = tokio::join!(b.run(&p, &mut s), async {
+        tokio::time::sleep(ApplyConfig::default().deadline / 2).await;
+        assert_eq!(p.reads(), 2, "the read has stalled");
+        let reply = p.peek();
+        assert!(p.looks().look_of(&reply).is_some());
+        reply
+    });
+    assert_eq!(
+        r.outcome,
+        Outcome::Aborted(AbortReason::Device(DeviceError::Timeout(Op::IconState)))
+    );
+    assert!(
+        p.looks().look_of(&reply).is_none(),
+        "the timeout must invalidate the last look"
+    );
 }
 
 /// G11: a send past its deadline is uncertain: read back, never sent again.
@@ -1256,12 +1354,17 @@ fn first_folder_name(p: &SimPhone) -> String {
 
 /// A write a known side effect turned into `RecoveryRequired`, and its Restore offer.
 async fn offer_after_a_side_effect(p: &SimPhone, b: &Bench) -> RestoreOffer {
+    side_effect_report(p, b).await.take_restore_offer().unwrap()
+}
+
+async fn side_effect_report(p: &SimPhone, b: &Bench) -> Report {
     let mut s = drafted(p).await;
     p.hooks()
         .after_send
         .push((1, Box::new(library_app_appended)));
     let r = b.run_with(p, &mut s, cfg(2), None).await.unwrap();
-    needs_a_human(&r, p)
+    needs_a_human(&r, p);
+    r
 }
 
 /// Review round 2, finding 1: a person renamed a folder, and another client of the phone saw
@@ -1405,8 +1508,9 @@ async fn review2_a_restore_refuses_a_view_only_phone() {
         .push((1, Box::new(library_app_appended)));
     // Reads: 1 the session, 2 the look; the readbacks and every read after are view-only.
     p.hooks().unknown_top_level_from = Some(3);
-    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
-    let offer = needs_a_human(&r, &p);
+    let mut r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    needs_a_human(&r, &p);
+    let offer = r.take_restore_offer().unwrap();
     let r = b.restore(&p, offer).await;
     assert_eq!(
         r.outcome,
@@ -1439,6 +1543,49 @@ async fn review2_a_mismatch_in_the_window_is_never_not_applied() {
         .unwrap();
     assert_eq!(r.outcome, CHANGED);
     assert_eq!(p.sends(), 1, "no automatic send");
+}
+
+#[tokio::test(start_paused = true)]
+async fn review3_the_difference_and_restore_offer_describe_the_same_read() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let name = first_folder_name(&p);
+    p.hooks().lost.push(1);
+    // Reads 3 and 4 are the two readbacks after the lost send.
+    p.hooks()
+        .before_read
+        .push((3, Box::new(someone_renames_a_folder)));
+    p.hooks()
+        .before_read
+        .push((4, Box::new(move |d| rename_first_folder(d, &name))));
+    let r = Bench::new()
+        .run_with(&p, &mut s, cfg(2), None)
+        .await
+        .unwrap();
+    assert_eq!(r.outcome, CHANGED);
+    assert!(r.difference().is_empty(), "the final read saw the old name");
+    assert_eq!(r.restore_offer().unwrap().seen(), p.peek().content_digest());
+    assert_eq!(p.send_calls(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_match_followed_by_the_state_before_keeps_the_draft() {
+    let p = phone(Quirks::ios26_6());
+    let state_before = p.sim().device().state().clone();
+    let mut s = drafted(&p).await;
+    let base_before = canon(s.base());
+    let draft = canon(s.layout());
+    p.hooks()
+        .before_read
+        .push((4, Box::new(move |d| *d.state_mut() = state_before.clone())));
+    let r = Bench::new()
+        .run_with(&p, &mut s, cfg(2), None)
+        .await
+        .unwrap();
+    assert_eq!(r.outcome, CHANGED);
+    assert_eq!(canon(s.base()), base_before);
+    assert_eq!(canon(s.layout()), draft);
+    assert_eq!(p.send_calls(), 1);
 }
 
 /// Review round 2, finding 6: a pin moves from cell 10 to 20 with the order unchanged, and the

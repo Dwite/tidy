@@ -102,8 +102,16 @@ pub struct RestoreRequest {
 
 /// What a human approves when they approve a Restore: the phone, the backup to send and its
 /// content, the phone state they were shown, and the pins of the backup's pages that tidy knew
-/// before the failed write.
-#[derive(Clone, PartialEq, Eq)]
+/// before the failed write. The offer is single-use. A Restore consumes it.
+///
+/// ```compile_fail,E0599
+/// use tidy_engine::RestoreOffer;
+///
+/// fn duplicate(offer: RestoreOffer) -> (RestoreOffer, RestoreOffer) {
+///     (offer.clone(), offer)
+/// }
+/// ```
+#[derive(PartialEq, Eq)]
 pub struct RestoreOffer {
     udid: Udid,
     backup: BackupId,
@@ -196,15 +204,20 @@ impl Report {
         &self.conflicts
     }
 
-    /// Where the phone differs from the target, at the last readback of a write that ended
-    /// [`Recovery::Changed`]. Empty otherwise.
+    /// How the newest fresh readback differs from the target when the write ends in
+    /// [`Recovery::Changed`] and that readback is a mismatch. Empty otherwise.
     pub fn difference(&self) -> &[Mismatch] {
         &self.difference
     }
 
-    /// The Restore a human may approve after [`Recovery::Changed`]: pass it to [`restore`].
+    /// The Restore a human may approve after [`Recovery::Changed`].
     pub fn restore_offer(&self) -> Option<&RestoreOffer> {
         self.restore.as_ref()
+    }
+
+    /// Take the offer to pass to [`restore`] after the human approves it.
+    pub fn take_restore_offer(&mut self) -> Option<RestoreOffer> {
+        self.restore.take()
     }
 }
 
@@ -411,7 +424,7 @@ struct Run<'a, 'r, D, B> {
     /// A readback matched and the session took it.
     matched: bool,
     conflicts: Vec<Conflict>,
-    /// The mismatches of the last readback that was one.
+    /// The mismatches of the newest fresh readback, if it was a mismatch.
     difference: Vec<Mismatch>,
     warnings: Vec<Warning>,
 }
@@ -928,9 +941,10 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             }
         }
         self.newest = Some((reply, grid));
-        if let Verdict::Mismatch(m) = verdict {
-            self.difference = m;
-        }
+        self.difference = match verdict {
+            Verdict::Mismatch(m) => m,
+            _ => Vec::new(),
+        };
         observed
     }
 
@@ -945,12 +959,12 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             self.conflicts.extend(c);
         }
         let changed = outcome == Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed));
-        let restore = match (&self.job, &self.backup, &self.newest) {
+        let restore = match (self.job, &self.backup, &self.newest) {
             _ if !changed => None,
             // A Restore that went wrong offers the same backup again, against the phone now.
             (Job::Restore { offer, .. }, _, Some((now, _))) => Some(RestoreOffer {
                 seen: now.content_digest(),
-                ..offer.clone()
+                ..offer
             }),
             (Job::Apply { .. }, Some(backup), Some((now, _))) => {
                 self.before.as_ref().map(|before| RestoreOffer {
@@ -1050,7 +1064,8 @@ pub enum RecoverError {
 /// Recovery reads the whole window in `cfg`. A successful window has the state before followed
 /// by only the target's exact content, or only the target throughout. A window with only the
 /// state before closes as `NotApplied`. A failed read keeps the journal open. Every device call
-/// has `cfg`'s deadline. The store cuts a torn last line before it appends the journal end.
+/// has `cfg`'s deadline. Recovery checks the phone's identity before and after the window.
+/// The store cuts a torn last line before it appends the journal end.
 pub async fn recover<D: Device, B: Backups>(
     dev: &D,
     stores: &Stores<'_, B>,
@@ -1109,11 +1124,8 @@ pub async fn recover<D: Device, B: Backups>(
 /// The phone's content and grid over the whole settle window. A failed or superseded read
 /// counts as unreadable. The next read still runs.
 async fn observe<D: Device>(dev: &D, udid: &Udid, cfg: &ApplyConfig) -> Observed {
-    let looks = dev.looks();
-    match bounded(looks, cfg.deadline, Op::Identify, dev.identify()).await {
-        Ok(u) if u.same_device(udid) && dev.info().udid.same_device(udid) => {}
-        Ok(_) => return Observed::OtherDevice,
-        Err(_) => return Observed::Unreadable,
+    if let Some(refusal) = recovery_identity_failure(dev, udid, cfg).await {
+        return refusal;
     }
     let mut reads = Vec::with_capacity(usize::from(cfg.readbacks.max(1)));
     for i in 0..cfg.readbacks.max(1) {
@@ -1125,7 +1137,21 @@ async fn observe<D: Device>(dev: &D, udid: &Udid, cfg: &ApplyConfig) -> Observed
         .await;
         reads.push(observe_read(dev, cfg).await);
     }
-    Observed::Phone(reads)
+    recovery_identity_failure(dev, udid, cfg)
+        .await
+        .unwrap_or(Observed::Phone(reads))
+}
+
+async fn recovery_identity_failure<D: Device>(
+    dev: &D,
+    udid: &Udid,
+    cfg: &ApplyConfig,
+) -> Option<Observed> {
+    match bounded(dev.looks(), cfg.deadline, Op::Identify, dev.identify()).await {
+        Ok(u) if u.same_device(udid) && dev.info().udid.same_device(udid) => None,
+        Ok(_) => Some(Observed::OtherDevice),
+        Err(_) => Some(Observed::Unreadable),
+    }
 }
 
 /// Read the grid first so the icon state is the last look.
