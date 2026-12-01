@@ -16,12 +16,13 @@ use plist::{Dictionary, Value};
 
 use crate::id::{AnonId, DisplayId, FolderKey, ItemId, KeyAlloc, KeysExhausted, PageKey};
 use crate::item::{
-    Class, DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Tile, Widget, anon_id,
-    classify, icon_display_id, widget_display_id,
+    Class, DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Tile, Widget,
+    anon_hash, anon_id, classify, icon_display_id, widget_display_id,
 };
 use crate::keys::{Score, Side, unambiguous_matches};
 use crate::layout::{
-    Exact, Grid, Layout, LayoutError, Page, PageLock, Pins, ReadOnly, TopForm, check_grid,
+    Exact, Grid, Layout, LayoutError, MAX_PLACES, Page, PageLock, Pins, ReadOnly, TopForm,
+    check_grid,
 };
 use crate::nonempty::NonEmptyVec;
 use crate::place::place_page;
@@ -39,9 +40,16 @@ pub enum DecodeError {
     #[error(transparent)]
     KeysExhausted(#[from] KeysExhausted),
     /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) got a reply or a
-    /// draft other than the pair [`compare`](crate::compare()) matched. Nothing changed.
+    /// draft other than the pair
+    /// [`Session::compare_readback`](crate::Session::compare_readback) matched, or the phone
+    /// answered again since. Nothing changed.
     #[error("the reply or the draft is not the pair the readback matched")]
     NotVerified,
+    /// [`Session::compare_readback`](crate::Session::compare_readback) got a reply that is not
+    /// the last answer of the phone in the session's [`Looks`](crate::Looks). A later answer, an
+    /// error or a request since may show another state. Read again.
+    #[error("the reply is not the phone's last answer")]
+    NotTheLastLook,
     /// The grid has no cell, no dock slot or no folder slot, or more than 32 cells. Nothing
     /// decodes against it.
     #[error(transparent)]
@@ -445,7 +453,7 @@ fn dedupe_ids(dock: &mut [DockTile], pages: &mut [DraftPage], notes: &mut Vec<De
                 if reported.insert(d.clone()) {
                     notes.push(DecodeNote::DuplicateId(d.clone()));
                 }
-                AnonId::from_hash(raw.content_hash(), 0).base()
+                AnonId::from_hash(anon_hash(raw), 0).base()
             }
             ItemId::Anon(a) => a.base(),
             _ => return,
@@ -711,6 +719,8 @@ pub(crate) fn decode_value(
     let top_exact = (!top.unknown.is_empty()).then(|| Exact::of(&[Value::Dictionary(top.unknown)]));
     let read_only = if top_exact.is_some() {
         Some(ReadOnly::UnknownTopLevel)
+    } else if too_large(&dock, &pages) {
+        Some(ReadOnly::TooLarge)
     } else if grid_mismatch {
         Some(ReadOnly::GridMismatch)
     } else if dock_model_break {
@@ -725,6 +735,23 @@ pub(crate) fn decode_value(
     ))
 }
 
+/// Whether a container holds more entries, or a folder more pages, than tidy edits.
+fn too_large(dock: &[DockTile], pages: &[Arc<Page>]) -> bool {
+    let folder =
+        |f: &Folder| f.pages().len() > MAX_PLACES || f.pages().iter().any(|p| p.len() > MAX_PLACES);
+    dock.len() > MAX_PLACES
+        || pages.len() > MAX_PLACES
+        || dock
+            .iter()
+            .any(|t| matches!(t, DockTile::Folder(f) if folder(f)))
+        || pages.iter().any(|p| {
+            p.tiles().len() > MAX_PLACES
+                || p.tiles()
+                    .iter()
+                    .any(|t| matches!(t, Tile::Folder(f) if folder(f)))
+        })
+}
+
 fn exact_hash(e: Option<&Exact>) -> Option<u128> {
     e.map(|e| e.hash)
 }
@@ -732,7 +759,8 @@ fn exact_hash(e: Option<&Exact>) -> Option<u128> {
 /// Give each draft page a lock and a key (G5), and reuse unchanged pages from `prev`.
 ///
 /// A page with no tiles has no members to match on. It reuses a key only when its raw content
-/// (see `Page::exact`) is the same as the old page's.
+/// (see `Page::exact`) hashes the same as the old page's. The hash leaves out key order: it
+/// matches identity, and the page itself is reused only on `==`.
 fn build_pages(
     drafts: Vec<DraftPage>,
     prev: Prev<'_>,
@@ -797,7 +825,9 @@ fn build_pages(
                 lock,
                 exact: d.exact,
             };
-            // `==` compares raw dictionaries with `RawDict::same_repr` (see the dock above).
+            // `==` compares raw dictionaries and the page's raw entries (`Exact`) with
+            // `raw::same_repr`, every key counted: an old page is reused only when a write would
+            // send the same bytes for it (see the dock above).
             Ok(match m {
                 Some(j) if **old_pages[j] == page => old_pages[j].clone(),
                 _ => Arc::new(page),
@@ -823,6 +853,37 @@ mod tests {
             &mut KeyAlloc::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_folder_with_more_pages_than_a_place_can_name_is_view_only() {
+        let folder = |pages: usize| {
+            use std::fmt::Write as _;
+            let mut lists = String::new();
+            for n in 0..pages {
+                let _ = write!(
+                    lists,
+                    "<array><dict><key>bundleIdentifier</key><string>com.example.app{n}</string>\
+                     <key>displayIdentifier</key><string>com.example.app{n}</string></dict></array>"
+                );
+            }
+            format!(
+                "<array><array/><array><dict><key>displayName</key><string>F</string>\
+                 <key>listType</key><string>folder</string>\
+                 <key>iconLists</key><array>{lists}</array></dict></array></array>"
+            )
+        };
+        let pages_of = |l: &Layout| match &l.pages()[0].tiles()[0] {
+            Tile::Folder(f) => f.pages().len(),
+            other => panic!("{other:?}"),
+        };
+        let (at, _) = run(&folder(MAX_PLACES));
+        assert_eq!(at.read_only(), None);
+        assert_eq!(pages_of(&at), MAX_PLACES);
+        // One page more: shown in full, never written (G3).
+        let (over, _) = run(&folder(MAX_PLACES + 1));
+        assert_eq!(over.read_only(), Some(&ReadOnly::TooLarge));
+        assert_eq!(pages_of(&over), MAX_PLACES + 1);
     }
 
     #[test]

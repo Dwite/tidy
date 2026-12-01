@@ -40,7 +40,7 @@ pub enum Container {
     /// One page of a folder. `page` equal to the folder's page count means "a new last page".
     Folder {
         key: FolderKey,
-        page: u8,
+        page: usize,
     },
 }
 
@@ -48,7 +48,7 @@ pub enum Container {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Place {
     pub container: Container,
-    pub index: u8,
+    pub index: usize,
 }
 
 /// The kind of a container, for error messages.
@@ -70,7 +70,7 @@ pub enum EditError {
     #[error("no such folder {}", .0.get())]
     NoSuchFolder(FolderKey),
     #[error("folder {} has no page {page}", .folder.get())]
-    NoSuchFolderPage { folder: FolderKey, page: u8 },
+    NoSuchFolderPage { folder: FolderKey, page: usize },
     #[error("page {} is locked and cannot be edited", .0.get())]
     Locked(PageKey),
     #[error("index {index} is out of range, the container allows 0 to {max}")]
@@ -341,7 +341,7 @@ impl Work {
 
     /// Put `tile` at `to`. Refuses what the container cannot hold. `Layout::new` checks the rest.
     fn insert(&mut self, tile: Tile, to: Place) -> Result<(), EditError> {
-        let index = usize::from(to.index);
+        let index = to.index;
         let cannot = |t: &Tile, container| EditError::CannotHold {
             item: t.id(),
             container,
@@ -384,12 +384,11 @@ impl Work {
                 let f = self
                     .folder_mut(top, fi)
                     .ok_or(EditError::NoSuchFolder(key))?;
-                let fpage = usize::from(page);
-                if let Some(fp) = f.pages.get_mut(fpage) {
+                if let Some(fp) = f.pages.get_mut(page) {
                     let max = fp.len();
                     fp.0.insert(index, icon)
                         .map_err(|_| EditError::IndexOutOfRange { index, max })?;
-                } else if fpage == f.pages.len() && index == 0 {
+                } else if page == f.pages.len() && index == 0 {
                     f.pages.extend(NonEmptyVec::new(vec![icon]).map(FolderPage));
                 } else {
                     return Err(EditError::NoSuchFolderPage { folder: key, page });
@@ -400,9 +399,13 @@ impl Work {
     }
 
     /// Insert a one-tile page at `index` (counted after empty pages are gone).
-    fn insert_page(&mut self, tile: Tile, index: u8, keys: &mut KeyAlloc) -> Result<(), EditError> {
+    fn insert_page(
+        &mut self,
+        tile: Tile,
+        index: usize,
+        keys: &mut KeyAlloc,
+    ) -> Result<(), EditError> {
         self.drop_empty_pages();
-        let index = usize::from(index);
         if index > self.pages.len() {
             return Err(EditError::IndexOutOfRange {
                 index,
@@ -436,7 +439,7 @@ impl Layout {
             }
             if to.index != 0 {
                 return Err(EditError::IndexOutOfRange {
-                    index: usize::from(to.index),
+                    index: to.index,
                     max: 0,
                 });
             }
@@ -456,7 +459,7 @@ impl Layout {
     pub(crate) fn move_to_new_page(
         &self,
         item: &ItemId,
-        index: u8,
+        index: usize,
         keys: &mut KeyAlloc,
     ) -> Result<Layout, EditError> {
         let mut w = Work::open(self)?;
@@ -505,7 +508,7 @@ impl Layout {
     pub(crate) fn from_library_to_new_page(
         &self,
         icon: Icon,
-        index: u8,
+        index: usize,
         keys: &mut KeyAlloc,
     ) -> Result<Layout, EditError> {
         let mut w = Work::open(self)?;
@@ -706,7 +709,7 @@ mod tests {
         out
     }
 
-    fn at(container: Container, index: u8) -> Place {
+    fn at(container: Container, index: usize) -> Place {
         Place { container, index }
     }
 

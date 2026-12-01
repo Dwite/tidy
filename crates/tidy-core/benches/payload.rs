@@ -79,7 +79,7 @@ fn inventory(layout: &Layout) -> tidy_core::Inventory {
 
 fn bench(c: &mut Criterion) {
     let reply = source();
-    let session = Session::read(&reply, Arc::new(Grid::default()))
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
         .expect("the state decodes")
         .0;
     let layout = session.base().clone();

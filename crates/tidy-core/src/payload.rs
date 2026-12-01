@@ -790,9 +790,15 @@ mod tests {
             <key>today</key><dict/></dict>",
         );
         let grid = Arc::new(Grid::default());
-        let good_session = Session::read(&good, grid.clone()).unwrap().0;
+        let good_session = Session::read(&good, grid.clone(), &crate::Looks::new())
+            .unwrap()
+            .0;
         let good_layout = good_session.base().clone();
-        let view_only = Session::read(&unknown, grid).unwrap().0.base().clone();
+        let view_only = Session::read(&unknown, grid, &crate::Looks::new())
+            .unwrap()
+            .0
+            .base()
+            .clone();
         assert!(view_only.read_only().is_some());
 
         let lookup = crate::raw::RawMessage::parse(Bytes::from(
@@ -885,7 +891,9 @@ mod tests {
             edit: impl FnOnce(&Layout, &Inventory) -> Layout,
         ) -> Result<WirePayload, PayloadError> {
             let reply = doc(reply);
-            let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+            let session = Session::read(&reply, Arc::new(Grid::default()), &crate::Looks::new())
+                .unwrap()
+                .0;
             let inv = inventory(ids);
             let udid = Udid::parse("00000000-0000000000000000").unwrap();
             let v = validate(
@@ -1019,12 +1027,13 @@ mod tests {
                 &["x.big", "x.a"],
                 |base, _| {
                     let other = doc("<array><array/><array><string>x.a</string></array></array>");
-                    let locked = Session::read(&other, Arc::new(Grid::default()))
-                        .unwrap()
-                        .0
-                        .base()
-                        .pages()[0]
-                        .clone();
+                    let locked =
+                        Session::read(&other, Arc::new(Grid::default()), &crate::Looks::new())
+                            .unwrap()
+                            .0
+                            .base()
+                            .pages()[0]
+                            .clone();
                     assert!(locked.lock().is_some());
                     Layout::new(
                         base.grid().clone(),
@@ -1065,12 +1074,13 @@ mod tests {
                         "<array><array/><array>{}<string>x.a</string></array></array>",
                         app("x.b")
                     ));
-                    let locked = Session::read(&other, Arc::new(Grid::default()))
-                        .unwrap()
-                        .0
-                        .base()
-                        .pages()[0]
-                        .clone();
+                    let locked =
+                        Session::read(&other, Arc::new(Grid::default()), &crate::Looks::new())
+                            .unwrap()
+                            .0
+                            .base()
+                            .pages()[0]
+                            .clone();
                     assert!(locked.lock().is_some());
                     Layout::new(
                         base.grid().clone(),
@@ -1107,7 +1117,9 @@ mod tests {
                 d = app("x.d"),
                 e = app("x.e"),
             ));
-            let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+            let session = Session::read(&reply, Arc::new(Grid::default()), &crate::Looks::new())
+                .unwrap()
+                .0;
             let ids = ["x.a", "x.b", "x.c", "x.d", "x.e", "x.off1", "x.off2"];
             let inv = inventory(&ids);
             let udid = Udid::parse("00000000-0000000000000000").unwrap();

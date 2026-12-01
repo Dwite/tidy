@@ -85,7 +85,9 @@ fn typed_inventory(apps: &[(&str, &str)]) -> Result<Inventory, InventoryError> {
 }
 
 fn read_of(reply: RawReply) -> Read {
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     Read { reply, session }
 }
 
@@ -96,7 +98,7 @@ fn violations(src: &Read, inv: &Inventory, target: &Layout) -> Vec<Violation> {
         .unwrap_or_default()
 }
 
-fn page_place(l: &Layout, page: usize, index: u8) -> Place {
+fn page_place(l: &Layout, page: usize, index: usize) -> Place {
     Place {
         container: Container::Page(l.pages()[page].key()),
         index,
@@ -211,7 +213,9 @@ fn f3_a_source_is_bound_to_one_read() {
     });
     let a = locked("x.three");
     let b = locked("x.four");
-    let mut session = Session::read(&a, narrow.clone()).unwrap().0;
+    let mut session = Session::read(&a, narrow.clone(), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     let u = udid();
     assert_eq!(Source::of(&u, &session).reply(), &a);
     session.reread(&b, narrow).unwrap();

@@ -53,7 +53,7 @@ use crate::item::{DockTile, Folder, Icon, Tile, opaque_and_rewritten, raw_footin
 use crate::layout::{Grid, Layout, Page, Pins, ReadOnly};
 use crate::payload::{KeepRule, PageUuid, SelfCheckError, wire_icon, wire_widget};
 use crate::place::{Footing, place_page, placement_provable};
-use crate::raw::{RawDict, RawMessage, same_repr_value};
+use crate::raw::{RawDict, RawMessage, Volatile, same_repr};
 use crate::validate::{Validated, phone_cells};
 use crate::wire::{DatePrecision, StateForm, WriteLimits, date_survives_the_write};
 
@@ -140,12 +140,7 @@ pub(crate) fn check(
                 .locked
                 .get(&tp.key())
                 .ok_or(Fail::LockedPage(tp.key()))?;
-            let same = src.len() == wire.pages[i].len()
-                && src
-                    .iter()
-                    .zip(wire.pages[i])
-                    .all(|(a, b)| same_repr_value(a, b));
-            if !same {
+            if !same_repr(src, wire.pages[i], Volatile::Counted) {
                 return Err(Fail::LockedPage(tp.key()));
             }
             continue;

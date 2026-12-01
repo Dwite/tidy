@@ -1,6 +1,8 @@
-//! Bench skeleton for PR 3: `canon`, `fingerprint` and `compare` on a 15-page layout
-//! (O§12 row 3), key matching and `compare` on 15 pages of 300 folders, and the widget reflow
-//! transform on one page of 2000 widgets. No target numbers.
+//! Bench skeleton for PR 3: `canon`, `fingerprint` and the readback compare on a 15-page layout
+//! (O§12 row 3), key matching and the compare on 15 pages of 300 folders, and the widget reflow
+//! transform on one page of 2000 widgets. No target numbers. The compare runs as the app runs
+//! it, through `Session::compare_readback`, so each one also hashes the reply once (the proof
+//! and the last-answer check).
 //! Run `cargo bench -p tidy-core --bench compare`.
 //! States are synthetic and come from `tests/common/synth.rs`.
 
@@ -14,7 +16,33 @@ use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
 use plist::{Dictionary, Value};
 use synth::{Shape, reply, state};
-use tidy_core::{Grid, RawReply, ReadbackPolicy, Session, WriteFacts, canon, compare, fingerprint};
+use tidy_core::{
+    Grid, Looks, RawReply, ReadbackPolicy, Session, Verdict, WriteFacts, canon, fingerprint,
+};
+
+/// A session whose draft is `expect`, and `read` as its phone's last answer.
+struct Readback {
+    session: Session,
+    read: RawReply,
+}
+
+impl Readback {
+    fn new(expect: &RawReply, read: &RawReply) -> Self {
+        let looks = Looks::new();
+        let (session, _) = Session::read(expect, Arc::new(Grid::default()), &looks).unwrap();
+        looks.saw(read);
+        Self {
+            session,
+            read: read.clone(),
+        }
+    }
+
+    fn judge(&mut self, before: &RawReply, f: &WriteFacts, p: ReadbackPolicy) -> Verdict {
+        self.session
+            .compare_readback(&self.read, Arc::new(Grid::default()), before, f, &p)
+            .unwrap()
+    }
+}
 
 /// A list-form reply with an empty dock and one page of `n` small widgets with their own ids.
 /// The read lists them in reverse, and every other one lost its `uniqueIdentifier` (P25, P26).
@@ -68,6 +96,7 @@ fn bench(c: &mut Criterion) {
     let dock = [Shape::App, Shape::App, Shape::App];
     let layout = state(&dock, &fifteen_pages()).layout().clone();
     let full = reply(&dock, &fifteen_pages());
+    assert_eq!(*Readback::new(&full, &full).session.layout(), layout);
     let other = reply(&dock, &fifteen_pages()[..14]);
 
     c.bench_function("canon/15_pages", |b| b.iter(|| canon(black_box(&layout))));
@@ -78,27 +107,21 @@ fn bench(c: &mut Criterion) {
 
     let facts = WriteFacts::default();
     let policy = ReadbackPolicy::default();
+    let mut exact = Readback::new(&full, &full);
     c.bench_function("compare/exact_15_pages", |b| {
-        b.iter(|| compare(&full, &layout, black_box(&other), &facts, &policy));
+        b.iter(|| exact.judge(black_box(&other), &facts, policy));
     });
+    let mut mismatch = Readback::new(&full, &other);
     c.bench_function("compare/mismatch_15_pages", |b| {
-        b.iter(|| compare(black_box(&other), &layout, &full, &facts, &policy));
+        b.iter(|| mismatch.judge(black_box(&full), &facts, policy));
     });
 
     let target = widget_page(2000, false);
-    let (session, _) = Session::read(&target, Arc::new(Grid::default())).unwrap();
     let reflowed = widget_page(2000, true);
     let before = reply(&dock, &fifteen_pages()[..1]);
+    let mut reflow = Readback::new(&target, &reflowed);
     c.bench_function("compare/reflow_2000_widgets", |b| {
-        b.iter(|| {
-            compare(
-                black_box(&reflowed),
-                session.layout(),
-                &before,
-                &facts,
-                &policy,
-            )
-        });
+        b.iter(|| reflow.judge(black_box(&before), &facts, policy));
     });
 
     // Every folder of a re-read is a key-matching candidate of the base's folders.
@@ -108,10 +131,10 @@ fn bench(c: &mut Criterion) {
     c.bench_function("reread/300_folders", |b| {
         b.iter(|| session.reread(black_box(&folders), Arc::new(Grid::default())));
     });
-    let layout = session.layout().clone();
     let fewer = reply(&dock, &pages[..14]);
+    let mut few = Readback::new(&folders, &fewer);
     c.bench_function("compare/mismatch_300_folders", |b| {
-        b.iter(|| compare(black_box(&fewer), &layout, &folders, &facts, &policy));
+        b.iter(|| few.judge(black_box(&folders), &facts, policy));
     });
 }
 

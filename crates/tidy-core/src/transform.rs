@@ -52,7 +52,7 @@ use crate::id::{BundleId, Cell, DisplayId};
 use crate::item::{Class, IconKind, Shape, WidgetBody, classify, widget_display_id};
 use crate::layout::Grid;
 use crate::place::place_shapes;
-use crate::raw::{RawDict, same_content, value_hash};
+use crate::raw::{RawDict, same_content, value_hash, visible};
 
 /// The fields `SingleWidgetIdMissing` may fill.
 const WIDGET_IDS: [&str; 2] = ["uniqueIdentifier", "userSelectedElementIdentifier"];
@@ -131,7 +131,7 @@ pub(crate) fn same_list(a: &[Value], b: &[Value]) -> bool {
 }
 
 /// How many times each string occurs in a tree: every string value and every dictionary key, at
-/// any depth.
+/// any depth, apart from the volatile field and all it holds ([`visible`]).
 #[derive(Debug, Default)]
 pub(crate) struct Census<'a>(HashMap<&'a str, usize>);
 
@@ -144,7 +144,7 @@ impl<'a> Census<'a> {
                 Value::String(s) => *out.entry(s.as_str()).or_default() += 1,
                 Value::Array(a) => work.extend(a),
                 Value::Dictionary(d) => {
-                    for (k, x) in d {
+                    for (k, x) in visible(d) {
                         *out.entry(k.as_str()).or_default() += 1;
                         work.push(x);
                     }

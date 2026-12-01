@@ -35,7 +35,9 @@ use plist::{Dictionary, Value};
 use proptest::prelude::*;
 use proptest::sample::Index;
 use proptest::test_runner::{FileFailurePersistence, RngSeed};
-use tidy_core::{Grid, RawReply, ReadbackPolicy, Session, Unproven, Verdict, WriteFacts, compare};
+use tidy_core::{Grid, RawReply, ReadbackPolicy, Unproven, Verdict, WriteFacts};
+
+use common::judge::Judge;
 
 // ---- the target -------------------------------------------------------------------------------
 
@@ -435,10 +437,8 @@ fn before_of(target: &Value) -> Value {
 }
 
 fn verdict(read: &Value, target: &Value, grid: &Grid) -> Verdict {
-    let (session, _) = Session::read(&reply(target), Arc::new(grid.clone())).unwrap();
-    compare(
+    Judge::with_grid(&reply(target), Arc::new(grid.clone())).judge(
         &reply(read),
-        session.layout(),
         &reply(&before_of(target)),
         &WriteFacts::default(),
         &ReadbackPolicy::default(),

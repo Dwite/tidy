@@ -12,6 +12,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::id::BundleId;
+use crate::looks::Looks;
 use crate::raw::{RawMessage, RawReply};
 
 /// A device UDID. Display and Debug show only the first and last 4 characters (nothing for a short one), so
@@ -255,9 +256,16 @@ pub enum DeviceError {
 ///
 /// Every reply is raw. A reply that is a SpringBoard error envelope is `DeviceError::DeviceSaid`, never
 /// a value for decode (G4).
+///
+/// Every call that sends a request records the phone's answer in [`Device::looks`], whatever it is: a
+/// reply, an error envelope, or a transport error or timeout once the request may have gone out. A
+/// [`Session`](crate::Session) made with these looks takes a proof only for the last answer.
 pub trait Device: Send + Sync {
     /// From discovery.
     fn info(&self) -> &DeviceInfo;
+
+    /// The record of this phone's answers. Hand it to [`Session::read`](crate::Session::read).
+    fn looks(&self) -> &Looks;
 
     /// The UDID the phone reports now, from lockdown. The caller compares it with [`Device::info`].
     fn identify(&self) -> impl Future<Output = Result<Udid, DeviceError>> + Send;

@@ -74,8 +74,8 @@ impl Read {
 
 pub fn read(dev: &mut SimDevice) -> Read {
     let reply = RawReply::parse(Bytes::from(dev.get_icon_state())).expect("the sim writes plists");
-    let (session, _) =
-        Session::read(&reply, Arc::new(Grid::default())).expect("the sim state decodes");
+    let (session, _) = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .expect("the sim state decodes");
     Read { reply, session }
 }
 

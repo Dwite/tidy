@@ -5,6 +5,8 @@
 //! core edit ops, validates it, builds the payload, sends it to the sim and decodes what the sim
 //! reads back.
 
+#[path = "common/judge.rs"]
+mod judge;
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
 
@@ -413,7 +415,7 @@ fn edit(
         let place = |k: u16, idx: u16| {
             pick(&cs, k).map(|container| Place {
                 container,
-                index: u8::try_from(idx % 14).unwrap_or(0),
+                index: usize::from(idx % 14),
             })
         };
         match op {
@@ -461,7 +463,7 @@ fn edit(
             }
             6 => {
                 if let Some(it) = pick(&all, a) {
-                    let _ = session.move_to_new_page(&it, u8::try_from(b % 4).unwrap_or(0));
+                    let _ = session.move_to_new_page(&it, usize::from(b % 4));
                 }
             }
             7 => {
@@ -534,9 +536,13 @@ fn agree(case: &Case, flags: WireFlags, allow: Allow, prune: bool) -> Result<(),
     }
     let src = read(&mut dev);
     let inv = inventory(&dev);
-    let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()))
-        .unwrap()
-        .0;
+    let mut session = Session::read(
+        &src.reply,
+        std::sync::Arc::new(tidy_core::Grid::default()),
+        &tidy_core::Looks::new(),
+    )
+    .unwrap()
+    .0;
     with_validator(&src, &inv, flags, |v| {
         edit(&mut session, Some(v), &inv, allow, steps);
     });
@@ -618,7 +624,7 @@ proptest! {
         let mut dev = phone(&profile(p), seed, pages, folders, widgets);
         let src = read(&mut dev);
         let inv = inventory(&dev);
-        let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default())).unwrap().0;
+        let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()), &tidy_core::Looks::new()).unwrap().0;
         let flags = WireFlags::default();
         with_validator(&src, &inv, flags, |v| edit(&mut session, Some(v), &inv, ALL, &steps));
         let built = payload(&src, &inv, session.layout(), flags);
@@ -663,7 +669,7 @@ proptest! {
         let mut dev = phone(&profile(p), seed, pages, folders, widgets);
         let src = read(&mut dev);
         let inv = inventory(&dev);
-        let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default())).unwrap().0;
+        let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()), &tidy_core::Looks::new()).unwrap().0;
         let flags = WireFlags::default();
         with_validator(&src, &inv, flags, |v| edit(&mut session, Some(v), &inv, ALL, &steps));
         let built = payload(&src, &inv, session.layout(), flags);
@@ -712,7 +718,7 @@ proptest! {
         let mut dev = phone(&profile(p), seed, pages, folders, widgets);
         let src = read(&mut dev);
         let inv = inventory(&dev);
-        let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default())).unwrap().0;
+        let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()), &tidy_core::Looks::new()).unwrap().0;
         let layout = session.layout().clone();
         for (k, cell) in pins {
             let ids: Vec<ItemId> = layout.pages().iter().flat_map(|pg| pg.tiles().iter().map(Tile::id)).collect();
@@ -1070,9 +1076,13 @@ fn twisted(dev: &mut SimDevice, t: Twist) -> sim_kit::Read {
     let mut bytes = Vec::new();
     value.to_writer_binary(&mut bytes).unwrap();
     let reply = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).unwrap();
-    let session = Session::read(&reply, std::sync::Arc::new(tidy_core::Grid::default()))
-        .unwrap()
-        .0;
+    let session = Session::read(
+        &reply,
+        std::sync::Arc::new(tidy_core::Grid::default()),
+        &tidy_core::Looks::new(),
+    )
+    .unwrap()
+    .0;
     sim_kit::Read { reply, session }
 }
 
@@ -1386,9 +1396,13 @@ fn refuse_or_land(
     let Some(inv) = try_inventory(&dev) else {
         return Ok(Ended::Refused);
     };
-    let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()))
-        .unwrap()
-        .0;
+    let mut session = Session::read(
+        &src.reply,
+        std::sync::Arc::new(tidy_core::Grid::default()),
+        &tidy_core::Looks::new(),
+    )
+    .unwrap()
+    .0;
     // Edits are not undone when validation refuses them: any layout an edit makes is a target.
     edit(&mut session, None, &inv, ALL, steps);
     let target = dropped(session.layout(), t);
@@ -1574,6 +1588,11 @@ fn without_clip(dev: &mut SimDevice) -> usize {
 const UNREPORTED_CLIP: &str = "5EC10000-0000-4000-8000-0000000000C9";
 
 /// The comparator's verdict on `back` after `built` went out for `target` from `src`.
+///
+/// The comparator is crate-private: a session judges, its draft the target. The target here is
+/// made through `Layout::new` ([`dropped`]), which no session edit reaches, so the session reads
+/// the payload's own tree instead: its dock and pages in the list form a read returns. The
+/// self-check proved that tree decodes to `target`; the canonical forms must match here too.
 fn readback(
     back: &sim_kit::Read,
     target: &Layout,
@@ -1586,13 +1605,25 @@ fn readback(
         built.ignored().iter().map(|d| bundle(d.as_str())),
         inv.home_eligible(true).map(|a| a.bundle.clone()),
     );
-    tidy_core::compare(
-        &back.reply,
-        target,
-        &src.reply,
-        &facts,
-        &ReadbackPolicy::strict(),
-    )
+    let state = built.state().as_dictionary().expect("the dictionary form");
+    let mut top = vec![state["buttonBar"].clone()];
+    top.extend(
+        state["iconLists"]
+            .as_array()
+            .expect("pages")
+            .iter()
+            .cloned(),
+    );
+    let mut bytes = Vec::new();
+    Value::Array(top).to_writer_binary(&mut bytes).unwrap();
+    let expect = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).unwrap();
+    let mut j = judge::Judge::new(&expect);
+    assert_eq!(
+        tidy_core::canon(j.session.layout()),
+        tidy_core::canon(target),
+        "the payload's tree is the target"
+    );
+    j.judge(&back.reply, &src.reply, &facts, &ReadbackPolicy::strict())
 }
 
 /// The governing property: for any source read, any change of the phone between the read and
@@ -1681,10 +1712,13 @@ fn r6_f1_an_edited_page_is_checked_cell_by_cell() {
         let mut dev = SimDevice::new(state, quirks);
         let src = read(&mut dev);
         let inv = inventory(&dev);
-        let mut session =
-            Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()))
-                .unwrap()
-                .0;
+        let mut session = Session::read(
+            &src.reply,
+            std::sync::Arc::new(tidy_core::Grid::default()),
+            &tidy_core::Looks::new(),
+        )
+        .unwrap()
+        .0;
         let b = ItemId::Display(DisplayId::parse("x.b").unwrap());
         let page = Container::Page(session.layout().pages()[0].key());
         session

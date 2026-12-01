@@ -11,16 +11,19 @@ use std::sync::Arc;
 use plist::Value;
 
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
-use crate::item::{DockTile, Folder, Tile};
+use crate::item::{DockTile, Folder, FolderPage, Tile};
 use crate::place::{PlaceError, place_page};
-use crate::raw::{RawDict, entries_hash};
+use crate::raw::{RawDict, Volatile, entries_hash, same_repr};
 
 /// The raw content of a container that holds something decode does not fully model (a bare
 /// string, a widget-like entry in a folder or the dock, an empty or malformed folder page).
 ///
 /// Such a container is locked or read-only, so no edit changes it, and the draft keeps the
 /// entries of the read it came from. The target of a write holds them as they are (O§6).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// `==` is [`same_repr`] with every key counted: true only when the write path would send the
+/// same bytes. Decode reuses an earlier page only then.
+#[derive(Clone, Debug)]
 pub(crate) struct Exact {
     /// [`entries_hash`] of every entry, in order. Canonical keys (G5) use it.
     pub(crate) hash: u128,
@@ -35,11 +38,42 @@ impl Exact {
             entries: Arc::from(entries),
         }
     }
+
+    /// No one changed it: the same entries, apart from the volatile field at any depth.
+    /// `replay` uses this.
+    pub(crate) fn unchanged(&self, other: &Self) -> bool {
+        self.same(other, Volatile::Skipped)
+    }
+
+    /// The raw entries of two versions of one container (the dock or a page) are unchanged:
+    /// both modeled whole, or both kept raw and [`Exact::unchanged`]. `diff` and `replay` judge
+    /// every container's unmodeled content with this one predicate.
+    pub(crate) fn both_unchanged(a: Option<&Self>, b: Option<&Self>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.unchanged(b),
+            _ => false,
+        }
+    }
+
+    fn same(&self, other: &Self, v: Volatile) -> bool {
+        // The hash leaves out key order and the volatile field, so it is a filter only.
+        Arc::ptr_eq(&self.entries, &other.entries)
+            || (self.hash == other.hash && same_repr(&self.entries, &other.entries, v))
+    }
+}
+
+impl PartialEq for Exact {
+    fn eq(&self, other: &Self) -> bool {
+        self.same(other, Volatile::Counted)
+    }
 }
 
 /// The top-level form of the reply a layout came from (spec §2.2). The target of a write is
 /// compared in this form, so a read in another form is a mismatch (O§6).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// `==` compares a verbatim reply with [`same_repr`], every key counted, as [`Exact`] does.
+#[derive(Clone, Debug)]
 pub(crate) enum TopForm {
     /// `[dock, page, ...]`, the form a phone sends. Also the form of a layout no read made.
     List,
@@ -49,6 +83,26 @@ pub(crate) enum TopForm {
     /// whole reply as the phone sent it.
     Verbatim(Arc<Value>),
 }
+
+impl PartialEq for TopForm {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::List, Self::List) => true,
+            (Self::Dict { ignored: a }, Self::Dict { ignored: b }) => a == b,
+            (Self::Verbatim(a), Self::Verbatim(b)) => same_repr(
+                std::slice::from_ref(a),
+                std::slice::from_ref(b),
+                Volatile::Counted,
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// The most entries one container holds, and the most pages one folder has, in a layout tidy
+/// edits. A larger layout is view-only ([`ReadOnly::TooLarge`]), and [`Layout::new`] refuses one.
+/// Nothing is cut to fit.
+pub const MAX_PLACES: usize = 256;
 
 /// Where the grid numbers came from.
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +257,19 @@ impl Page {
         self.lock.as_ref()
     }
 
+    /// The page's entries as the phone sent them, when decode did not fully model the page (see
+    /// [`Page::lock`]). `None` for a page decode modeled whole.
+    pub fn raw_entries(&self) -> Option<&[Value]> {
+        self.exact.as_ref().map(|e| &*e.entries)
+    }
+
+    /// No one changed what the page holds apart from its tiles and pins: the same lock, and the
+    /// same raw entries ([`Exact::unchanged`]) when decode did not fully model it. A page with
+    /// no modeled tile can differ here only. `diff` and `replay` both use this.
+    pub(crate) fn same_untiled(&self, other: &Self) -> bool {
+        self.lock == other.lock && Exact::both_unchanged(self.exact.as_ref(), other.exact.as_ref())
+    }
+
     /// No items at all. A locked page is never empty: it holds the item that locked it, even
     /// when that item has no tile (a bare string, say).
     pub(crate) fn is_empty(&self) -> bool {
@@ -219,6 +286,9 @@ pub enum ReadOnly {
     GridMismatch,
     /// The dock holds an item the dock types cannot hold, such as a widget.
     DockDoesNotFitModel,
+    /// A container holds more entries, or a folder more pages, than tidy edits
+    /// ([`MAX_PLACES`]). Tidy shows such a shape and never writes it (G3).
+    TooLarge,
 }
 
 /// A layout breaks a limit. See [`Layout::new`].
@@ -254,6 +324,9 @@ pub enum LayoutError {
         found: usize,
         max: u8,
     },
+    /// A folder has more pages, or a locked page more tiles, than tidy edits.
+    #[error("{found} entries in one container, tidy edits at most {MAX_PLACES}")]
+    TooManyEntries { found: usize },
 }
 
 /// The Home Screen. Fields are private.
@@ -280,6 +353,8 @@ impl Layout {
     /// - the dock has at most `dock_slots` items, the layout at most `max_pages` pages (P15, P16);
     /// - page keys and item ids are unique, over the dock, pages and folders;
     /// - every folder has a page, and no folder page is over `folder_page_slots`;
+    /// - no folder has more than [`MAX_PLACES`] pages, and no locked page or locked folder page
+    ///   more than [`MAX_PLACES`] entries;
     /// - every page places in 2-D with its pins ([`place_page`], P16);
     /// - every pin is on a pinnable tile of its page.
     ///
@@ -362,6 +437,20 @@ impl Layout {
         self.dock_exact.as_ref()
     }
 
+    /// The dock's entries as the phone sent them, when decode did not fully model the dock (an
+    /// item no dock type holds, such as a nested list). Such a layout is view-only
+    /// ([`ReadOnly::DockDoesNotFitModel`]). `None` for a dock decode modeled whole.
+    pub fn dock_raw_entries(&self) -> Option<&[Value]> {
+        self.dock_exact.as_ref().map(|e| &*e.entries)
+    }
+
+    /// No one changed what the dock holds apart from its tiles: the same raw entries
+    /// ([`Exact::unchanged`]) when decode did not fully model it, as [`Page::same_untiled`] for
+    /// a page. `diff` and `replay` both use this.
+    pub(crate) fn same_untiled_dock(&self, other: &Self) -> bool {
+        Exact::both_unchanged(self.dock_exact(), other.dock_exact())
+    }
+
     pub(crate) fn top_exact(&self) -> Option<&Exact> {
         self.top_exact.as_ref()
     }
@@ -418,6 +507,11 @@ fn check_folder(
     for icon in f.icons() {
         claim(ids, icon.id.clone())?;
     }
+    let widest = f.pages.iter().map(FolderPage::len).max().unwrap_or(0);
+    let found = f.pages.len().max(widest);
+    if found > MAX_PLACES {
+        return Err(LayoutError::TooManyEntries { found });
+    }
     if let Some(g) = limits {
         if f.pages.is_empty() {
             return Err(LayoutError::EmptyFolder(f.key));
@@ -445,6 +539,11 @@ fn check_dock_tile(t: &DockTile, g: &Grid, ids: &mut HashSet<ItemId>) -> Result<
 }
 
 fn check_page(p: &Page, g: &Grid, ids: &mut HashSet<ItemId>) -> Result<(), LayoutError> {
+    if p.tiles.len() > MAX_PLACES {
+        return Err(LayoutError::TooManyEntries {
+            found: p.tiles.len(),
+        });
+    }
     let limits = p.lock.is_none().then_some(g);
     for t in &p.tiles {
         match t {
@@ -521,6 +620,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(l.pages().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_with_more_pages_than_a_place_can_name_is_refused() {
+        let mut k = KeyAlloc::new();
+        let numbers: Vec<[u32; 1]> = (0..=u32::try_from(MAX_PLACES).unwrap())
+            .map(|n| [n])
+            .collect();
+        let pages: Vec<&[u32]> = numbers.iter().map(<[u32; 1]>::as_slice).collect();
+        let at = folder(&mut k, &pages[..MAX_PLACES]);
+        let p = page(&mut k, vec![Tile::Folder(at)]);
+        assert!(new(vec![], vec![p]).is_ok());
+        let over = folder(&mut k, &pages);
+        let p = page(&mut k, vec![Tile::Folder(over.clone())]);
+        assert_eq!(
+            new(vec![], vec![p]),
+            Err(LayoutError::TooManyEntries {
+                found: MAX_PLACES + 1
+            })
+        );
+        assert_eq!(
+            new(vec![DockTile::Folder(over)], vec![]),
+            Err(LayoutError::TooManyEntries {
+                found: MAX_PLACES + 1
+            })
+        );
     }
 
     #[test]

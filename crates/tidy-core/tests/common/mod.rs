@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod dates;
+pub mod judge;
 pub mod synth;
 pub mod xml;
 
@@ -62,7 +63,8 @@ pub fn load(name: &str) -> RawReply {
 
 /// The layout of a first read of `reply`, with the default grid.
 pub fn read_layout(reply: &RawReply) -> Result<(Layout, Vec<DecodeNote>), DecodeError> {
-    Session::read(reply, Arc::new(Grid::default())).map(|(s, notes)| (s.layout().clone(), notes))
+    Session::read(reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .map(|(s, notes)| (s.layout().clone(), notes))
 }
 
 pub fn decode_fixture(name: &str) -> (Layout, Vec<DecodeNote>) {

@@ -856,33 +856,63 @@ impl RawDict {
         Self::new(out)
     }
 
-    /// Same representation: the write path would send the same plist for both.
-    ///
-    /// Stricter than `plist` equality, which ignores dictionary key order and compares reals
-    /// with `f64` `==`. Here dictionaries match only with the same keys in the same order, and
-    /// reals match by bit pattern: `0.0` and `-0.0` differ, a NaN matches the same NaN.
-    /// Integers match by value, so `-1` and `u64::MAX` differ. Dates, data, strings, booleans and
-    /// UIDs match exactly. Arrays match element by element, in order.
+    /// Same representation: the write path would send the same plist for both. See
+    /// [`same_repr`]; every key counts.
     pub fn same_repr(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || same_repr_dict(&self.0, &other.0)
+        same_repr_dict(&self.0, &other.0, Volatile::Counted)
+    }
+
+    /// No one changed it: [`same_repr`] with the volatile field left out at every depth.
+    /// `diff` and `replay` use this.
+    pub(crate) fn unchanged(&self, other: &Self) -> bool {
+        same_repr_dict(&self.0, &other.0, Volatile::Skipped)
     }
 }
 
-/// Iterative, so a deep value cannot overflow the stack. See [`RawDict::same_repr`].
-fn same_repr_dict(a: &Dictionary, b: &Dictionary) -> bool {
-    let mut work: Vec<(&Value, &Value)> = Vec::new();
-    push_dict_pairs(a, b, &mut work) && same_repr_work(work)
+/// Whether [`same_repr`] counts the volatile field (see [`volatile`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Volatile {
+    /// Every key counts: the write path sends the same bytes for both. Model `==` and decode's
+    /// reuse of an earlier read use this.
+    Counted,
+    /// The volatile field is left out at every depth, by key: no one but the phone changed the
+    /// value. `diff` and `replay` use this.
+    Skipped,
 }
 
-/// [`RawDict::same_repr`] for any value: a bare string in a list, say.
-pub(crate) fn same_repr_value(a: &Value, b: &Value) -> bool {
-    same_repr_work(vec![(a, b)])
+/// The one representation equality: whether the entries `a` and `b` are the same plists, in
+/// order, with the volatile
+/// field counted or not. Every check of "same bytes" or "unchanged" in decode, `diff`, `replay`
+/// and `Session` comes here. Only the readback ([`same_content`]) ignores key order, on purpose.
+///
+/// Stricter than `plist` equality, which ignores dictionary key order and compares reals with
+/// `f64` `==`. Here dictionaries match only with the same keys in the same order (the volatile
+/// field left out under [`Volatile::Skipped`]), and reals match by bit pattern: `0.0` and `-0.0`
+/// differ, a NaN matches the same NaN. Integers match by value, so `-1` and `u64::MAX` differ.
+/// Dates, data, strings, booleans and UIDs match exactly. Two value types never match. Arrays
+/// match element by element, in order.
+pub(crate) fn same_repr(a: &[Value], b: &[Value], v: Volatile) -> bool {
+    a.len() == b.len() && same_repr_pairs(a.iter().zip(b).collect(), v)
 }
 
-fn same_repr_work<'a>(mut work: Vec<(&'a Value, &'a Value)>) -> bool {
+/// Whether two dictionary key orders are the same under [`Volatile::Skipped`]: the volatile field
+/// left out. A folder keeps its key order apart from its dictionary.
+pub(crate) fn same_key_order(a: &[String], b: &[String]) -> bool {
+    let kept = |k: &&String| !volatile(k);
+    a.iter().filter(kept).eq(b.iter().filter(kept))
+}
+
+/// [`same_repr`] of two dictionaries.
+fn same_repr_dict(a: &Arc<Dictionary>, b: &Arc<Dictionary>, v: Volatile) -> bool {
+    let mut work = Vec::new();
+    Arc::ptr_eq(a, b) || (push_dict_pairs(a, b, v, &mut work) && same_repr_pairs(work, v))
+}
+
+/// Iterative, so a deep value cannot overflow the stack. See [`same_repr`].
+fn same_repr_pairs<'a>(mut work: Vec<(&'a Value, &'a Value)>, v: Volatile) -> bool {
     while let Some(pair) = work.pop() {
         let same = match pair {
-            (Value::Dictionary(x), Value::Dictionary(y)) => push_dict_pairs(x, y, &mut work),
+            (Value::Dictionary(x), Value::Dictionary(y)) => push_dict_pairs(x, y, v, &mut work),
             (Value::Array(x), Value::Array(y)) => {
                 work.extend(x.iter().zip(y));
                 x.len() == y.len()
@@ -905,22 +935,22 @@ fn same_repr_work<'a>(mut work: Vec<(&'a Value, &'a Value)>) -> bool {
     true
 }
 
-/// Compare lengths and keys in order, and queue the value pairs.
+/// Compare keys in order, and queue the value pairs. Under [`Volatile::Skipped`] the volatile
+/// field is not there.
 fn push_dict_pairs<'a>(
     a: &'a Dictionary,
     b: &'a Dictionary,
+    v: Volatile,
     work: &mut Vec<(&'a Value, &'a Value)>,
 ) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
-        if ka != kb {
-            return false;
+    let (mut xs, mut ys) = (entries(a, v), entries(b, v));
+    loop {
+        match (xs.next(), ys.next()) {
+            (None, None) => return true,
+            (Some((ka, va)), Some((kb, vb))) if ka == kb => work.push((va, vb)),
+            _ => return false,
         }
-        work.push((va, vb));
     }
-    true
 }
 
 impl RawDict {
@@ -958,33 +988,51 @@ pub(crate) fn value_hash(v: &Value) -> u128 {
 }
 
 /// The one field a write may change and no user sees: `iconModDate`, by key, with a value of
-/// any type. It is the only field a readback leaves out (O§6). A real phone read showed no
-/// other date field, so every other date compares exactly.
+/// any type, at any depth. It is the only field a readback leaves out (O§6), and the only one
+/// `diff` and `replay` do not count as a change ([`Volatile::Skipped`]). A real phone read showed
+/// no other date field, so every other date compares exactly.
+///
+/// The field and all it holds are invisible to every judgement: equality, hashes, the
+/// readback census, `diff`, `replay` and the transforms read a dictionary through [`visible`]
+/// (or [`entries`] with [`Volatile::Skipped`]). Only the write path and "same bytes"
+/// ([`Volatile::Counted`]) keep it, so the phone gets its bytes back.
 pub(crate) fn volatile(key: &str) -> bool {
     key == "iconModDate"
 }
 
+/// The entries of `d` a judgement sees: every one but the volatile field (see [`volatile`]),
+/// in order. Every walker over raw values reads a dictionary through this.
+pub(crate) fn visible(d: &Dictionary) -> impl Iterator<Item = (&String, &Value)> {
+    entries(d, Volatile::Skipped)
+}
+
+/// The entries of `d` in order: all of them under [`Volatile::Counted`], the [`visible`] ones
+/// under [`Volatile::Skipped`].
+fn entries(d: &Dictionary, v: Volatile) -> impl Iterator<Item = (&String, &Value)> {
+    d.iter()
+        .filter(move |(k, _)| v == Volatile::Counted || !volatile(k))
+}
+
 /// The readback equality (O§6): every key, every value and the order of every list must be
 /// equal. Only dictionary key order and the volatile field (see [`volatile`]) do not count.
+/// Key order is left out on purpose: the phone may write a dictionary back in another order.
+/// Nothing that decides "same bytes" or "unchanged" uses this; see [`same_repr`].
 /// Reals compare by bit pattern, integers by value, dates exactly, and two different value
 /// types never match. Iterative, so a deep value cannot overflow the stack.
 pub(crate) fn same_content(left: &Value, right: &Value) -> bool {
-    let kept = |d: &Dictionary| d.keys().filter(|k| !volatile(k)).count();
+    let kept = |d: &Dictionary| visible(d).count();
     let mut work: Vec<(&Value, &Value)> = vec![(left, right)];
     while let Some(pair) = work.pop() {
         let same = match pair {
             (Value::Dictionary(da), Value::Dictionary(db)) => {
                 kept(da) == kept(db)
-                    && da
-                        .iter()
-                        .filter(|(k, _)| !volatile(k))
-                        .all(|(k, va)| match db.get(k) {
-                            Some(vb) => {
-                                work.push((va, vb));
-                                true
-                            }
-                            _ => false,
-                        })
+                    && visible(da).all(|(k, va)| match db.get(k) {
+                        Some(vb) => {
+                            work.push((va, vb));
+                            true
+                        }
+                        _ => false,
+                    })
             }
             (Value::Array(xa), Value::Array(xb)) => {
                 work.extend(xa.iter().zip(xb));
@@ -1069,8 +1117,7 @@ impl Fnv128 {
     }
 
     fn open_dict<'a>(&mut self, d: &'a Dictionary, work: &mut Vec<Work<'a>>) {
-        let mut entries: Vec<(&'a String, &'a Value)> =
-            d.iter().filter(|(k, _)| !volatile(k)).collect();
+        let mut entries: Vec<(&'a String, &'a Value)> = visible(d).collect();
         self.tagged(b'D', &(entries.len() as u64).to_be_bytes());
         entries.sort_by(|a, b| a.0.cmp(b.0));
         for (k, v) in entries.into_iter().rev() {
@@ -1321,6 +1368,53 @@ mod tests {
         let a = raw(&[("elements", inner(false))]);
         let b = raw(&[("elements", inner(true))]);
         assert!(!a.same_repr(&b));
+    }
+
+    #[test]
+    fn unchanged_skips_icon_mod_date_at_every_depth_and_nothing_else() {
+        let item = |date: i64, swap: bool, extra: bool| {
+            let mut kv = vec![("x", Value::from(1)), ("iconModDate", Value::from(date))];
+            if extra {
+                kv.push(("z", Value::from(3)));
+            }
+            if swap {
+                kv.reverse();
+            }
+            let deep = Value::Dictionary(dict(&[("inner", Value::Dictionary(dict(&kv)))]));
+            raw(&[
+                ("iconModDate", Value::from(date)),
+                ("elements", Value::Array(vec![deep])),
+            ])
+        };
+        let a = item(1, false, false);
+        assert!(a.unchanged(&item(2, false, false)));
+        assert!(!a.same_repr(&item(2, false, false)));
+        // `iconModDate` moves, `x` stays first among the kept keys: still unchanged.
+        assert!(a.unchanged(&item(2, true, false)));
+        assert!(!a.unchanged(&item(1, false, true)));
+        assert!(!item(1, false, true).unchanged(&item(1, true, true)));
+        // Not there at all is the same as any value.
+        let bare = raw(&[("x", Value::from(1))]);
+        assert!(bare.unchanged(&raw(&[
+            ("iconModDate", Value::from(9)),
+            ("x", Value::from(1))
+        ])));
+    }
+
+    #[test]
+    fn same_repr_of_entries_sees_nested_key_order_and_types() {
+        let entries = |kv: &[(&str, Value)]| vec![Value::Array(vec![Value::Dictionary(dict(kv))])];
+        let xy = entries(&[("x", Value::from(1)), ("y", Value::from(2))]);
+        let yx = entries(&[("y", Value::from(2)), ("x", Value::from(1))]);
+        let real = entries(&[("x", Value::Real(1.0)), ("y", Value::from(2))]);
+        for v in [Volatile::Counted, Volatile::Skipped] {
+            assert!(same_repr(&xy, &xy.clone(), v));
+            assert!(!same_repr(&xy, &yx, v));
+            assert!(!same_repr(&xy, &real, v));
+            assert!(!same_repr(&xy, &[], v));
+        }
+        // `plist` equality ignores the key order.
+        assert_eq!(xy, yx);
     }
 
     #[test]

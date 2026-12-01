@@ -1,9 +1,11 @@
 //! The readback comparator (O§6, spec §8, G6, G8, G9, C7): exact by default, tolerance by
 //! named transform.
 //!
-//! [`compare`] answers one question after a write: what does the phone hold now? It takes the
-//! reply just read (`read`), the layout the write meant to produce (`expect`, the target), the
-//! reply read before the write (`before`), and what the write sent ([`WriteFacts`]).
+//! [`Session::compare_readback`](crate::Session::compare_readback) answers one question after a
+//! write: what does the phone hold now? It is the only way to judge a reply against a draft:
+//! the comparator below is crate-private. It takes the reply just read (`read`), the draft (the
+//! layout the write meant to produce, `expect`, the target), the reply read before the write
+//! (`before`), and what the write sent ([`WriteFacts`]).
 //!
 //! It compares raw trees, never a model of them. The target is the tree the write sends,
 //! in the top-level form of the read it came from (see `target`). Two trees are equal when every
@@ -31,16 +33,23 @@
 //! The canonical form ([`canon`](crate::canon())) keys pages and folders across reads (G5) and
 //! names what a mismatch holds. It never decides a match.
 //!
-//! The pure [`compare`] proves nothing about a session.
-//! [`Session::compare_readback`](crate::Session::compare_readback) runs it on a reply against the
-//! session's draft, and its `Match` carries a [`TargetHeld`] proof. With it
+//! Every `Match` carries a [`TargetHeld`] proof. With it
 //! [`Session::readback_after_apply`](crate::Session::readback_after_apply) gives every page and
-//! folder of the read the key of the draft page or folder it matched.
+//! folder of the read the key of the draft page or folder it matched. A judgement made outside
+//! a session would be a look at the phone the session never sees, so an older proof would
+//! outlive it: there is none. Review round 8 found one, and it does not compile now:
+//!
+//! ```compile_fail
+//! use tidy_core::compare::compare;
+//! ```
+//!
+//! ```compile_fail
+//! use tidy_core::compare;
+//! let _ = compare;
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-
-use sha2::{Digest, Sha256};
 
 use crate::canon::{Canon, CanonKey, KindTag, canon, non_empty};
 use crate::decode::{Prev, decode};
@@ -117,13 +126,11 @@ impl ReadbackPolicy {
 pub enum Verdict {
     /// The phone holds the target, within the listed tolerances. This is the only verdict that
     /// answers "the phone now holds the target". See [`Verdict::holds_target`]. `held` is what
-    /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) needs. Only
-    /// [`Session::compare_readback`](crate::Session::compare_readback) sets it. The pure
-    /// [`compare`] knows no session and no reply, so its `held` is `None`.
+    /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) needs.
     Match {
         tolerated: Vec<Tolerance>,
         unverified: Vec<Unverifiable>,
-        held: Option<TargetHeld>,
+        held: TargetHeld,
     },
     /// `read` equals `before`: the write did not land (yet).
     Unchanged,
@@ -148,10 +155,10 @@ impl Verdict {
         matches!(self, Verdict::Match { .. })
     }
 
-    /// The proof of a [`Verdict::Match`] from a session, else `None`.
+    /// The proof of a [`Verdict::Match`], else `None`.
     pub fn held(&self) -> Option<&TargetHeld> {
         match self {
-            Verdict::Match { held, .. } => held.as_ref(),
+            Verdict::Match { held, .. } => Some(held),
             _ => None,
         }
     }
@@ -182,42 +189,56 @@ pub enum Unproven {
 /// new key.
 /// [`Session::readback_after_apply`](crate::Session::readback_after_apply) takes the keys by
 /// position instead. So the proof binds the exact inputs: the SHA-256 of the reply bytes, the
-/// grid, the session, and the draft revision. The revision goes up on every edit, undo, redo
-/// and read, and never goes down, so no other reply, grid or draft can use it, also not a
-/// draft that an undo and a new edit made equal to the matched one.
+/// grid, the session, the draft revision and the phone's look. The revision goes up on every
+/// edit, undo, redo and read, and never goes down, so no other reply, grid or draft can use it,
+/// also not a draft that an undo and a new edit made equal to the matched one. The look is the
+/// number of the answer the reply was in [`Looks`](crate::Looks): any answer of the phone
+/// since, of any kind, voids the proof.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TargetHeld {
     reply: [u8; 32],
     grid: Arc<Grid>,
     session: u64,
     revision: u64,
+    look: u64,
 }
 
 // `Grid` is plain data whose `==` is reflexive (raw dictionaries compare with `same_repr`).
 impl Eq for TargetHeld {}
 
 impl TargetHeld {
-    pub(crate) fn new(reply: &RawReply, grid: Arc<Grid>, session: u64, revision: u64) -> Self {
+    /// `reply` is the SHA-256 of the reply bytes, `look` the number of its look.
+    pub(crate) fn new(
+        reply: [u8; 32],
+        grid: Arc<Grid>,
+        session: u64,
+        revision: u64,
+        look: u64,
+    ) -> Self {
         Self {
-            reply: Sha256::digest(reply.bytes()).into(),
+            reply,
             grid,
             session,
             revision,
+            look,
         }
     }
 
-    /// Whether this proof is for exactly these inputs.
+    /// Whether this proof is for exactly these inputs. `look` is the number of the last look
+    /// when its reply is `reply`, else `None`.
     pub(crate) fn is_for(
         &self,
-        reply: &RawReply,
+        reply: &[u8; 32],
         grid: &Grid,
         session: u64,
         revision: u64,
+        look: Option<u64>,
     ) -> bool {
         self.session == session
             && self.revision == revision
+            && look == Some(self.look)
             && *self.grid == *grid
-            && self.reply == <[u8; 32]>::from(Sha256::digest(reply.bytes()))
+            && self.reply == *reply
     }
 }
 
@@ -298,20 +319,23 @@ pub enum PitfallHint {
     GapsClosedOnPinnedPage,
 }
 
-/// Compare a readback with the target. See the module docs for the order of the checks.
-pub fn compare(
+/// Compare a readback with the target. See the module docs for the order of the checks. A
+/// `Match` carries `held`. Only [`Session::compare_readback`](crate::Session::compare_readback)
+/// calls this.
+pub(crate) fn compare(
     read: &RawReply,
     expect: &Layout,
     before: &RawReply,
     used: &WriteFacts,
-    p: &ReadbackPolicy,
+    p: ReadbackPolicy,
+    held: &TargetHeld,
 ) -> Verdict {
     let target = target_tree(expect, used);
     let (r, b) = (read.value(), before.value());
     let matched = |tolerated| Verdict::Match {
         tolerated,
         unverified: unverified(expect),
-        held: None,
+        held: held.clone(),
     };
 
     if same_content(r, &target) {
@@ -334,7 +358,7 @@ pub fn compare(
         target_census: Census::of(&target),
         before_census: Census::of(b),
         used,
-        policy: p,
+        policy: &p,
     };
     // G9: if `before` is also within the tolerances of the target, a read within them proves
     // nothing.

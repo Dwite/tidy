@@ -25,7 +25,8 @@ async fn icon_state_matches_the_sim_and_core_decodes_it() {
     let want = c.sim().get_icon_state();
     let got = s.read_icon_state().await.unwrap();
     assert_eq!(got.bytes().as_ref(), want.as_slice());
-    let (editing, _) = tidy_core::Session::read(&got, Arc::new(Grid::default())).unwrap();
+    let (editing, _) =
+        tidy_core::Session::read(&got, Arc::new(Grid::default()), s.looks()).unwrap();
     assert!(editing.layout().pages().len() >= 3);
 }
 

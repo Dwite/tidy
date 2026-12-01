@@ -269,17 +269,26 @@ impl Folder {
     /// is the one SpringBoard itself writes for a new folder.
     pub(crate) fn created(key: FolderKey, name: &str, first: Icon, second: Icon) -> Self {
         let page = NonEmptyVec::new(vec![first, second]).map(FolderPage);
+        let (rest, key_order) = Self::created_parts();
         Self {
             key,
             name: FolderName::Custom(Arc::from(name)),
             pages: page.into_iter().collect(),
-            rest: RawDict::new(plist::Dictionary::new()),
-            key_order: Arc::from(vec![
+            rest,
+            key_order,
+        }
+    }
+
+    /// `rest` and `key_order` of a folder made by an edit. `replay` makes a folder the same way.
+    pub(crate) fn created_parts() -> (RawDict, Arc<[String]>) {
+        (
+            RawDict::new(plist::Dictionary::new()),
+            Arc::from(vec![
                 "displayName".to_owned(),
                 "iconLists".to_owned(),
                 "listType".to_owned(),
             ]),
-        }
+        )
     }
 }
 
@@ -555,7 +564,13 @@ pub(crate) fn widget_display_id(raw: &RawDict) -> Option<DisplayId> {
 
 /// The id of an item with no usable display id. Occurrence 0. Decode fixes the occurrence.
 pub(crate) fn anon_id(raw: &RawDict) -> ItemId {
-    ItemId::Anon(AnonId::from_hash(raw.content_hash(), 0))
+    ItemId::Anon(AnonId::from_hash(anon_hash(raw), 0))
+}
+
+/// The content hash an anonymous id comes from. It leaves out the field the phone rewrites on
+/// its own at any depth ([`volatile`](crate::raw::volatile)), so such a rewrite keeps the id.
+pub(crate) fn anon_hash(raw: &RawDict) -> u128 {
+    raw.content_hash()
 }
 
 #[cfg(test)]

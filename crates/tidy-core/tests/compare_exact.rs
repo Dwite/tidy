@@ -9,8 +9,9 @@
 mod common;
 
 use plist::Value;
-use tidy_core::{DisplayId, ReadbackPolicy, Site, Tolerance, Verdict, WriteFacts, compare};
+use tidy_core::{DisplayId, ReadbackPolicy, Site, Tolerance, Verdict, WriteFacts};
 
+use common::judge::judge;
 use common::xml::{It, Spec, app, apps, clip, dict, raw, s, value, widget_with};
 
 fn spec(dock: Vec<It>, first: Vec<It>) -> Spec {
@@ -27,9 +28,9 @@ fn before_and_expect(dock: Vec<It>, first: Vec<It>) -> (Spec, Spec) {
 }
 
 fn run(read: &Spec, expect: &Spec, before: &Spec) -> Verdict {
-    compare(
+    judge(
         &read.reply(),
-        &expect.layout(),
+        &expect.reply(),
         &before.reply(),
         &WriteFacts::default(),
         &ReadbackPolicy::default(),

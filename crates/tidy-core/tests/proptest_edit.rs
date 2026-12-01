@@ -205,10 +205,7 @@ fn containers(l: &Layout) -> Vec<Container> {
     v.extend(l.pages().iter().map(|p| Container::Page(p.key())));
     for f in folders(l) {
         for page in 0..=f.pages().len() {
-            v.push(Container::Folder {
-                key: f.key(),
-                page: u8::try_from(page).unwrap(),
-            });
+            v.push(Container::Folder { key: f.key(), page });
         }
     }
     v
@@ -345,7 +342,7 @@ impl Run {
                 touches_locked = locked(page_of(before, &id)) || locked(container_page(before, c));
                 let to = Place {
                     container: c,
-                    index: *index,
+                    index: usize::from(*index),
                 };
                 self.session.move_item(&id, to).map(|_| ())
             }
@@ -353,7 +350,9 @@ impl Run {
                 let id = pick(&ids, *item)?;
                 touches_locked = locked(page_of(before, &id));
                 adds = Adds::Page;
-                self.session.move_to_new_page(&id, *index).map(|_| ())
+                self.session
+                    .move_to_new_page(&id, usize::from(*index))
+                    .map(|_| ())
             }
             Op::ToLibrary { item } => {
                 let id = pick(&ids, *item)?;
@@ -371,7 +370,7 @@ impl Run {
                 leaf_rule = Leaves::Plus;
                 let to = Place {
                     container: c,
-                    index: *index,
+                    index: usize::from(*index),
                 };
                 let r = self.session.from_library(icon.clone(), to).map(|_| ());
                 if r.is_ok() {
@@ -385,7 +384,7 @@ impl Run {
                 adds = Adds::Page;
                 let r = self
                     .session
-                    .from_library_to_new_page(icon.clone(), *index)
+                    .from_library_to_new_page(icon.clone(), usize::from(*index))
                     .map(|_| ());
                 if r.is_ok() {
                     self.library.retain(|i| i.id() != icon.id());
@@ -517,7 +516,9 @@ impl Run {
             .expect("a synthetic state decodes");
         if usize::from(alt) == self.base_reply {
             // Same reply as the base: keep what a session with no edits keeps.
-            let mut fresh = Session::read(r, Arc::new(Grid::default())).unwrap().0;
+            let mut fresh = Session::read(r, Arc::new(Grid::default()), &tidy_core::Looks::new())
+                .unwrap()
+                .0;
             let fresh_base = fresh.layout().clone();
             fresh.reread(r, Arc::new(Grid::default())).unwrap();
             assert_eq!(

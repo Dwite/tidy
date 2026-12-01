@@ -10,10 +10,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use plist::Value;
 use tidy_core::{
-    DisplayId, Grid, ItemId, RawReply, ReadbackPolicy, Session, Site, Tolerance, Unproven, Verdict,
-    WriteFacts, compare,
+    DisplayId, Grid, ItemId, Looks, RawReply, ReadbackPolicy, Session, Site, Tolerance, Unproven,
+    Verdict, WriteFacts,
 };
 
+use common::judge::judge;
 use common::xml::{It, Spec, app, apps, clip, dict, raw, s, widget_with};
 
 fn did(s: &str) -> DisplayId {
@@ -21,10 +22,9 @@ fn did(s: &str) -> DisplayId {
 }
 
 fn run(read: &RawReply, expect: &RawReply, before: &RawReply) -> Verdict {
-    let (session, _) = Session::read(expect, Arc::new(Grid::default())).unwrap();
-    compare(
+    judge(
         read,
-        session.layout(),
+        expect,
         before,
         &WriteFacts::default(),
         &ReadbackPolicy::default(),
@@ -387,7 +387,8 @@ fn binary(v: &Value) -> RawReply {
 fn a_correct_write_read_back_with_new_dates_matches() {
     let grid = Arc::new(Grid::default());
     let before = binary(&phone(0, false));
-    let (mut session, _) = Session::read(&before, grid.clone()).unwrap();
+    let looks = Looks::new();
+    let (mut session, _) = Session::read(&before, grid.clone(), &looks).unwrap();
     let p3 = ItemId::Display(did("com.example.p3"));
     let end = tidy_core::Place {
         container: tidy_core::Container::Page(session.layout().pages()[1].key()),
@@ -397,6 +398,7 @@ fn a_correct_write_read_back_with_new_dates_matches() {
 
     // The phone wrote the target and set new dates, with other fractions.
     let read = binary(&phone(86_400, true));
+    looks.saw(&read);
     let v = session
         .compare_readback(
             &read,
@@ -414,6 +416,7 @@ fn a_correct_write_read_back_with_new_dates_matches() {
 
     // The write did not land: only the dates changed.
     let stale = binary(&phone(86_400, false));
+    looks.saw(&stale);
     let v = session
         .compare_readback(
             &stale,

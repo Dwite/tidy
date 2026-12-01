@@ -38,7 +38,9 @@ fn read_of(reply: RawReply) -> Read {
 }
 
 fn read_on(reply: RawReply, grid: Grid) -> Read {
-    let session = Session::read(&reply, Arc::new(grid)).unwrap().0;
+    let session = Session::read(&reply, Arc::new(grid), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     Read { reply, session }
 }
 

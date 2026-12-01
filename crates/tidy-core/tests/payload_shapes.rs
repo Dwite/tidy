@@ -146,7 +146,9 @@ fn page(state: &Dictionary, i: usize) -> &Vec<Value> {
 #[test]
 fn the_four_shapes_keep_their_keys_and_order() {
     let reply = RawReply::parse(binary(&read_value())).unwrap();
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     assert!(session.base().read_only().is_none());
     let inv = decode_inventory(&lookup(&[("x.library", &[])]), &HelperList::default()).unwrap();
     let src = sim_kit::Read { reply, session };
@@ -185,7 +187,9 @@ fn the_four_shapes_keep_their_keys_and_order() {
 #[test]
 fn as_read_dates_go_out_byte_for_byte() {
     let reply = RawReply::parse(binary(&read_value())).unwrap();
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     let inv = decode_inventory(&lookup(&[]), &HelperList::default()).unwrap();
     let src = sim_kit::Read { reply, session };
     let flags = WireFlags {
@@ -207,7 +211,9 @@ fn an_offloaded_icon_missing_from_the_inventory_is_refused() {
     // P4, K4: SpringBoard drops an icon whose app the inventory does not list, so the write is
     // refused instead of sent with a warning.
     let reply = RawReply::parse(binary(&read_value())).unwrap();
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     let full = lookup(&[]);
     let mut root = full.reply().value().as_dictionary().unwrap().clone();
     let Some(Value::Dictionary(apps)) = root.get_mut("LookupResult") else {

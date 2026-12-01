@@ -119,7 +119,7 @@ async fn read_and_back_up_one_phone() {
     println!("state: {saved} bytes saved");
 
     let (editing, notes) =
-        tidy_core::Session::read(&reply, Grid::default().into()).expect("decode");
+        tidy_core::Session::read(&reply, Grid::default().into(), phone.looks()).expect("decode");
     println!(
         "pages: {}, decode notes: {}",
         editing.layout().pages().len(),

@@ -267,9 +267,13 @@ fn p09_tidy_avoids_a_wrong_offloaded_form() {
     let src = read(&mut d);
     let inv = inventory(&d);
     let id = "app.tidy.demo.sketchpad";
-    let mut session = Session::read(&src.reply, Arc::new(Grid::default()))
-        .unwrap()
-        .0;
+    let mut session = Session::read(
+        &src.reply,
+        Arc::new(Grid::default()),
+        &tidy_core::Looks::new(),
+    )
+    .unwrap()
+    .0;
     let on_screen = format!("{:?}", src.layout()).contains(id);
     if on_screen {
         let item = ItemId::Display(tidy_core::DisplayId::parse(id).unwrap());
@@ -779,7 +783,9 @@ fn validated(
 }
 
 fn build_from_xml(reply: &RawReply, ids: &[&str]) -> Result<tidy_core::WirePayload, String> {
-    let session = Session::read(reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     let inv = xml_inventory(ids);
     let v = validated(&session, &inv, session.base()).map_err(|r| r.to_string())?;
     build_payload(&v, &inv, &mut uuids()).map_err(|e| e.to_string())
@@ -823,7 +829,9 @@ fn p37_tidy_avoids_changing_a_locked_page() {
     let ids = [
         "x.dock", "x.one", "x.two", "x.three", "x.bare", "x.f1", "x.f2", "x.lib",
     ];
-    let session = Session::read(&reply, narrow).unwrap().0;
+    let session = Session::read(&reply, narrow, &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     let inv = xml_inventory(&ids);
     let v = validated(&session, &inv, session.base()).unwrap();
     let built = build_payload(&v, &inv, &mut uuids()).unwrap();
@@ -895,7 +903,9 @@ fn g3_tidy_refuses_a_dock_over_the_grid() {
 fn page_ids_come_from_the_caller() {
     // No pins: no ids, and the closure is not called.
     let reply = xml_state(&[], &[vec![app_xml("x.one")]]);
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     let inv = xml_inventory(&["x.one"]);
     let v = validated(&session, &inv, session.base()).unwrap();
     let mut calls = 0;

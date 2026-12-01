@@ -50,7 +50,9 @@ fn read_of(dock: Vec<Value>, pages: Vec<Vec<Value>>) -> Read {
     let mut out = Vec::new();
     Value::Array(lists).to_writer_binary(&mut out).unwrap();
     let reply = RawReply::parse(Bytes::from(out)).unwrap();
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     Read { reply, session }
 }
 
@@ -397,7 +399,9 @@ fn opaque_dated(date: SystemTime) -> Option<Read> {
     .unwrap();
     // A date `SystemTime` here does not keep is refused at the read (see `common/dates.rs`).
     let reply = RawReply::parse(Bytes::from(out)).ok()?;
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     Some(Read { reply, session })
 }
 

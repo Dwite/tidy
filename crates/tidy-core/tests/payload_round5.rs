@@ -46,7 +46,9 @@ fn read_of(pages: Vec<Vec<Value>>) -> Read {
     let mut out = Vec::new();
     Value::Array(lists).to_writer_binary(&mut out).unwrap();
     let reply = RawReply::parse(Bytes::from(out)).unwrap();
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     Read { reply, session }
 }
 
@@ -465,9 +467,13 @@ fn r5_f2_a_dropped_pin_lands_per_profile_as_documented() {
         let mut dev = SimDevice::new(state, quirks);
         let src = read(&mut dev);
         let inv = inventory(&dev);
-        let mut session = Session::read(&src.reply, Arc::new(Grid::default()))
-            .unwrap()
-            .0;
+        let mut session = Session::read(
+            &src.reply,
+            Arc::new(Grid::default()),
+            &tidy_core::Looks::new(),
+        )
+        .unwrap()
+        .0;
         let b = ItemId::Display(DisplayId::parse("x.b").unwrap());
         session.pin(&b, Cell::new(8).unwrap()).unwrap();
         session.unpin(&b).unwrap();

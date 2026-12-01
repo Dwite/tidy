@@ -1398,7 +1398,9 @@ mod tests {
 
     impl Fixture {
         fn new(reply: &RawReply, inv: Inventory) -> Self {
-            let session = Session::read(reply, Arc::new(Grid::default())).unwrap().0;
+            let session = Session::read(reply, Arc::new(Grid::default()), &crate::Looks::new())
+                .unwrap()
+                .0;
             Self {
                 udid: Udid::parse("00000000-0000000000000000").unwrap(),
                 session,

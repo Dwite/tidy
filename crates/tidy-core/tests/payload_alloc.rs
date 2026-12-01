@@ -56,7 +56,9 @@ fn read_of(pages: Vec<Vec<Value>>) -> Read {
     let mut out = Vec::new();
     Value::Array(lists).to_writer_binary(&mut out).unwrap();
     let reply = RawReply::parse(Bytes::from(out)).unwrap();
-    let session = Session::read(&reply, Arc::new(Grid::default())).unwrap().0;
+    let session = Session::read(&reply, Arc::new(Grid::default()), &tidy_core::Looks::new())
+        .unwrap()
+        .0;
     Read { reply, session }
 }
 

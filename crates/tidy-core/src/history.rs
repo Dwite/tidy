@@ -65,7 +65,8 @@ impl History {
         Ok(out)
     }
 
-    fn push(&mut self, next: Layout) {
+    /// Make `next` current. The old layout goes on the undo stack and redo is cleared.
+    pub(crate) fn push(&mut self, next: Layout) {
         let old = std::mem::replace(&mut self.current, next);
         self.redo.clear();
         if self.depth > 0 {

@@ -15,6 +15,7 @@
 )]
 
 pub mod canon;
+pub mod change;
 pub mod compare;
 pub mod decode;
 pub mod device;
@@ -25,6 +26,7 @@ pub mod inventory;
 pub mod item;
 mod keys;
 pub mod layout;
+mod looks;
 pub mod nonempty;
 pub mod payload;
 pub mod place;
@@ -40,9 +42,13 @@ pub mod validate;
 pub mod wire;
 
 pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};
+pub use change::{
+    Change, ChangeSet, Conflict, ConflictReason, ItemKind, Lost, Names, Part, ReplayRefused,
+    Replayed, diff, replay,
+};
 pub use compare::{
     AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, TargetHeld, Tolerance, Unproven,
-    Unverifiable, Verdict, WriteFacts, compare,
+    Unverifiable, Verdict, WriteFacts,
 };
 pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope, error_envelope_in};
 pub use device::{
@@ -62,8 +68,10 @@ pub use item::{
     WidgetBody, WidgetSize,
 };
 pub use layout::{
-    DEVICE_MAX_PAGES, Grid, GridSource, Layout, LayoutError, Page, PageLock, Pins, ReadOnly,
+    DEVICE_MAX_PAGES, Grid, GridSource, Layout, LayoutError, MAX_PLACES, Page, PageLock, Pins,
+    ReadOnly,
 };
+pub use looks::Looks;
 pub use nonempty::NonEmptyVec;
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
 pub use payload::{KeepRule, SelfCheckError};
