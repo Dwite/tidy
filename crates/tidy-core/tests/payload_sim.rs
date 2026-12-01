@@ -505,11 +505,22 @@ fn kept_cells<'a>(
     profile: &str,
     before: &'a [tidy_sim::Page],
 ) -> Option<&'a tidy_sim::Page> {
-    if !e.pins().is_empty() || profile != "ideal" {
+    if !e.pins().is_empty() || !keeps_gaps(profile) {
         return None;
     }
     let keys: Vec<tidy_sim::IconKey> = e.tiles().iter().map(icon_key).collect();
     before.iter().find(|p| p.keys() == keys)
+}
+
+/// Whether the phone of `profile` keeps the gaps of a page sent without pins (`ideal`) or
+/// compacts it (the three iOS profiles). By name, never by the sim's flag. A name not listed
+/// panics: a new profile needs its rule here before any oracle runs on it.
+fn keeps_gaps(profile: &str) -> bool {
+    match profile {
+        "ideal" => true,
+        "ios26_6" | "ios27_0" | "ios27_2" => false,
+        other => panic!("keeps_gaps: no rule for profile {other:?}; add one"),
+    }
 }
 
 /// The key `tidy-sim` matches a page's icons by (`IconKey`): an item's wire id, or a folder's
@@ -1920,15 +1931,21 @@ fn refuse_or_land(
     let mut reply = back.reply.value().clone();
     let mut sim = dev.state().pages.clone();
     let mut no_room = false;
+    let profile = profile_name(dev.quirks());
     if clip {
         // The one exclusion, P25 (`tidy-sim` `apply.rs`, `stray_web_clips`): after the write the
         // phone put a web clip on a page that neither the source read nor the inventory shows,
-        // a lone widget's page included. No check before the write can see it.
+        // a lone widget's page included. No check before the write can see it. Only a profile
+        // known to do so may: on any other, the clip is a failure, not an exclusion.
+        prop_assert!(
+            places_stray_clips(profile),
+            "P25: profile {profile} put the hidden clip on a page"
+        );
         let verdict = readback(&back, &target, &src, &built, &inv);
         take_out_the_clip(&mut reply, &mut sim, dev.state(), held.as_ref(), &verdict)
             .map_err(TestCaseError::fail)?;
         notes.retain(|n| !is_clip(n));
-    } else if held.is_some() && matches!(profile_name(dev.quirks()), "ios27_0" | "ios27_2") {
+    } else if held.is_some() && places_stray_clips(profile) {
         // The profile places the clip wherever its rule finds room, so none was left.
         let room = first_free_after_last(&sim, dev.state().grid);
         prop_assert!(
@@ -1953,6 +1970,18 @@ fn refuse_or_land(
         no_room,
         ..shapes
     }))
+}
+
+/// Whether the phone of `profile` puts a web clip it does not report on a page after a write
+/// (P25). The one rule for the exclusion and for the no-room check of [`refuse_or_land`]: by the
+/// profile's name, never by the sim's quirk flag, so the oracle stays independent of the sim. A
+/// name not listed panics.
+fn places_stray_clips(profile: &str) -> bool {
+    match profile {
+        "ios27_0" | "ios27_2" => true,
+        "ideal" | "ios26_6" => false,
+        other => panic!("places_stray_clips: no rule for profile {other:?}; add one"),
+    }
 }
 
 /// A locked page went out as read: locked page `i` of the target, `page`, is the source's page,
@@ -2407,6 +2436,20 @@ fn r6_f1_an_edited_page_is_checked_cell_by_cell() {
 /// page goes out without pins and its icons and order equal the old page, so `ideal` (gaps
 /// kept) keeps the old cells `[0, 8]` and the three iOS profiles compact it to `[0, 1]`. The
 /// oracle's [`kept_cells`] covers the page on `ideal` and checks the old cells exactly.
+/// Each profile rule of the oracle names every profile the sim runs, and refuses a name it
+/// does not know instead of taking it for one of them.
+#[test]
+fn profile_rules_cover_every_profile_and_refuse_unknown_names() {
+    for (name, _) in Quirks::profiles() {
+        keeps_gaps(name);
+        places_stray_clips(name);
+    }
+    for rule in [keeps_gaps, places_stray_clips] {
+        let caught = std::panic::catch_unwind(|| rule("ios99_0"));
+        assert!(caught.is_err(), "an unknown profile name passed");
+    }
+}
+
 #[test]
 fn r7_f1_an_unchanged_unpinned_page_keeps_its_gap_on_ideal_only() {
     use tidy_sim::{App, Icon as SimIcon, SbState};

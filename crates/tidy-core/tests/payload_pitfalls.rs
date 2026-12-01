@@ -469,15 +469,27 @@ fn p11_tidy_avoids_a_helper_on_a_page() {
         matches!(r.violations(), [Violation::HelperPlaced(_)]),
         "{r}"
     );
-    // The helper list marks an app that carries no `hidden` tag.
-    let listed = HelperList::new([tidy_core::BundleId::parse("app.tidy.demo.mail").unwrap()]);
+    // The helper list marks an app that carries no `hidden` tag. The app starts in the App
+    // Library, so the branch runs: placed, it is a plain app; listed as a helper, it is refused.
+    let journal = "app.tidy.demo.journal";
+    assert!(
+        !on_screen(l, journal),
+        "the Demo keeps {journal} off the screen"
+    );
+    let plain = l
+        .from_library(inv.library_icon(journal).unwrap(), to)
+        .unwrap();
+    plan(&src, &inv, &plain, flags()).expect("an unlisted app may go on a page");
+    let listed = HelperList::new([tidy_core::BundleId::parse(journal).unwrap()]);
     let inv2 = sim_kit::inventory_with(&d, &listed);
-    let mail = inv2.library_icon("app.tidy.demo.mail").unwrap();
-    let on_screen = on_screen(src.layout(), "app.tidy.demo.mail");
-    if !on_screen {
-        let t = l.from_library(mail, to).unwrap();
-        assert!(plan(&src, &inv2, &t, flags()).is_err());
-    }
+    let t = l
+        .from_library(inv2.library_icon(journal).unwrap(), to)
+        .unwrap();
+    let r = plan(&src, &inv2, &t, flags()).unwrap_err();
+    assert!(
+        matches!(r.violations(), [Violation::HelperPlaced(_)]),
+        "{r}"
+    );
 }
 
 // ---- P12: single widget ids ---------------------------------------------------------------------
