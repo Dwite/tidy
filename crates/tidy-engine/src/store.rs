@@ -64,9 +64,13 @@ pub enum StoreError {
     /// A file is larger than any the store writes.
     #[error("a store file is too large")]
     TooLarge,
-    /// The root's device key is not 32 bytes.
+    /// The root's device key does not check: a changed byte, a short or long file.
     #[error("the store's device key is damaged")]
     BadKey,
+    /// The root holds a phone's directory but no device key. A new key would name every phone
+    /// anew and hide its journals and its lock, so the store refuses: a human looks.
+    #[error("the store's device key is missing")]
+    MissingKey,
 }
 
 impl From<std::io::Error> for StoreError {

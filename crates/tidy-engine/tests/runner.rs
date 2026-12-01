@@ -527,7 +527,7 @@ async fn review_a_folder_renamed_after_the_write_landed_is_not_rolled_back() {
         .iter()
         .flat_map(|m| m.expected.iter().chain(&m.actual))
         .filter_map(|k| match k {
-            CanonKey::Folder { name, .. } => Some(&**name),
+            CanonKey::Folder { name, .. } => Some(name.reveal()),
             _ => None,
         })
         .collect();

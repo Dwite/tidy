@@ -30,7 +30,6 @@
 //!   A single widget and a stack with no elements are different keys.
 
 use std::fmt;
-use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -39,6 +38,7 @@ use crate::item::{DockTile, Folder, Icon, IconKind, Shape, Tile, Widget, WidgetB
 use crate::layout::{Exact, Grid, Layout, Page};
 use crate::place::place_page;
 use crate::raw::RawDict;
+use crate::text::PrivateText;
 
 /// Kind of a leaf item in a canonical key. A web app and an app differ (P8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -66,11 +66,11 @@ impl KindTag {
 /// One element of a widget stack, or the identity of a widget body (spec §8.1).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ElemKey {
-    pub unique: Option<Arc<str>>,
-    pub bundle: Option<Arc<str>>,
-    pub display: Option<Arc<str>>,
-    pub widget: Option<Arc<str>>,
-    pub container: Option<Arc<str>>,
+    pub unique: Option<PrivateText>,
+    pub bundle: Option<PrivateText>,
+    pub display: Option<PrivateText>,
+    pub widget: Option<PrivateText>,
+    pub container: Option<PrivateText>,
 }
 
 /// Structural key of one item (spec §8.1, plus the widget-id rule of RJ).
@@ -78,14 +78,14 @@ pub struct ElemKey {
 pub enum CanonKey {
     /// `name` is `displayName`, or `""`. `pages` are the folder pages, each a list of leaf keys.
     Folder {
-        name: Arc<str>,
+        name: PrivateText,
         pages: Vec<Vec<CanonKey>>,
     },
     /// A single widget or a stack. `kind` is `widgetIdentifier`.
     Widget {
         id: DisplayId,
         size: WidgetSize,
-        kind: Option<Arc<str>>,
+        kind: Option<PrivateText>,
         container: Option<BundleId>,
         body: WidgetKey,
     },
@@ -110,11 +110,11 @@ pub enum CanonKey {
 pub enum WidgetKey {
     /// The id the widget answers to: `uniqueIdentifier`, else `userSelectedElementIdentifier`
     /// (RJ). `None` when it has neither.
-    Single(Option<Arc<str>>),
+    Single(Option<PrivateText>),
     /// The exact `uniqueIdentifier` of the stack and the ids of every element. The selection is
     /// left out (P14).
     Stack {
-        unique: Option<Arc<str>>,
+        unique: Option<PrivateText>,
         elements: Vec<ElemKey>,
     },
 }
@@ -277,9 +277,9 @@ fn icon_key(i: &Icon) -> CanonKey {
 }
 
 fn folder_key(f: &Folder) -> CanonKey {
-    let name: Arc<str> = match f.name() {
+    let name = match f.name() {
         crate::item::FolderName::Custom(n) => n.clone(),
-        crate::item::FolderName::Default { .. } => Arc::from(""),
+        crate::item::FolderName::Default { .. } => PrivateText::from(""),
     };
     CanonKey::Folder {
         name,
@@ -291,8 +291,8 @@ fn folder_key(f: &Folder) -> CanonKey {
     }
 }
 
-fn raw_str(raw: &RawDict, key: &str) -> Option<Arc<str>> {
-    raw.get_str(key).map(Arc::from)
+fn raw_str(raw: &RawDict, key: &str) -> Option<PrivateText> {
+    raw.get_str(key).map(PrivateText::from)
 }
 
 fn widget_key(w: &Widget) -> CanonKey {
@@ -404,7 +404,7 @@ fn put_key(h: &mut Sha256, k: &CanonKey) {
     match k {
         CanonKey::Folder { name, pages } => {
             h.update([0]);
-            put_str(h, name);
+            put_str(h, name.as_str());
             put_len(h, pages.len());
             for p in pages {
                 put_keys(h, p);
@@ -420,23 +420,23 @@ fn put_key(h: &mut Sha256, k: &CanonKey) {
             h.update([1]);
             put_str(h, id.as_str());
             h.update([widget_size_byte(*size)]);
-            put_opt(h, kind.as_deref());
+            put_opt(h, kind.as_ref().map(PrivateText::as_str));
             put_opt(h, container.as_ref().map(BundleId::as_str));
             match body {
                 WidgetKey::Single(unique) => {
                     h.update([0]);
-                    put_opt(h, unique.as_deref());
+                    put_opt(h, unique.as_ref().map(PrivateText::as_str));
                 }
                 WidgetKey::Stack { unique, elements } => {
                     h.update([1]);
-                    put_opt(h, unique.as_deref());
+                    put_opt(h, unique.as_ref().map(PrivateText::as_str));
                     put_len(h, elements.len());
                     for e in elements {
-                        put_opt(h, e.unique.as_deref());
-                        put_opt(h, e.bundle.as_deref());
-                        put_opt(h, e.display.as_deref());
-                        put_opt(h, e.widget.as_deref());
-                        put_opt(h, e.container.as_deref());
+                        put_opt(h, e.unique.as_ref().map(PrivateText::as_str));
+                        put_opt(h, e.bundle.as_ref().map(PrivateText::as_str));
+                        put_opt(h, e.display.as_ref().map(PrivateText::as_str));
+                        put_opt(h, e.widget.as_ref().map(PrivateText::as_str));
+                        put_opt(h, e.container.as_ref().map(PrivateText::as_str));
                     }
                 }
             }
@@ -466,6 +466,8 @@ fn put_key(h: &mut Sha256, k: &CanonKey) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::id::KeyAlloc;
     use crate::item::WidgetSize;
@@ -523,7 +525,7 @@ mod tests {
         let c = canon(&l);
         match &c.pages()[0][0] {
             CanonKey::Folder { name, pages } => {
-                assert_eq!(&**name, "Folder");
+                assert_eq!(name.as_str(), "Folder");
                 assert_eq!(pages.len(), 2);
                 assert_eq!(pages[0].len(), 2);
             }

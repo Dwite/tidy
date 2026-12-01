@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 
 use tidy_core::{
-    BackupId, ContentDigest, Ended, JournalError, PinBook, PinBookError, Record, Udid, WriteKind,
+    BackupId, ContentDigest, Ended, GridDigest, JournalError, PinBook, PinBookError, Record, Udid,
+    WriteKind,
 };
 use tidy_engine::{ApplyId, FileStore, Journals, Locks, MemStore, PinLedger, StoreError};
 
@@ -33,6 +34,7 @@ fn intent() -> Record {
         payload: [3; 32],
         before: ContentDigest::from_hex(&"01".repeat(32)).unwrap(),
         target: ContentDigest::from_hex(&"02".repeat(32)).unwrap(),
+        grid: GridDigest::from_hex(&"05".repeat(32)).unwrap(),
         pins_only: false,
     }
 }
@@ -318,5 +320,84 @@ fn apply_ids_are_file_names() {
     }
     for bad in ["", "A", "a/b", "a.log", "../x", &"z".repeat(65)] {
         assert!(ApplyId::parse(bad).is_err(), "{bad}");
+    }
+}
+
+/// Review round 2 (PR 14), finding 4: with only `device-key` removed, a second store on the same
+/// root made a new key, listed no journals and took a second lock for the same phone. A store
+/// that holds a phone directory never makes a key again: a missing or damaged key fails closed.
+#[test]
+fn a_lost_or_damaged_device_key_fails_closed() {
+    let d = Dir::new("key-lost");
+    let f = FileStore::new(&d.0);
+    f.begin(&udid(), &apply("k1"), &intent()).unwrap();
+    let held = f.try_lock(&udid()).unwrap().expect("free");
+    let key = d.0.join("device-key");
+    let bytes = std::fs::read(&key).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    let g = FileStore::new(&d.0);
+    assert!(matches!(g.applies(&udid()), Err(StoreError::MissingKey)));
+    assert!(matches!(g.try_lock(&udid()), Err(StoreError::MissingKey)));
+    assert!(matches!(g.load(&udid()), Err(StoreError::MissingKey)));
+    assert!(!key.exists(), "no new key on an initialized store");
+    for i in 0..bytes.len() {
+        let mut bad = bytes.clone();
+        bad[i] ^= 1;
+        std::fs::write(&key, &bad).unwrap();
+        assert!(
+            matches!(g.applies(&udid()), Err(StoreError::BadKey)),
+            "byte {i}"
+        );
+        assert!(matches!(g.try_lock(&udid()), Err(StoreError::BadKey)));
+    }
+    std::fs::write(&key, &bytes).unwrap();
+    assert_eq!(g.applies(&udid()).unwrap(), vec![apply("k1")]);
+    assert!(g.try_lock(&udid()).unwrap().is_none(), "one lock per phone");
+    drop(held);
+}
+
+/// A new root, and an empty one, get a key. A root that holds anything of the store's does not.
+#[test]
+fn only_a_new_or_empty_root_gets_a_key() {
+    let d = Dir::new("key-new");
+    FileStore::new(&d.0).save(&PinBook::new(udid())).unwrap();
+    assert!(d.0.join("device-key").exists());
+    let e = Dir::new("key-empty");
+    std::fs::create_dir_all(&e.0).unwrap();
+    FileStore::new(&e.0).save(&PinBook::new(udid())).unwrap();
+    assert!(e.0.join("device-key").exists());
+}
+
+/// Review round 2 (PR 14), finding 5: a published journal whose intent line lost a byte (its
+/// newline) read as empty, so the pending apply disappeared. A journal without a whole, valid
+/// intent is corrupt; only later lines may be torn.
+#[test]
+fn a_journal_without_a_whole_intent_is_corrupt() {
+    let d = Dir::new("torn-intent");
+    let f = FileStore::new(&d.0);
+    let m = MemStore::new();
+    let id = apply("i1");
+    f.begin(&udid(), &id, &intent()).unwrap();
+    let path = phone_dir(&d.0).join("journal/i1.log");
+    let whole = std::fs::read(&path).unwrap();
+    let mut cases = vec![Vec::new()];
+    cases.extend((1..whole.len()).map(|cut| whole[..cut].to_vec()));
+    let mut no_newline = whole.clone();
+    *no_newline.last_mut().unwrap() = b' ';
+    cases.push(no_newline);
+    for bytes in cases {
+        std::fs::write(&path, &bytes).unwrap();
+        m.set_journal_bytes(&udid(), &id, bytes.clone());
+        for j in [&f as &dyn Journals, &m] {
+            assert!(
+                matches!(
+                    j.records(&udid(), &id),
+                    Err(StoreError::Journal(JournalError::Corrupt(1)))
+                ),
+                "{} bytes",
+                bytes.len()
+            );
+            assert!(j.append(&udid(), &id, &Record::End(Ended::Failed)).is_err());
+        }
     }
 }

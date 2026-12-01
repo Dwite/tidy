@@ -5,13 +5,15 @@
 //! empty. Decode is lenient, so a device item that breaks those rules is kept as an
 //! [`IconKind::Unknown`] icon and the page holding it is locked (see `decode`).
 
+use std::fmt;
 use std::sync::Arc;
 
 use plist::Value;
 
 use crate::id::{AnonId, BundleId, DisplayId, FolderKey, ItemId};
 use crate::nonempty::NonEmptyVec;
-use crate::raw::RawDict;
+use crate::raw::{KeyDebug, RawDict};
+use crate::text::PrivateText;
 
 /// Footprint of a multi-cell item, in cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -142,13 +144,13 @@ pub enum WidgetBody {
     /// A single widget. `unique` is usually absent in a read (P12).
     /// `selected` is `userSelectedElementIdentifier` (P26).
     Single {
-        unique: Option<Arc<str>>,
-        selected: Option<Arc<str>>,
+        unique: Option<PrivateText>,
+        selected: Option<PrivateText>,
     },
     /// A Smart Stack. `selected` is the visible element, not an id alias (P13, P14).
     Stack {
         elements: Arc<[RawDict]>,
-        selected: Option<Arc<str>>,
+        selected: Option<PrivateText>,
     },
 }
 
@@ -208,19 +210,19 @@ impl Opaque {
     }
 }
 
-/// A folder name (P36).
+/// A folder name (P36). The name is [`PrivateText`], so `Debug` shows its length only (G17).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FolderName {
     /// No `displayName` key. `default_display_name` is a copy of `defaultDisplayName` for
     /// display. The folder's `rest` dictionary stays the source of truth for output.
     Default {
-        default_display_name: Option<Arc<str>>,
+        default_display_name: Option<PrivateText>,
     },
     /// `displayName` present, possibly the empty string.
-    Custom(Arc<str>),
+    Custom(PrivateText),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Folder {
     pub(crate) key: FolderKey,
     pub(crate) name: FolderName,
@@ -231,6 +233,25 @@ pub struct Folder {
     /// All keys of the folder dictionary in the read's order, so an encoder can put
     /// `iconLists`, `displayName` and `listType` back where they were.
     pub(crate) key_order: Arc<[String]>,
+}
+
+impl fmt::Debug for Folder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folder")
+            .field("key", &self.key)
+            .field("name", &self.name)
+            .field("pages", &self.pages)
+            .field("rest", &self.rest)
+            .field(
+                "key_order",
+                &self
+                    .key_order
+                    .iter()
+                    .map(|k| KeyDebug(k))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl Folder {
@@ -272,7 +293,7 @@ impl Folder {
         let (rest, key_order) = Self::created_parts();
         Self {
             key,
-            name: FolderName::Custom(Arc::from(name)),
+            name: FolderName::Custom(PrivateText::from(name)),
             pages: page.into_iter().collect(),
             rest,
             key_order,
@@ -424,8 +445,8 @@ fn is_str(raw: &RawDict, key: &str, want: &str) -> bool {
     matches!(raw.get(key), Some(Value::String(s)) if s == want)
 }
 
-fn arc_str(raw: &RawDict, key: &str) -> Option<Arc<str>> {
-    raw.get_str(key).map(Arc::from)
+fn text(raw: &RawDict, key: &str) -> Option<PrivateText> {
+    raw.get_str(key).map(PrivateText::from)
 }
 
 /// The `elements` of a widget item.
@@ -477,11 +498,11 @@ pub(crate) fn classify(raw: &RawDict) -> Class {
             let body = match elements(raw) {
                 Elements::Stack(elements) => WidgetBody::Stack {
                     elements,
-                    selected: arc_str(raw, "userSelectedElementIdentifier"),
+                    selected: text(raw, "userSelectedElementIdentifier"),
                 },
                 Elements::Absent => WidgetBody::Single {
-                    unique: arc_str(raw, "uniqueIdentifier"),
-                    selected: arc_str(raw, "userSelectedElementIdentifier"),
+                    unique: text(raw, "uniqueIdentifier"),
+                    selected: text(raw, "userSelectedElementIdentifier"),
                 },
                 Elements::Malformed => return None,
             };

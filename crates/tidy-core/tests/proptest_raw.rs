@@ -176,7 +176,7 @@ proptest! {
         } else {
             prop_assert_eq!(
                 RawReply::parse(bytes),
-                Err(RawError::NonCanonicalDate { bits: secs.to_bits() })
+                Err(RawError::NonCanonicalDate)
             );
         }
     }
@@ -196,7 +196,7 @@ proptest! {
         if date_round_trips(secs, system_time_tick()) {
             prop_assert!(parsed.is_ok());
         } else {
-            prop_assert_eq!(parsed, Err(RawError::NonCanonicalDate { bits: secs.to_bits() }));
+            prop_assert_eq!(parsed, Err(RawError::NonCanonicalDate));
         }
     }
 

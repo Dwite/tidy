@@ -15,6 +15,7 @@ use crate::device::{Detail, RawInventory};
 use crate::id::{BundleId, DisplayId, ItemId};
 use crate::item::{Icon, IconKind};
 use crate::raw::RawDict;
+use crate::text::PrivateText;
 
 /// The `ApplicationType` values Installation Proxy reports, and whether an app of that type can
 /// be on the Home Screen. The one table: [`AppType::parse`] reads it for [`decode_inventory`],
@@ -63,11 +64,11 @@ impl AppType {
 /// One installed app or placeholder.
 // Each flag is a separate Installation Proxy attribute.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledApp {
     pub bundle: BundleId,
     /// `CFBundleDisplayName`, else `CFBundleName`, else the bundle id. Untrusted text (G17).
-    pub name: Arc<str>,
+    pub name: PrivateText,
     pub kind: AppType,
     /// `SBAppTags` has `hidden`.
     pub hidden: bool,
@@ -77,22 +78,6 @@ pub struct InstalledApp {
     pub placeholder: bool,
     /// On the helper list (P11).
     pub helper: bool,
-}
-
-/// Shapes only: the lengths of the bundle id and the name, the type and the flags. No text from
-/// the phone (G17).
-impl std::fmt::Debug for InstalledApp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InstalledApp")
-            .field("bundle_len", &self.bundle.as_str().len())
-            .field("name_len", &self.name.len())
-            .field("kind", &self.kind.as_str())
-            .field("hidden", &self.hidden)
-            .field("offloaded", &self.offloaded)
-            .field("placeholder", &self.placeholder)
-            .field("helper", &self.helper)
-            .finish()
-    }
 }
 
 impl InstalledApp {
@@ -231,7 +216,7 @@ fn entry(key: &str, value: &Value, helpers: &HelperList) -> Result<InstalledApp,
     Ok(InstalledApp {
         helper: helpers.contains(&bundle),
         bundle,
-        name,
+        name: PrivateText::from(name),
         kind,
         hidden: hidden_tag(e)?,
         offloaded: flag(e, "IsDemotedApp")?,

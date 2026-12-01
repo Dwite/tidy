@@ -250,7 +250,7 @@ fn decode(wire: &Wire<'_>, v: &Validated) -> Result<Layout, Fail> {
     .map_err(|_| Fail::Unparseable)?;
     let pin_key_only = notes.iter().all(|n| match n {
         DecodeNote::UnknownTopLevelKey(k) => {
-            matches!(&**k, "listUniqueIdentifiers" | "listMetadata")
+            matches!(k.as_str(), "listUniqueIdentifiers" | "listMetadata")
         }
         DecodeNote::UnknownTopLevelShape => false,
         _ => true,

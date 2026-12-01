@@ -17,9 +17,10 @@ use plist::{Date, Dictionary, Value};
 use proptest::prelude::*;
 use sim_kit::{Read, plan, udid, uuids};
 use tidy_core::{
-    Container, FrameError, Grid, HelperList, Inventory, InventoryError, KeepRule, Layout,
-    PayloadError, Place, PlistFormat, RawError, RawInventory, RawReply, Session, Source, Tile,
-    Violation, WireFlags, build_payload, decode_inventory, frame_set_icon_state, validate,
+    Container, DisplayId, FrameError, Grid, HelperList, Inventory, InventoryError, ItemId,
+    KeepRule, Layout, PayloadError, Place, PlistFormat, RawError, RawInventory, RawReply, Session,
+    Source, Tile, Violation, WireFlags, build_payload, decode_inventory, frame_set_icon_state,
+    validate,
 };
 
 // ---- fixtures ---------------------------------------------------------------------------------
@@ -312,6 +313,44 @@ fn f4_an_opaque_item_cannot_be_dropped_or_moved() {
     assert_eq!(violations(&src, &inv, &after), []);
 }
 
+/// An opaque item of its own page, whose display id is `id`.
+fn opaque_named(id: &str) -> String {
+    predictions().replace("x.predictions", id)
+}
+
+#[test]
+fn f4_the_lost_opaque_items_come_in_one_fixed_order() {
+    // Same-length ids: an order by the length-only `Debug` of an id would keep the map's order.
+    let ids = ["x.p3", "x.p0", "x.p5", "x.p1", "x.p4", "x.p2"];
+    let mut pages: Vec<Vec<String>> = ids.iter().map(|id| vec![opaque_named(id)]).collect();
+    pages.push(vec![app("x.one"), app("x.two")]);
+    let src = read_of(state(&[app("x.dock")], &pages));
+    let inv = inventory(&IDS);
+    let base = src.layout();
+    let dropped = Layout::new(
+        base.grid().clone(),
+        Arc::new(base.dock().to_vec()),
+        vec![base.pages()[ids.len()].clone()],
+    )
+    .unwrap();
+    let mut want: Vec<ItemId> = ids
+        .iter()
+        .map(|id| ItemId::Display(DisplayId::parse(id).unwrap()))
+        .collect();
+    want.sort();
+    // Every run builds a new map with a new hash seed.
+    for run in 0..32 {
+        let got: Vec<ItemId> = violations(&src, &inv, &dropped)
+            .into_iter()
+            .filter_map(|v| match v {
+                Violation::OpaqueMoved(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, want, "run {run}");
+    }
+}
+
 // ---- 5: one placement rule ----------------------------------------------------------------------
 
 /// `[app, medium widget, app]`: first fit puts the last app at cell 1, the order-preserving rule a
@@ -410,9 +449,16 @@ proptest! {
             }
             // Where `SystemTime` steps more than 1 ns (Windows), a fraction it cannot hold is
             // refused before the range check (see `common/dates.rs`). With 1 ns steps, never.
-            Err(RawError::NonCanonicalDate { bits }) => {
+            Err(RawError::NonCanonicalDate) => {
+                // The seconds since 2001 the writer put in the binary date, as `plist` computes them.
+                // 2001-01-01T00:00:00Z.
+                let plist_epoch = UNIX_EPOCH + Duration::from_hours(271_752);
+                let written = match t.duration_since(plist_epoch) {
+                    Ok(d) => d.as_secs_f64(),
+                    Err(e) => -e.duration().as_secs_f64(),
+                };
                 let tick = dates::system_time_tick();
-                prop_assert!(tick != 1 && !dates::date_round_trips(f64::from_bits(bits), tick), "{secs}");
+                prop_assert!(tick != 1 && !dates::date_round_trips(written, tick), "{secs}");
                 return Ok(());
             }
             Err(e) => {

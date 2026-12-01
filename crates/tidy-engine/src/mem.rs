@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tidy_core::{PinBook, Record, Udid, append_point, decode_journal};
+use tidy_core::{PinBook, Record, Udid, append_point, begins_journal, decode_journal};
 
 use crate::store::{ApplyId, Journals, Locks, PinLedger, StoreError, WriteLock, confirm};
 
@@ -100,7 +100,7 @@ impl Locks for MemStore {
 
 impl Journals for MemStore {
     fn begin(&self, udid: &Udid, apply: &ApplyId, record: &Record) -> Result<(), StoreError> {
-        append_point(&[], record)?;
+        begins_journal(record)?;
         let mut s = self.state();
         let key = (phone_key(udid), apply.clone());
         if s.journals.contains_key(&key) {

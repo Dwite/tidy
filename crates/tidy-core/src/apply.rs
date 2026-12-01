@@ -21,8 +21,12 @@
 //! - G13: [`Looked::already`] means the read equals the target and the pin book says the pins
 //!   are on the phone too. A pin-only change whose send was uncertain ends with
 //!   [`PinStatus::Unknown`].
-//! - A phone that cannot be read after the send leaves the journal open: no end line, so new
-//!   writes stay blocked until recovery reads the phone.
+//! - `NotApplied` needs a complete settle window: every readback of it is
+//!   [`Seen::Unchanged`]. A mismatch anywhere in the window is [`Recovery::Changed`]; a read
+//!   that failed anywhere in it leaves the journal open.
+//! - A phone that cannot be read after the send, or another phone that answers after it, leaves
+//!   the journal open: no end line, so new writes to the first phone stay blocked until recovery
+//!   reads it.
 
 use std::time::Duration;
 
@@ -244,7 +248,8 @@ pub enum AbortReason {
 /// Why a write that may have reached the phone did not end verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FailKind {
-    /// Another phone answered after the send (P23, P28). Nothing more is sent.
+    /// Another phone answered after the send (P23, P28). Nothing more is sent, and the
+    /// journal stays open: the write may be on the first phone, and recovery reads it there.
     DeviceChanged,
     /// Every readback was within a tolerance that proves nothing (G9).
     Inconclusive(Unproven),
@@ -288,7 +293,7 @@ pub enum Outcome {
     },
     /// The phone already held the target, pins included. Nothing was sent.
     AlreadyApplied,
-    /// The phone still holds the state before. The write did not land.
+    /// Every readback of a complete settle window was the state before. The write did not land.
     NotApplied,
     /// A Restore a human approved landed: the readback matched the backup. As with
     /// [`Outcome::Verified`], `tolerated` and `unverified` are for the user to see.
@@ -325,9 +330,11 @@ pub enum ApplyState {
         w: Write,
         tries: u8,
     },
+    /// `seen` holds every readback so far, oldest first: none of them a match. The next
+    /// readback is number `seen.len() + 1`.
     ReadingBack {
         w: Write,
-        attempt: u8,
+        seen: Vec<Seen>,
     },
     /// A verified write tells the pin book what it sent.
     SettlingPins(Outcome),
@@ -406,13 +413,17 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
             },
         ),
         (S::Reopening { w, .. }, E::Reopened(Identity::Same)) => (
-            S::ReadingBack { w, attempt: 1 },
+            S::ReadingBack {
+                w,
+                seen: Vec::new(),
+            },
             Effect::ReadBack {
                 after: cfg.first_delay,
             },
         ),
+        // The write may be on the first phone: its intent stays open, as after a crash.
         (S::Reopening { .. }, E::Reopened(Identity::Other)) => {
-            close(Outcome::Failed(FailKind::DeviceChanged))
+            release(Outcome::Failed(FailKind::DeviceChanged))
         }
         (S::Reopening { w, tries }, E::Reopened(Identity::Failed(_))) if tries < tries_max => (
             S::Reopening {
@@ -431,25 +442,19 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
                 unverified,
             }),
         ) => verified(w, tolerated, unverified),
-        (S::ReadingBack { w, attempt }, E::ReadBack(_)) if attempt < tries_max => (
-            S::ReadingBack {
-                w,
-                attempt: attempt + 1,
-            },
-            Effect::ReadBack {
-                after: cfg.interval,
-            },
-        ),
-        (S::ReadingBack { .. }, E::ReadBack(seen)) => match seen {
-            Seen::Unchanged => close(Outcome::NotApplied),
-            // G9: within a tolerance that the state before meets too, or a widget moved.
-            Seen::Inconclusive(why) => close(Outcome::Failed(FailKind::Inconclusive(why))),
-            // Neither state. No rollback (G10): the app shows the difference, a human decides.
-            Seen::Mismatch => close(Outcome::Failed(FailKind::RecoveryRequired(
-                Recovery::Changed,
-            ))),
-            Seen::Unreadable | Seen::Match { .. } => left_open(),
-        },
+        (S::ReadingBack { w, mut seen }, E::ReadBack(read)) => {
+            seen.push(read);
+            if seen.len() < usize::from(tries_max) {
+                (
+                    S::ReadingBack { w, seen },
+                    Effect::ReadBack {
+                        after: cfg.interval,
+                    },
+                )
+            } else {
+                settled(&seen)
+            }
+        }
         (S::SettlingPins(o), E::PinsSaved(Ok(()))) => close(o),
         // The pin book still says pending: unknown, which only costs a write next time.
         (S::SettlingPins(o), E::PinsSaved(Err(_))) => close(pins_unknown(o)),
@@ -460,6 +465,33 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
         (_, _) => release(Outcome::Failed(FailKind::RecoveryRequired(
             Recovery::Changed,
         ))),
+    }
+}
+
+/// The settle window ended with no match. `seen` is every readback of it.
+fn settled(seen: &[Seen]) -> (ApplyState, Effect) {
+    let inconclusive = seen.iter().rev().find_map(|s| match s {
+        Seen::Inconclusive(why) => Some(*why),
+        _ => None,
+    });
+    if seen.contains(&Seen::Mismatch) {
+        // The phone was in neither state. No rollback (G10): the app shows the difference, a
+        // human decides.
+        close(Outcome::Failed(FailKind::RecoveryRequired(
+            Recovery::Changed,
+        )))
+    } else if !seen
+        .iter()
+        .all(|s| matches!(s, Seen::Unchanged | Seen::Inconclusive(_)))
+    {
+        // A read failed: the window is not complete evidence. Recovery reads again.
+        left_open()
+    } else if let Some(why) = inconclusive {
+        // G9: within a tolerance that the state before meets too, or a widget moved.
+        close(Outcome::Failed(FailKind::Inconclusive(why)))
+    } else {
+        // Every read of the window is the state before.
+        close(Outcome::NotApplied)
     }
 }
 

@@ -36,10 +36,10 @@ use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, BackupId, Backups, Canon, Conflict, ContentDigest,
     DecodeError, Device, DeviceError, Effect, Ended, Event, FailKind, Grid, HelperList, Identity,
     Inventory, ItemId, Layout, Lock, Looked, Looks, Mark, Mismatch, Observed, Op, Outcome,
-    PageUuid, Pending, PinBook, PinChange, PinMark, Plan, RawReply, ReadbackPolicy, Record,
-    Recovery, Seen, Sent, Session, Source, Storage, Udid, Verdict, Warning, WireFlags, WirePayload,
-    WriteContext, WriteFacts, WriteKind, build_payload, canon, decode_inventory, error_envelope,
-    fingerprint, pending, reconcile, step, validate,
+    PageUuid, Pending, PhoneRead, PinBook, PinChange, PinMark, Plan, RawReply, ReadbackPolicy,
+    Record, Recovery, Seen, Sent, Session, Source, Storage, Udid, Verdict, Warning, WireFlags,
+    WirePayload, WriteContext, WriteFacts, WriteKind, build_payload, canon, decode_inventory,
+    error_envelope, fingerprint, pending, reconcile, step, validate,
 };
 
 use crate::port::{SendError, WriteDevice};
@@ -745,11 +745,12 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         let (udid, id) = (&self.p.udid, &self.p.id);
         match mark {
             Mark::Intent => {
-                let (Some(backup), Some(p), Some(before), Some(target)) = (
+                let (Some(backup), Some(p), Some(before), Some(target), Some(grid)) = (
                     self.backup.clone(),
                     self.payload.as_ref(),
                     self.before.as_ref(),
                     self.target_content,
+                    self.grid.as_ref(),
                 ) else {
                     return Err(Storage("journal"));
                 };
@@ -759,6 +760,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                     payload: *p.hash(),
                     before: before.content_digest(),
                     target,
+                    grid: grid.digest(),
                     pins_only: self.pins_only,
                 };
                 self.stores.journals.begin(udid, id, &record)
@@ -973,7 +975,7 @@ pub async fn recover<D: Device, B: Backups>(
             continue;
         };
         let seen = observe(dev, udid, &p, cfg).await;
-        let (outcome, close) = reconcile(&p, &seen);
+        let (outcome, close) = reconcile(&p, &seen, cfg);
         let closed = close
             && stores
                 .journals
@@ -986,7 +988,7 @@ pub async fn recover<D: Device, B: Backups>(
                 WriteKind::Apply,
             ) if closed => reads.last().map(|now| RestoreOffer {
                 backup: p.backup.clone(),
-                seen: *now,
+                seen: now.content,
                 pins: None,
             }),
             _ => None,
@@ -1001,8 +1003,9 @@ pub async fn recover<D: Device, B: Backups>(
     Ok(out)
 }
 
-/// The phone's content over the settle window. Stops early on any read that is not the state
-/// before: only `NotApplied` needs the whole window.
+/// The phone's content and grid over the settle window. Each read takes the grid first and the
+/// icon state last, so the icon state is the last look. Stops early on any read that is not the
+/// state before: only `NotApplied` needs the whole window.
 async fn observe<D: Device>(dev: &D, udid: &Udid, p: &Pending, cfg: &ApplyConfig) -> Observed {
     let looks = dev.looks();
     match bounded(looks, cfg.deadline, Op::Identify, dev.identify()).await {
@@ -1018,13 +1021,21 @@ async fn observe<D: Device>(dev: &D, udid: &Udid, p: &Pending, cfg: &ApplyConfig
             cfg.interval
         })
         .await;
+        let Ok(grid) = bounded(looks, cfg.deadline, Op::Metrics, dev.read_grid()).await else {
+            return Observed::Unreadable;
+        };
         let reply = match bounded(looks, cfg.deadline, Op::IconState, dev.read_icon_state()).await {
             Ok(r) if error_envelope(&r).is_none() => r,
             _ => return Observed::Unreadable,
         };
-        let now = reply.content_digest();
+        let now = PhoneRead {
+            content: reply.content_digest(),
+            grid: grid.digest(),
+        };
         reads.push(now);
-        if now != p.before {
+        let either = now.grid == p.grid
+            && (now.content == p.before || (p.pins_only && now.content == p.target));
+        if !either {
             break;
         }
     }

@@ -269,7 +269,7 @@ async fn icon_png_cases() {
     let c = Scripted::serving(&binary(&dict(vec![("pngData", Value::Data(tiny_png()))])));
     let s = session(c.clone());
     assert_eq!(
-        s.icon_png(&id).await.unwrap().unwrap().as_ref(),
+        s.icon_png(&id).await.unwrap().unwrap().bytes().as_ref(),
         tiny_png().as_slice()
     );
     let req = request_of(&c.sent.lock().unwrap()[0]);

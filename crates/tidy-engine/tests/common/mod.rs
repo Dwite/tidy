@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use tidy_core::{
     ApplyConfig, BundleId, Detail, Device, DeviceError, DeviceInfo, HelperList, ItemId, Layout,
-    Looks, Op, PageUuid, RawInventory, RawMessage, RawMetrics, RawReply, ReadbackPolicy, Session,
-    Tile, Transport, Udid, WireFlags,
+    Looks, Op, PageUuid, PngBytes, RawInventory, RawMessage, RawMetrics, RawReply, ReadbackPolicy,
+    Session, Tile, Transport, Udid, WireFlags,
 };
 use tidy_engine::{
     ApplyId, ApplyRequest, Host, MemBackups, MemStore, Recovered, Report, RestoreOffer,
@@ -258,11 +258,11 @@ impl Device for SimPhone {
         Ok(RawMetrics::new(r))
     }
 
-    async fn icon_png(&self, _id: &BundleId) -> Result<Option<Bytes>, DeviceError> {
+    async fn icon_png(&self, _id: &BundleId) -> Result<Option<PngBytes>, DeviceError> {
         Ok(None)
     }
 
-    async fn wallpaper_png(&self) -> Result<Option<Bytes>, DeviceError> {
+    async fn wallpaper_png(&self) -> Result<Option<PngBytes>, DeviceError> {
         Ok(None)
     }
 }
