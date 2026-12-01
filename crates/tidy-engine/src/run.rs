@@ -24,6 +24,14 @@
 //! - An apply whose journal is not closed blocks new writes on that phone: [`recover`] first.
 //! - Every device call has a deadline ([`ApplyConfig::deadline`]). A read past it failed; a send
 //!   past it is uncertain and never sent again (G11). A stalled call cannot keep the lock.
+//! - Right before the send, after the backup, the intent and the pin book are durable, the look
+//!   is checked again: the phone gave no answer since the reply the look planned from (its
+//!   number in `Looks`), and the approved content is still what goes out. Otherwise nothing is
+//!   sent ([`tidy_core::Event::Withheld`]).
+//! - Evidence comes only from a reply that is still the phone's last answer when it is used: a
+//!   readback, the reply the user's session takes at the end, and every read of recovery.
+//! - A [`RestoreOffer`] names its phone and the content of its backup. A Restore runs only on
+//!   that phone, sends only that content, and refuses a phone whose read is view-only (G3).
 //!
 //! Waits use `tokio::time`, so tests run on tokio's paused clock with no real sleep.
 
@@ -36,10 +44,10 @@ use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, BackupId, Backups, Canon, Conflict, ContentDigest,
     DecodeError, Device, DeviceError, Effect, Ended, Event, FailKind, Grid, HelperList, Identity,
     Inventory, ItemId, Layout, Lock, Looked, Looks, Mark, Mismatch, Observed, Op, Outcome,
-    PageUuid, Pending, PhoneRead, PinBook, PinChange, PinMark, Plan, RawReply, ReadbackPolicy,
-    Record, Recovery, Seen, Sent, Session, Source, Storage, Udid, Verdict, Warning, WireFlags,
-    WirePayload, WriteContext, WriteFacts, WriteKind, build_payload, canon, decode_inventory,
-    error_envelope, fingerprint, pending, reconcile, step, validate,
+    PageUuid, Pending, PhoneRead, PinBook, PinChange, PinMark, PinStatus, Plan, RawReply,
+    ReadbackPolicy, Record, Recovery, Seen, Sent, Session, Source, Storage, Udid, Verdict, Warning,
+    WireFlags, WirePayload, WriteContext, WriteFacts, WriteKind, build_payload, canon,
+    decode_inventory, error_envelope, fingerprint, pending, reconcile, step, validate,
 };
 
 use crate::port::{SendError, WriteDevice};
@@ -79,8 +87,8 @@ pub struct ApplyRequest<'a> {
 pub struct RestoreRequest {
     /// The restore's own journal name. Used once.
     pub id: ApplyId,
-    pub udid: Udid,
-    /// From the [`Report`] or the [`Recovered`] the human saw.
+    /// From the [`Report`] or the [`Recovered`] the human saw. It names the phone: a Restore
+    /// runs only on the phone the offer was made for.
     pub offer: RestoreOffer,
     pub flags: WireFlags,
     pub policy: ReadbackPolicy,
@@ -91,16 +99,30 @@ pub struct RestoreRequest {
     pub reply_wait: Duration,
 }
 
-/// What a human approves when they approve a Restore: the backup to send, the phone state they
-/// were shown, and the pins of the backup's pages that tidy knew before the failed write.
+/// What a human approves when they approve a Restore: the phone, the backup to send and its
+/// content, the phone state they were shown, and the pins of the backup's pages that tidy knew
+/// before the failed write.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RestoreOffer {
+    udid: Udid,
     backup: BackupId,
+    backup_content: ContentDigest,
     seen: ContentDigest,
     pins: Option<PinBook>,
 }
 
 impl RestoreOffer {
+    /// The phone the offer was made for. A Restore identifies it and refuses any other.
+    pub fn udid(&self) -> &Udid {
+        &self.udid
+    }
+
+    /// The content of the backup the human approved. A Restore refuses a backup that loads with
+    /// other content.
+    pub fn backup_content(&self) -> ContentDigest {
+        self.backup_content
+    }
+
     /// The backup a Restore sends.
     pub fn backup(&self) -> &BackupId {
         &self.backup
@@ -123,7 +145,9 @@ impl RestoreOffer {
 impl fmt::Debug for RestoreOffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RestoreOffer")
+            .field("udid", &self.udid)
             .field("backup", &self.backup)
+            .field("backup_content", &self.backup_content)
             .field("seen", &self.seen)
             .field("pins_known", &self.pins.is_some())
             .finish()
@@ -152,8 +176,10 @@ pub struct Report {
     pub warnings: Vec<Warning>,
     /// Pages of a verified target, by position among non-empty pages, whose exact cells the app
     /// must not claim: pages that went out without pins and equal a page the phone held (a phone
-    /// that keeps gaps may keep that page's old cells), and after a Restore every page that went
-    /// out without pins (the backup's gaps are not known).
+    /// that keeps gaps may keep that page's old cells), after a Restore every page that went out
+    /// without pins (the backup's gaps are not known), and, when the pins are
+    /// [`PinStatus::Unknown`](tidy_core::PinStatus::Unknown), every page that went out with pins
+    /// (G13: they may not have landed).
     pub cells_not_claimed: Vec<usize>,
     /// Effects performed.
     pub effects: usize,
@@ -225,10 +251,13 @@ pub async fn apply<'r, D: WriteDevice, B: Backups>(
     drive(dev, stores, p, job, host).await
 }
 
-/// Run a Restore a human approved: send the offer's backup, once, as an apply of its own. Its
-/// look re-identifies the phone, reads the inventory and the phone again, and refuses
-/// ([`AbortReason::Drift`]) when the phone holds anything but the state the offer showed. The
-/// pin book is marked unknown before the send; the backup's pages get the pins the offer knew.
+/// Run a Restore a human approved: send the offer's backup, once, as an apply of its own, on the
+/// offer's phone. Its look re-identifies the phone ([`AbortReason::OtherDevice`] for any other),
+/// reads the inventory and the phone again, and refuses when the phone holds anything but the
+/// state the offer showed ([`AbortReason::Drift`]), when the backup loads with other content
+/// than the offer's ([`AbortReason::PlanChanged`]), or when the phone's read is view-only
+/// ([`AbortReason::ViewOnly`], G3). The pin book is marked unknown before the send; the backup's
+/// pages get the pins the offer knew.
 pub async fn restore<D: WriteDevice, B: Backups>(
     dev: &D,
     stores: &Stores<'_, B>,
@@ -237,7 +266,7 @@ pub async fn restore<D: WriteDevice, B: Backups>(
 ) -> Result<Report, Stopped> {
     let p = Params {
         id: req.id,
-        udid: req.udid,
+        udid: req.offer.udid.clone(),
         flags: req.flags,
         policy: req.policy,
         helpers: req.helpers,
@@ -272,6 +301,7 @@ async fn drive<'r, D: WriteDevice, B: Backups>(
         lock: None,
         grid: None,
         before: None,
+        before_look: None,
         before_canon: None,
         inventory: None,
         target: None,
@@ -356,6 +386,9 @@ struct Run<'a, 'r, D, B> {
     grid: Option<Arc<Grid>>,
     /// The reply the look read: the state before the write.
     before: Option<RawReply>,
+    /// The number of that reply's look in the phone's `Looks`. The send goes out only while it
+    /// is still the last look.
+    before_look: Option<u64>,
     before_canon: Option<Canon>,
     inventory: Option<Inventory>,
     /// The draft as the look validated it.
@@ -370,7 +403,7 @@ struct Run<'a, 'r, D, B> {
     /// The pin book as the look loaded it, before this write marked it: the pins a Restore of
     /// the backup can send again.
     book_before: Option<PinBook>,
-    /// The newest reply of any read.
+    /// The newest reply that was the phone's last answer when it was judged.
     newest: Option<RawReply>,
     /// A readback matched and the session took it.
     matched: bool,
@@ -495,7 +528,10 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             Effect::SaveBackup => Event::BackupSaved(self.save_backup()),
             Effect::Journal(mark) => Event::Journaled(self.journal(mark)),
             Effect::MarkPins(mark) => Event::PinsSaved(self.mark_pins(mark)),
-            Effect::Send => Event::Sent(self.send().await),
+            Effect::Send => match self.recheck() {
+                Some(r) => Event::Withheld(r),
+                None => Event::Sent(self.send().await),
+            },
             Effect::Reopen { after } => {
                 tokio::time::sleep(after).await;
                 let got = self.call(Op::Identify, self.dev.reopen()).await;
@@ -535,6 +571,9 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         };
         if let Job::Restore { offer, session } = &mut self.job {
             match self.stores.backups.load(&self.p.udid, &offer.backup) {
+                Ok(reply) if reply.content_digest() != offer.backup_content => {
+                    return refuse(AbortReason::PlanChanged);
+                }
                 Ok(reply) => match Session::read(&reply, grid.clone(), self.dev.looks()) {
                     Ok((mut s, _)) => {
                         give_pins(&mut s, offer.pins.as_ref());
@@ -571,6 +610,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         self.inventory = Some(inventory);
         self.book_before = Some(book.clone());
         self.book = Some(book);
+        self.before_look = self.dev.looks().look_of(&reply);
         self.before = Some(reply);
         Looked {
             already: false,
@@ -594,7 +634,6 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                 .call(Op::IconState, self.dev.read_icon_state())
                 .await
                 .map_err(AbortReason::Device)?;
-            self.newest = Some(reply.clone());
             let policy = self.p.policy;
             let Some(session) = self.job.session() else {
                 return Err(AbortReason::Storage(Storage("backup")));
@@ -612,6 +651,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                 Err(DecodeError::NotTheLastLook) => continue,
                 Err(e) => return Err(AbortReason::Unreadable(e)),
             };
+            self.newest = Some(reply.clone());
             let Some(held) = verdict.held().filter(|_| book.settled(session.layout())) else {
                 return Ok(Some(reply));
             };
@@ -667,7 +707,11 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         };
         let drift = reply.content_digest() != offer.seen;
         match Session::read(reply, grid.clone(), &Looks::new()) {
+            // G3: the phone holds a shape tidy does not model. Nothing is written over it.
             Ok((now, _)) => {
+                if let Some(why) = now.layout().read_only() {
+                    return (drift, Err(AbortReason::ViewOnly(why.clone())));
+                }
                 self.before_canon = Some(canon(now.layout()));
                 (drift, Ok(()))
             }
@@ -782,6 +826,40 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         self.stores.pins.save(book).map_err(storage("pins"))
     }
 
+    /// The look, checked again right before the send: `None` when the send may go out. The
+    /// backup, the intent and the pin book were saved since the look, and another client of the
+    /// phone may have read a change meanwhile.
+    ///
+    /// - The phone gave no answer since the reply the look planned from: its look is still the
+    ///   last, with the same number. Else [`AbortReason::Drift`].
+    /// - An apply: the draft is still the approved one, and its base is that reply. A Restore:
+    ///   that reply is the state the human saw, and the backup is the content they approved.
+    ///   Else [`AbortReason::Drift`] or [`AbortReason::PlanChanged`].
+    fn recheck(&mut self) -> Option<AbortReason> {
+        let Some(before) = self.before.clone() else {
+            return Some(AbortReason::PlanChanged);
+        };
+        let look = self.dev.looks().look_of(&before);
+        if look.is_none() || look != self.before_look {
+            return Some(AbortReason::Drift);
+        }
+        let ok = match &mut self.job {
+            Job::Apply { session, approved } => {
+                session.base_reply().bytes() == before.bytes()
+                    && intent(session.layout()) == intent(approved)
+            }
+            Job::Restore { offer, session } => {
+                if before.content_digest() != offer.seen {
+                    return Some(AbortReason::Drift);
+                }
+                session
+                    .as_ref()
+                    .is_some_and(|s| s.base_reply().content_digest() == offer.backup_content)
+            }
+        };
+        (!ok).then_some(AbortReason::PlanChanged)
+    }
+
     /// Send once. A send past its deadline may have reached the phone: uncertain (G11).
     async fn send(&self) -> Sent {
         let Some(framed) = self.payload.as_ref().map(|p| p.framed().clone()) else {
@@ -805,7 +883,6 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         let Ok(reply) = self.call(Op::IconState, self.dev.read_icon_state()).await else {
             return Seen::Unreadable;
         };
-        self.newest = Some(reply.clone());
         let Some(grid) = self.grid.clone() else {
             return Seen::Unreadable;
         };
@@ -815,7 +892,8 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
     /// Judge a reply against the target. A `Match` hands its proof straight to
     /// `readback_after_apply`, while the reply is still the phone's last answer, and counts only
     /// when the session takes it: a proof another answer voided is no match, so the readback is
-    /// unreadable and polling goes on.
+    /// unreadable and polling goes on. Only a reply the session judged (it was the phone's last
+    /// answer) becomes the newest: a superseded one is no evidence, and never the session's base.
     fn judge(&mut self, reply: &RawReply, grid: Arc<Grid>) -> Seen {
         let Some(before) = self.before.clone() else {
             return Seen::Unreadable;
@@ -825,7 +903,11 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         let Some(session) = self.job.session() else {
             return Seen::Unreadable;
         };
-        match session.compare_readback(reply, grid.clone(), &before, &facts, &policy) {
+        let verdict = session.compare_readback(reply, grid.clone(), &before, &facts, &policy);
+        if verdict.is_ok() {
+            self.newest = Some(reply.clone());
+        }
+        match verdict {
             Ok(Verdict::Mismatch(m)) => {
                 self.difference = m;
                 Seen::Mismatch
@@ -860,22 +942,29 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             _ if !changed => None,
             // A Restore that went wrong offers the same backup again, against the phone now.
             (Job::Restore { offer, .. }, _, Some(now)) => Some(RestoreOffer {
-                backup: offer.backup.clone(),
                 seen: now.content_digest(),
-                pins: offer.pins.clone(),
+                ..offer.clone()
             }),
-            (Job::Apply { .. }, Some(backup), Some(now)) => Some(RestoreOffer {
-                backup: backup.clone(),
-                seen: now.content_digest(),
-                pins: self.book_before.clone(),
-            }),
+            (Job::Apply { .. }, Some(backup), Some(now)) => {
+                self.before.as_ref().map(|before| RestoreOffer {
+                    udid: self.p.udid.clone(),
+                    backup: backup.clone(),
+                    backup_content: before.content_digest(),
+                    seen: now.content_digest(),
+                    pins: self.book_before.clone(),
+                })
+            }
             _ => None,
         };
         if !changed {
             self.difference.clear();
         }
+        // A page whose pins may not have landed (G13) has unknown cells too.
+        let unknown = |pins: &PinStatus, p: &tidy_core::Page| {
+            *pins == PinStatus::Unknown && !p.pins().is_empty()
+        };
         let cells_not_claimed = match (&outcome, &self.target, &self.before_canon) {
-            (Outcome::Verified { .. }, Some(target), Some(before)) => {
+            (Outcome::Verified { pins, .. }, Some(target), Some(before)) => {
                 let keys = canon(target);
                 target
                     .pages()
@@ -883,16 +972,18 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                     .filter(|p| !p.is_empty())
                     .zip(keys.pages())
                     .enumerate()
-                    .filter(|(_, (p, k))| p.pins().is_empty() && before.pages().contains(k))
+                    .filter(|(_, (p, k))| {
+                        (p.pins().is_empty() && before.pages().contains(k)) || unknown(pins, p)
+                    })
                     .map(|(i, _)| i)
                     .collect()
             }
-            (Outcome::Restored { .. }, Some(target), _) => target
+            (Outcome::Restored { pins, .. }, Some(target), _) => target
                 .pages()
                 .iter()
                 .filter(|p| !p.is_empty())
                 .enumerate()
-                .filter(|(_, p)| p.pins().is_empty())
+                .filter(|(_, p)| p.pins().is_empty() || unknown(pins, p))
                 .map(|(i, _)| i)
                 .collect(),
             _ => Vec::new(),
@@ -987,7 +1078,9 @@ pub async fn recover<D: Device, B: Backups>(
                 Observed::Phone(reads),
                 WriteKind::Apply,
             ) if closed => reads.last().map(|now| RestoreOffer {
+                udid: udid.clone(),
                 backup: p.backup.clone(),
+                backup_content: p.before,
                 seen: now.content,
                 pins: None,
             }),
@@ -1004,8 +1097,8 @@ pub async fn recover<D: Device, B: Backups>(
 }
 
 /// The phone's content and grid over the settle window. Each read takes the grid first and the
-/// icon state last, so the icon state is the last look. Stops early on any read that is not the
-/// state before: only `NotApplied` needs the whole window.
+/// icon state last, so the icon state is the last look, and counts only while it still is. Stops
+/// early on any read that is not the state before: only `NotApplied` needs the whole window.
 async fn observe<D: Device>(dev: &D, udid: &Udid, p: &Pending, cfg: &ApplyConfig) -> Observed {
     let looks = dev.looks();
     match bounded(looks, cfg.deadline, Op::Identify, dev.identify()).await {
@@ -1024,8 +1117,10 @@ async fn observe<D: Device>(dev: &D, udid: &Udid, p: &Pending, cfg: &ApplyConfig
         let Ok(grid) = bounded(looks, cfg.deadline, Op::Metrics, dev.read_grid()).await else {
             return Observed::Unreadable;
         };
+        // A reply the phone superseded before it is used is no evidence (another client saw a
+        // newer state): the journal stays open.
         let reply = match bounded(looks, cfg.deadline, Op::IconState, dev.read_icon_state()).await {
-            Ok(r) if error_envelope(&r).is_none() => r,
+            Ok(r) if error_envelope(&r).is_none() && looks.look_of(&r).is_some() => r,
             _ => return Observed::Unreadable,
         };
         let now = PhoneRead {

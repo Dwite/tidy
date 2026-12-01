@@ -5,7 +5,8 @@
 //!
 //! No automatic rollback (user decision 2026-12-01): a write that leaves the phone in neither
 //! state ends `RecoveryRequired` with zero further sends, and only a Restore a human approved
-//! sends the backup. The tests named `review_*` reproduce the findings of review round 1.
+//! sends the backup. The tests named `review_*` reproduce the findings of review round 1, and
+//! those named `review2_*` the findings of review round 2.
 
 #![allow(clippy::many_single_char_names)]
 
@@ -13,7 +14,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Bench, SimPhone, edit_move, phone, profiles, session};
+use common::{
+    Bench, HookedBackups, SimPhone, apply_on, edit_move, phone, phone_with_udid, profiles,
+    restore_on, session,
+};
 use tidy_core::{
     AbortReason, ApplyConfig, CanonKey, Cell, DeviceError, Ended, FailKind, Op, Outcome, PinStatus,
     PitfallHint, Record, Recovery, Storage, Tolerance, Unproven, canon, fingerprint,
@@ -1216,5 +1220,269 @@ async fn the_sim_log_shows_each_send_on_its_own_connection() {
             .filter(|e| matches!(e, WireEvent::GetIconState { conn: c } if *c == conn))
             .count(),
         0
+    );
+}
+
+// ---- Review round 2 (PR 15) ---------------------------------------------------------------------
+
+/// Rename the first folder on the phone to `name`.
+fn rename_first_folder(d: &mut SimDevice, name: &str) {
+    let folder = d
+        .state_mut()
+        .pages
+        .iter_mut()
+        .flat_map(|p| p.slots.iter_mut())
+        .find(|s| s.icon.is_folder())
+        .expect("the Demo has a folder");
+    folder.icon.raw.insert("displayName".into(), name.into());
+}
+
+fn first_folder_name(p: &SimPhone) -> String {
+    p.sim()
+        .device()
+        .state()
+        .pages
+        .iter()
+        .flat_map(|pg| pg.slots.iter())
+        .find(|s| s.icon.is_folder())
+        .and_then(|s| s.icon.raw.get("displayName"))
+        .and_then(|v| v.as_string())
+        .expect("a named folder")
+        .to_owned()
+}
+
+/// A write a known side effect turned into `RecoveryRequired`, and its Restore offer.
+async fn offer_after_a_side_effect(p: &SimPhone, b: &Bench) -> RestoreOffer {
+    let mut s = drafted(p).await;
+    p.hooks()
+        .after_send
+        .push((1, Box::new(library_app_appended)));
+    let r = b.run_with(p, &mut s, cfg(2), None).await.unwrap();
+    needs_a_human(&r, p)
+}
+
+/// Review round 2, finding 1: a person renamed a folder, and another client of the phone saw
+/// it, while the Restore saved its backup. The Restore sent the old backup over the rename and
+/// said `Restored`. The phone's answers are checked again right before the send.
+#[tokio::test(start_paused = true)]
+async fn review2_a_restore_refuses_an_edit_seen_while_it_saved_its_backup() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
+    let hooked = HookedBackups::new(b.backups.clone(), || {
+        someone_renames_a_folder(p.sim().device_mut());
+        p.peek();
+    });
+    let r = restore_on(&p, &b.stores_with(&hooked), offer, cfg(2)).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
+    assert_eq!(p.sends(), 1, "the write only: the Restore sent nothing");
+    assert_eq!(first_folder_name(&p), "Renamed by hand");
+    let applies = b.store.applies(&p.udid()).unwrap();
+    for a in &applies {
+        let rec = b.store.records(&p.udid(), a).unwrap();
+        assert_eq!(tidy_core::pending(&rec), None, "every journal is closed");
+    }
+}
+
+/// Finding 1 for an apply: the same edit, seen while the apply saved its backup.
+#[tokio::test(start_paused = true)]
+async fn review2_an_apply_refuses_an_edit_seen_while_it_saved_its_backup() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let mut s = drafted(&p).await;
+    let hooked = HookedBackups::new(b.backups.clone(), || {
+        someone_renames_a_folder(p.sim().device_mut());
+        p.peek();
+    });
+    let r = apply_on(&p, &b.stores_with(&hooked), &mut s, cfg(2)).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
+    assert_eq!(p.sends(), 0);
+    assert_eq!(first_folder_name(&p), "Renamed by hand");
+}
+
+/// Review round 2, finding 2 (live): every readback was superseded by a newer answer before it
+/// was used. The apply ended `RecoveryRequired(Unreadable)`, but the session took the
+/// superseded reply as its base. A base comes only from a reply that is still the last answer.
+#[tokio::test(start_paused = true)]
+async fn review2_a_superseded_readback_never_becomes_the_session_base() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let before = fingerprint(&canon(s.base()));
+    // Reads: 1 the session, 2 the look, 3 and 4 the readbacks.
+    for n in [3, 4] {
+        p.hooks().after_read.push((
+            n,
+            Box::new(|d: &mut SimDevice| rename_first_folder(d, "Seen elsewhere")),
+        ));
+    }
+    let r = Bench::new()
+        .run_with(&p, &mut s, cfg(2), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.outcome,
+        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable))
+    );
+    assert_eq!(p.sends(), 1);
+    assert_eq!(
+        fingerprint(&canon(s.base())),
+        before,
+        "the base is still the look's read"
+    );
+}
+
+/// Review round 2, finding 2 (recovery): after a crash, the read of the target was superseded by
+/// a newer edit before recovery used it, and recovery closed `Verified`.
+#[tokio::test(start_paused = true)]
+async fn review2_recovery_never_closes_on_a_superseded_read() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    let next = usize::try_from(p.reads()).unwrap() + 1;
+    p.hooks().after_read.push((
+        next,
+        Box::new(|d: &mut SimDevice| rename_first_folder(d, "Seen elsewhere")),
+    ));
+    let rec = b.recover(&p).await;
+    assert_eq!(
+        rec[0].outcome,
+        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable))
+    );
+    assert!(!rec[0].closed, "the journal stays open");
+    assert_eq!(p.sends(), 1);
+}
+
+/// Review round 2, finding 3: two phones with the same content and the same backup id. An offer
+/// made on the first phone restored the second one.
+#[tokio::test(start_paused = true)]
+async fn review2_a_restore_offer_only_restores_its_own_phone() {
+    let one = phone_with_udid(Quirks::ios27_2(), "00000001-0000000000000001");
+    let two = phone_with_udid(Quirks::ios27_2(), "00000002-0000000000000002");
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&one, &b).await;
+    let theirs = offer_after_a_side_effect(&two, &b).await;
+    assert_eq!(offer.backup(), theirs.backup(), "the same backup id");
+    assert_eq!(offer.seen(), theirs.seen(), "the same content");
+    let r = b.restore(&two, offer).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::OtherDevice));
+    assert_eq!(two.sends(), 1, "the second phone's write only");
+}
+
+/// Finding 3: the backup the offer names now holds other content (a store set up again, say).
+#[tokio::test(start_paused = true)]
+async fn review2_a_restore_offer_only_sends_the_backup_it_showed() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
+    // Another state of this phone.
+    let kept = p.sim().device().state().clone();
+    someone_moves_an_app(p.sim().device_mut());
+    let other = p.peek();
+    *p.sim().device_mut().state_mut() = kept;
+    let fresh = Bench {
+        store: b.store.clone(),
+        backups: tidy_engine::MemBackups::new(),
+    };
+    let id = tidy_core::Backups::save(&fresh.backups, &p.udid(), &other, common::now()).unwrap();
+    assert_eq!(&id, offer.backup(), "the id the offer names");
+    let r = fresh.restore(&p, offer).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::PlanChanged));
+    assert_eq!(r.backup, None, "refused at the look: no backup, no intent");
+    assert_eq!(p.sends(), 1, "the write only");
+}
+
+/// Review round 2, finding 4: the phone's reply has a top-level entry tidy does not model, so it
+/// decodes view-only (G3). The Restore wrote over it.
+#[tokio::test(start_paused = true)]
+async fn review2_a_restore_refuses_a_view_only_phone() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let mut s = drafted(&p).await;
+    p.hooks()
+        .after_send
+        .push((1, Box::new(library_app_appended)));
+    // Reads: 1 the session, 2 the look; the readbacks and every read after are view-only.
+    p.hooks().unknown_top_level_from = Some(3);
+    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    let offer = needs_a_human(&r, &p);
+    let r = b.restore(&p, offer).await;
+    assert_eq!(
+        r.outcome,
+        Outcome::Aborted(AbortReason::ViewOnly(tidy_core::ReadOnly::UnknownTopLevel))
+    );
+    assert_eq!(p.sends(), 1, "the write only");
+}
+
+/// Review round 2, finding 5: a mismatch, then the state before again for the rest of the
+/// window. The old step looked at the last read only and said `NotApplied`; the write may have
+/// landed and been changed back. Fixed by PR 14's window rule; this proves it at the runner.
+#[tokio::test(start_paused = true)]
+async fn review2_a_mismatch_in_the_window_is_never_not_applied() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let name = first_folder_name(&p);
+    p.hooks().lost.push(1);
+    // Reads: 1 the session, 2 the look, 3 to 5 the readbacks.
+    p.hooks().before_read.push((
+        3,
+        Box::new(|d: &mut SimDevice| rename_first_folder(d, "Briefly else")),
+    ));
+    p.hooks().before_read.push((
+        4,
+        Box::new(move |d: &mut SimDevice| rename_first_folder(d, &name)),
+    ));
+    let r = Bench::new()
+        .run_with(&p, &mut s, cfg(3), None)
+        .await
+        .unwrap();
+    assert_eq!(r.outcome, CHANGED);
+    assert_eq!(p.sends(), 1, "no automatic send");
+}
+
+/// Review round 2, finding 6: a pin moves from cell 10 to 20 with the order unchanged, and the
+/// send is lost. The readback cannot show pins, so the outcome is `Verified` with unknown pins;
+/// the page still claimed its cells because the draft pinned it.
+#[tokio::test(start_paused = true)]
+async fn review2_a_page_with_unknown_pins_claims_no_cells() {
+    let p = phone(Quirks::ideal());
+    let mut s = session(&p).await;
+    let first = common::movable(s.layout())
+        .into_iter()
+        .find(|(page, _)| *page == 0)
+        .unwrap()
+        .1;
+    s.pin(&first, Cell::new(10).unwrap()).unwrap();
+    let b = Bench::new();
+    let r = b.run(&p, &mut s).await;
+    assert!(
+        matches!(
+            r.outcome,
+            Outcome::Verified {
+                pins: PinStatus::Sent,
+                ..
+            }
+        ),
+        "{:?}",
+        r.outcome
+    );
+    s.pin(&first, Cell::new(20).unwrap()).unwrap();
+    p.hooks().lost.push(2);
+    let r = b.run(&p, &mut s).await;
+    assert!(
+        matches!(
+            r.outcome,
+            Outcome::Verified {
+                pins: PinStatus::Unknown,
+                ..
+            }
+        ),
+        "{:?}",
+        r.outcome
+    );
+    assert!(
+        r.cells_not_claimed.contains(&0),
+        "{:?}",
+        r.cells_not_claimed
     );
 }

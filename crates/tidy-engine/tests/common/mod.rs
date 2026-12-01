@@ -14,9 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tidy_core::{
-    ApplyConfig, BundleId, Detail, Device, DeviceError, DeviceInfo, HelperList, ItemId, Layout,
-    Looks, Op, PageUuid, PngBytes, RawInventory, RawMessage, RawMetrics, RawReply, ReadbackPolicy,
-    Session, Tile, Transport, Udid, WireFlags,
+    ApplyConfig, Backups, BundleId, Detail, Device, DeviceError, DeviceInfo, HelperList, ItemId,
+    Layout, Looks, Op, PageUuid, PngBytes, RawInventory, RawMessage, RawMetrics, RawReply,
+    ReadbackPolicy, Session, Tile, Transport, Udid, WireFlags,
 };
 use tidy_engine::{
     ApplyId, ApplyRequest, Host, MemBackups, MemStore, Recovered, Report, RestoreOffer,
@@ -60,6 +60,9 @@ pub struct Hooks {
     pub uncertain: Vec<usize>,
     /// These sends (from 1) are lost: the phone keeps its state, and the outcome is unknown.
     pub lost: Vec<usize>,
+    /// From this icon-state read on (from 1), the reply carries a top-level entry tidy does not
+    /// model, as a SpringBoard of a newer iOS might: it decodes view-only (G3).
+    pub unknown_top_level_from: Option<usize>,
 }
 
 pub struct SimPhone {
@@ -121,6 +124,17 @@ impl SimPhone {
     /// Send calls the runner made, whether or not they reached the phone.
     pub fn send_calls(&self) -> u64 {
         self.sends.load(Ordering::SeqCst)
+    }
+
+    /// Another client of the phone reads it now and the device records that answer: every
+    /// earlier reply is no longer the phone's last. No hook fires, and the read count stays.
+    pub fn peek(&self) -> RawReply {
+        let bytes = self
+            .read(SimSession::get_icon_state)
+            .expect("the sim answers");
+        let r = RawReply::parse(Bytes::from(bytes)).expect("a plist");
+        self.looks.saw(&r);
+        r
     }
 
     /// The phone as the sim holds it: dock ids and page ids, in order. Independent of core.
@@ -206,7 +220,13 @@ impl Device for SimPhone {
             self.looks.saw_other();
             return std::future::pending().await;
         }
-        let got = self.read(SimSession::get_icon_state);
+        let extra = self
+            .hooks()
+            .unknown_top_level_from
+            .is_some_and(|from| n >= from);
+        let got = self
+            .read(SimSession::get_icon_state)
+            .map(|b| if extra { with_unknown_top_level(&b) } else { b });
         let got = match got.and_then(|b| {
             RawReply::parse(Bytes::from(b)).map_err(|_| DeviceError::Protocol("not a plist"))
         }) {
@@ -339,6 +359,124 @@ impl WriteDevice for SimPhone {
     }
 }
 
+/// `bytes` (a list-form reply) with one more top-level entry: a string, which no list form holds.
+fn with_unknown_top_level(bytes: &[u8]) -> Vec<u8> {
+    let mut v = plist::Value::from_reader(std::io::Cursor::new(bytes)).expect("a plist");
+    v.as_array_mut()
+        .expect("the list form")
+        .push(plist::Value::String("a newer kind of entry".into()));
+    let mut out = Vec::new();
+    v.to_writer_binary(&mut out).expect("encodes");
+    out
+}
+
+/// A backup store that runs `on_save` once, right after the first backup it saves: another
+/// client of the phone acts while the apply prepares its send.
+pub struct HookedBackups<'a> {
+    pub inner: MemBackups,
+    pub on_save: Mutex<Option<Box<dyn FnOnce() + Send + 'a>>>,
+}
+
+impl<'a> HookedBackups<'a> {
+    pub fn new(inner: MemBackups, on_save: impl FnOnce() + Send + 'a) -> Self {
+        Self {
+            inner,
+            on_save: Mutex::new(Some(Box::new(on_save))),
+        }
+    }
+}
+
+impl Backups for HookedBackups<'_> {
+    type Error = tidy_engine::NoBackup;
+
+    fn save(
+        &self,
+        udid: &Udid,
+        reply: &RawReply,
+        at: SystemTime,
+    ) -> Result<tidy_core::BackupId, Self::Error> {
+        let id = self.inner.save(udid, reply, at)?;
+        let hook = self
+            .on_save
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(f) = hook {
+            f();
+        }
+        Ok(id)
+    }
+
+    fn load(&self, udid: &Udid, id: &tidy_core::BackupId) -> Result<RawReply, Self::Error> {
+        self.inner.load(udid, id)
+    }
+}
+
+/// Apply the session's draft as approved, on `stores`.
+pub async fn apply_on<B: Backups>(
+    p: &SimPhone,
+    stores: &Stores<'_, B>,
+    s: &mut Session,
+    cfg: ApplyConfig,
+) -> Report {
+    let approved = s.layout().clone();
+    let mut ids = uuids();
+    let now = || UNIX_EPOCH + Duration::from_hours(500_000);
+    tidy_engine::apply(
+        p,
+        stores,
+        ApplyRequest {
+            id: apply_id(),
+            udid: p.udid(),
+            session: s,
+            approved,
+            flags: WireFlags::default(),
+            policy: ReadbackPolicy::default(),
+            helpers: HelperList::default(),
+            config: cfg,
+            reply_wait: Duration::from_secs(3),
+        },
+        Host {
+            page_ids: &mut ids,
+            now: &now,
+            stop_after: None,
+        },
+    )
+    .await
+    .expect("no stop was asked")
+}
+
+/// The Restore a human approved, on `stores`.
+pub async fn restore_on<B: Backups>(
+    p: &SimPhone,
+    stores: &Stores<'_, B>,
+    offer: RestoreOffer,
+    cfg: ApplyConfig,
+) -> Report {
+    let mut ids = uuids();
+    let now = || UNIX_EPOCH + Duration::from_hours(500_001);
+    tidy_engine::restore(
+        p,
+        stores,
+        RestoreRequest {
+            id: apply_id(),
+            offer,
+            flags: WireFlags::default(),
+            policy: ReadbackPolicy::default(),
+            helpers: HelperList::default(),
+            config: cfg,
+            reply_wait: Duration::from_secs(3),
+        },
+        Host {
+            page_ids: &mut ids,
+            now: &now,
+            stop_after: None,
+        },
+    )
+    .await
+    .expect("no stop was asked")
+}
+
 // ---- fixtures ---------------------------------------------------------------------------------
 
 /// `state` with each widget-like item on a page of its own, after the page it was on. Validation
@@ -360,6 +498,13 @@ pub fn widgets_alone(mut state: SbState) -> SbState {
     }
     state.pages = pages;
     state
+}
+
+/// The Demo phone, widgets alone, on `quirks`, with the fake UDID `udid`.
+pub fn phone_with_udid(quirks: Quirks, udid: &str) -> SimPhone {
+    let mut state = widgets_alone(tidy_sim::fixture::demo());
+    udid.clone_into(&mut state.udid);
+    SimPhone::new(state, quirks)
 }
 
 /// The Demo phone, widgets alone, on `quirks`.
@@ -446,6 +591,16 @@ pub fn config() -> ApplyConfig {
 impl Bench {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// These stores with `backups` in place of the bench's own.
+    pub fn stores_with<'a, B>(&'a self, backups: &'a B) -> Stores<'a, B> {
+        Stores {
+            backups,
+            locks: &self.store,
+            journals: &self.store,
+            pins: &self.store,
+        }
     }
 
     pub fn stores(&self) -> Stores<'_, MemBackups> {
@@ -541,7 +696,6 @@ impl Bench {
             &self.stores(),
             RestoreRequest {
                 id: apply_id(),
-                udid: p.udid(),
                 offer,
                 flags: WireFlags::default(),
                 policy: ReadbackPolicy::default(),

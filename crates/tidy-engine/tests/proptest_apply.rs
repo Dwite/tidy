@@ -8,8 +8,10 @@
 //!
 //! The oracles never use engine or core code: the sim's own log counts sends, and the expected
 //! phone is the moves made on the sim's own page lists. "Strict" compares the sim's state: the
-//! dock and every page as id lists, folder names and members included, and every app's
-//! dictionary as SpringBoard keeps it, but for `iconModDate` (so a changed `bundleVersion` counts).
+//! dock and every page as id lists, every folder's name and nested pages read from the folder
+//! itself (a folder's cached id keeps its first name, so a rename does not change it), and every
+//! app's dictionary as SpringBoard keeps it, but for `iconModDate` (so a changed `bundleVersion`
+//! counts).
 //! Asserted:
 //!
 //! - never more than one send per approved apply or Restore, and none by recovery;
@@ -122,9 +124,41 @@ fn apps(s: &SbState) -> BTreeMap<String, plist::Dictionary> {
     out
 }
 
-/// The sim holds `want` strictly: the same shape, and every app as it was `before`.
+/// One folder as the sim holds it: its name and its pages as id lists.
+type FolderView = (Option<String>, Vec<Vec<String>>);
+
+/// Every folder of the dock and the pages, sorted: moves of apps between pages never move a
+/// folder into another, so the sorted list stays the same unless a folder changed.
+fn folders(s: &SbState) -> Vec<FolderView> {
+    let mut out = Vec::new();
+    let mut todo: Vec<&Icon> = s.dock.iter().collect();
+    todo.extend(
+        s.pages
+            .iter()
+            .flat_map(|p| p.slots.iter().map(|sl| &sl.icon)),
+    );
+    while let Some(i) = todo.pop() {
+        if let IconKind::Folder(pages) = &i.kind {
+            let name = i
+                .raw
+                .get("displayName")
+                .and_then(|v| v.as_string())
+                .map(str::to_owned);
+            let ids = pages
+                .iter()
+                .map(|p| p.iter().map(|c| c.id.clone()).collect())
+                .collect();
+            out.push((name, ids));
+            todo.extend(pages.iter().flatten());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The sim holds `want` strictly: the same shape, every folder and every app as it was `before`.
 fn holds(now: &SbState, want: &Shape, before: &SbState) -> bool {
-    shape(now) == *want && apps(now) == apps(before)
+    shape(now) == *want && folders(now) == folders(before) && apps(now) == apps(before)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -144,6 +178,8 @@ enum Script {
     UserEdit,
     /// An app updates right after the write landed: only its `bundleVersion` changes.
     AppUpdated,
+    /// The user renames a folder right after the write landed. The folder's cached id stays.
+    FolderRenamed,
 }
 
 fn arb_script() -> impl Strategy<Value = Script> {
@@ -156,6 +192,7 @@ fn arb_script() -> impl Strategy<Value = Script> {
         Just(Script::SideEffect),
         Just(Script::UserEdit),
         Just(Script::AppUpdated),
+        Just(Script::FolderRenamed),
     ]
 }
 
@@ -208,6 +245,20 @@ fn app_updates(d: &mut SimDevice) {
     app.icon.raw.insert("bundleVersion".into(), "9.9.9".into());
 }
 
+fn folder_renamed(d: &mut SimDevice) {
+    let folder = d
+        .state_mut()
+        .pages
+        .iter_mut()
+        .flat_map(|p| p.slots.iter_mut())
+        .find(|s| s.icon.is_folder())
+        .unwrap();
+    folder
+        .icon
+        .raw
+        .insert("displayName".into(), "Renamed by hand".into());
+}
+
 fn arm(p: &SimPhone, script: Script) {
     let mut h = p.hooks();
     match script {
@@ -218,6 +269,7 @@ fn arm(p: &SimPhone, script: Script) {
         Script::SideEffect => h.after_send.push((1, Box::new(add_library_app))),
         Script::UserEdit => h.after_send.push((1, Box::new(user_moves_an_app))),
         Script::AppUpdated => h.after_send.push((1, Box::new(app_updates))),
+        Script::FolderRenamed => h.after_send.push((1, Box::new(folder_renamed))),
     }
 }
 
@@ -482,4 +534,37 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+/// Review round 2 (non-blocking): the oracle took a folder renamed in place for the state before,
+/// because the folder's cached id keeps its first name. It reads the name and the nested pages
+/// from the folder now.
+#[test]
+fn the_oracle_sees_a_folder_renamed_in_place() {
+    let before = widgets_alone(tidy_sim::fixture::demo());
+    let mut d = SimDevice::new(before.clone(), Quirks::ideal());
+    folder_renamed(&mut d);
+    let renamed = d.state().clone();
+    assert_eq!(
+        shape(&renamed),
+        shape(&before),
+        "the cached ids do not show it"
+    );
+    assert!(!holds(&renamed, &shape(&before), &before));
+    // A member moved between the folder's pages, ids unchanged.
+    let mut d = SimDevice::new(before.clone(), Quirks::ideal());
+    let folder = d
+        .state_mut()
+        .pages
+        .iter_mut()
+        .flat_map(|p| p.slots.iter_mut())
+        .find(|s| s.icon.is_folder())
+        .unwrap();
+    let IconKind::Folder(pages) = &mut folder.icon.kind else {
+        unreachable!()
+    };
+    let first = pages[0].remove(0);
+    pages.push(vec![first]);
+    assert!(!holds(d.state(), &shape(&before), &before));
+    assert!(holds(&before, &shape(&before), &before));
 }

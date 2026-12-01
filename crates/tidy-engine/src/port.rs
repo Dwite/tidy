@@ -42,7 +42,8 @@ pub trait WriteDevice: Device {
 #[error("no such backup")]
 pub struct NoBackup;
 
-/// Backups in memory, for tests. Clones share one store. Ids count up and are never reused.
+/// Backups in memory, for tests. Clones share one store. Ids count up per phone, as the file
+/// store's names do, and are never reused.
 /// `Debug` shows the count only: the keys name phones.
 #[derive(Clone, Default)]
 pub struct MemBackups(Arc<Mutex<BTreeMap<(String, BackupId), RawReply>>>);
@@ -73,11 +74,10 @@ impl Backups for MemBackups {
 
     fn save(&self, udid: &Udid, reply: &RawReply, _at: SystemTime) -> Result<BackupId, NoBackup> {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let id = BackupId::parse(&format!("backup-{}", all.len() + 1)).map_err(|_| NoBackup)?;
-        all.insert(
-            (udid.as_str().to_ascii_lowercase(), id.clone()),
-            reply.clone(),
-        );
+        let phone = udid.as_str().to_ascii_lowercase();
+        let n = all.keys().filter(|(p, _)| *p == phone).count() + 1;
+        let id = BackupId::parse(&format!("backup-{n}")).map_err(|_| NoBackup)?;
+        all.insert((phone, id.clone()), reply.clone());
         Ok(id)
     }
 

@@ -433,6 +433,8 @@ Rules:
 >
 > **Review round 2 (PR 14).** `NotApplied` needs a complete settle window in which every read is the state before, both after a send and in recovery: a mismatch anywhere in the window is `RecoveryRequired(Changed)`, a failed read anywhere leaves the journal open, and a recovery window shorter than `readbacks` keeps the apply pending. The journal intent (`tidy-journal-3`) also keeps the digest of the approved grid (`GridDigest`, equal exactly when the grids are `==`); recovery certifies nothing (`Verified`, `Restored`, `NotApplied`, `PinsUnknown`) from a read on another grid. Another phone after the send is `Failed(DeviceChanged)` with no end line: the first phone's intent stays open. A journal is published whole with its intent (temp file, sync, link), and a journal without a whole, valid intent is corrupt, never empty.
 
+> **Review round 2 (PR 15).** Right before the send, after the backup, the intent and the pin book are durable, the runner checks the look again: the phone gave no answer since the reply the look planned from (its number in `Looks`), and the approved content is still what goes out. Otherwise nothing is sent (`Event::Withheld`, the apply ends `Aborted` with an end line). Evidence comes only from a reply that is still the phone's last answer when it is used: a superseded readback is `Unreadable` and never becomes the session's base, and a superseded read in recovery keeps the journal open. A Restore offer names its phone (UDID) and the content digest of its backup: a Restore runs only on that phone, refuses a backup that loads with other content, and refuses a phone whose read is view-only (G3). When a verified write's pins are unknown (G13), every page that went out with pins is in `cells_not_claimed`.
+
 Pure `step` in `tidy-core::apply`, async runner in `tidy-engine`. Same pattern as `rune::machine`: each state carries only what is valid in it, `step` returns effects instead of doing them.
 
 ```rust
@@ -487,7 +489,7 @@ Transitions (happy path first):
 | ReadingBack{N} | else any read = Err | Failed(RecoveryRequired(Unreadable)) | no end line: the journal stays pending, recovery reads the phone |
 | ReadingBack{N} | else any read = Inconclusive | Failed(Inconclusive) | journal end (G9) |
 | ReadingBack{N} | every read of the window = Unchanged | NotApplied | journal end |
-| Restore (own apply, human-approved) | readback == backup | Restored{tolerated, unverified} | fresh lock, identity, inventory and read first; refused if the phone changed since the human saw it |
+| Restore (own apply, human-approved) | readback == backup | Restored{tolerated, unverified} | fresh lock, identity of the offer's phone, inventory and read first; refused if the phone changed since the human saw it, if the backup loads with other content than the offer's, or if the read is view-only (G3) |
 
 Crash and retry (idempotency):
 
