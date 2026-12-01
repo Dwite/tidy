@@ -186,9 +186,9 @@ fn same_layout_with(
         } else if ep != ap {
             return Err(format!("page {i} differs:\n want {ep:#?}\n got  {ap:#?}"));
         }
-        // A read shows the order only (P18), so the sim's own cells are checked.
+        // A read shows the order only (P18), so the sim's own cells and pins are checked.
         let sim = &dev.state().pages[i];
-        match kept_cells(e, dev, before) {
+        let want_pins = match kept_cells(e, dev, before) {
             Some(old) if sim.cells() != old.cells() => {
                 return Err(format!(
                     "page {i} keeps the phone's cells {:?}, got {:?}",
@@ -196,11 +196,35 @@ fn same_layout_with(
                     sim.cells()
                 ));
             }
-            Some(_) => {}
-            None => same_cells(e, sim).map_err(|m| format!("page {i}: {m}"))?,
+            // The documented limit keeps the old page whole, its pins too (round 5, finding 2).
+            Some(old) => old.pins.clone(),
+            None => {
+                same_cells(e, sim).map_err(|m| format!("page {i}: {m}"))?;
+                draft_pins(e)
+            }
+        };
+        if sim.pins != want_pins {
+            return Err(format!(
+                "page {i}: the sim holds pins {:?}, want {want_pins:?}",
+                sim.pins
+            ));
         }
     }
     Ok(())
+}
+
+/// The pins of draft page `e` as the sim keys them: wire id to cell. Only an item with a display
+/// id can be pinned (`Violation::PinNotPinnable`).
+fn draft_pins(e: &tidy_core::Page) -> std::collections::BTreeMap<String, u8> {
+    e.pins()
+        .iter()
+        .map(|(id, cell)| {
+            let ItemId::Display(d) = id else {
+                panic!("a pin on an item with no display id passed validation");
+            };
+            (d.as_str().to_owned(), cell.get())
+        })
+        .collect()
 }
 
 /// The old page whose cells the sim keeps for the draft page `e`. This is the documented limit
@@ -1618,6 +1642,16 @@ fn readback(
     Value::Array(top).to_writer_binary(&mut bytes).unwrap();
     let expect = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).unwrap();
     let mut j = judge::Judge::new(&expect);
+    // The tree is the payload's dock and pages only: a read never shows pins (P18), so the
+    // draft takes the target's pins by edit, and then holds every pin the target holds.
+    for page in target.pages() {
+        for (id, cell) in page.pins().iter() {
+            j.session.pin(id, *cell).expect("the target's pin is valid");
+        }
+    }
+    for (i, (got, want)) in j.session.layout().pages().iter().zip(target.pages()).enumerate() {
+        assert_eq!(got.pins(), want.pins(), "page {i}: the judge's draft pins");
+    }
     assert_eq!(
         tidy_core::canon(j.session.layout()),
         tidy_core::canon(target),
