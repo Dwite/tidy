@@ -12,7 +12,9 @@
 //!
 //! The type registry (`common/registry.rs`) reads core's sources: every public type must be the
 //! outermost type of a row here, or be in [`SAFE`] with the reason it cannot print text of the
-//! phone. A type with `Display` needs a `{}` row. Each private type ([`PRIVATE`]) has rows of its
+//! phone. A `pub type` alias counts as its target, which must be a type of core, or has a safe
+//! entry of its own. A variant with a field of a raw type (`String`, bytes, a plist value) must be
+//! named in [`RAW_VARIANTS`], so a new one on a checked enum fails the test. A type with `Display` needs a `{}` row. Each private type ([`PRIVATE`]) has rows of its
 //! own, and every optional private field of a public type ([`registry::Api::optional_private`])
 //! must be filled in the fixture: the test checks each is `Some` before it formats anything.
 //!
@@ -182,6 +184,7 @@ const SAFE: &[(&str, &str)] = &[
     ("DecodeLimits", "numbers"),
     ("EmptyId", "unit error, fixed text"),
     ("FolderKey", "a session counter"),
+    ("FootprintTable", "an alias of an array of cell numbers"),
     ("Footprints", "numbers"),
     ("FrameError", "fixed text and numbers"),
     (
@@ -248,6 +251,10 @@ const SAFE: &[(&str, &str)] = &[
     ("WriteFacts", "sets of BundleId (row BundleId)"),
     ("WriteLimits", "numbers"),
 ];
+
+/// Variants of public enums with a field of a raw type (`registry::RAW`), and the table entry that
+/// formats one or why none can print text of the phone.
+const RAW_VARIANTS: &[(&str, &str)] = &[];
 
 /// One formatted value: its table name, its outermost type, the format, the text, and the text it
 /// must not hold besides the mark and the schema keys.
@@ -316,6 +323,7 @@ impl Shown {
         let rows: Vec<(String, &'static str)> =
             self.0.iter().map(|r| (r.ty.clone(), r.format)).collect();
         registry::check(api, &rows, SAFE, PRIVATE);
+        registry::check_raw_variants(api, RAW_VARIANTS);
     }
 
     fn assert_clean(&self) {

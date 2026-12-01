@@ -8,7 +8,8 @@
 //!
 //! The type registry (`tidy-core/tests/common/registry.rs`) reads tidy-device's sources: every
 //! public type must be the outermost type of a row here, or be in [`SAFE`] with the reason it
-//! cannot print text of the phone.
+//! cannot print text of the phone. Raw variants are named in [`RAW_VARIANTS`], and every
+//! crate-private type with `Debug` in [`INTERNAL_DEBUG`]: no test here can format those.
 
 #![cfg(unix)]
 
@@ -58,6 +59,28 @@ const SAFE: &[(&str, &str)] = &[
         "needs a usbmuxd to make; Debug prints only its Udid, which prints its length only",
     ),
     ("UsbWire", "no Debug and no Display"),
+];
+
+/// Variants of public enums with a field of a raw type (`registry::RAW`), and the table entry that
+/// formats one or why none can print text of the phone.
+const RAW_VARIANTS: &[(&str, &str)] = &[];
+
+/// Crate-private types with `Debug`, and why it cannot print text of the phone. No test outside
+/// the crate can format one, so each is named here. The lockdown request has no `Debug`: it holds
+/// the host id and system BUID of the pair record (review round 4).
+const INTERNAL_DEBUG: &[(&str, &str)] = &[
+    (
+        "MuxAddr",
+        "the usbmuxd socket path or address of this host, not of the phone",
+    ),
+    (
+        "MuxDevice",
+        "a usbmuxd number, a flag and a Udid, which prints its length only",
+    ),
+    (
+        "MuxRequest",
+        "fixed words, numbers and a Udid, which prints its length only",
+    ),
 ];
 
 /// One formatted value: its table name, its outermost type, the format, the text, and the text
@@ -147,6 +170,8 @@ impl Shown {
         let rows: Vec<(String, &'static str)> =
             self.0.iter().map(|r| (r.ty.clone(), r.format)).collect();
         registry::check(&api, &rows, SAFE, &[]);
+        registry::check_raw_variants(&api, RAW_VARIANTS);
+        registry::check_internal_debug(&api, INTERNAL_DEBUG);
     }
 }
 
