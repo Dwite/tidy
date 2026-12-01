@@ -43,8 +43,15 @@ pub trait WriteDevice: Device {
 pub struct NoBackup;
 
 /// Backups in memory, for tests. Clones share one store. Ids count up and are never reused.
-#[derive(Clone, Debug, Default)]
+/// `Debug` shows the count only: the keys name phones.
+#[derive(Clone, Default)]
 pub struct MemBackups(Arc<Mutex<BTreeMap<(String, BackupId), RawReply>>>);
+
+impl std::fmt::Debug for MemBackups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MemBackups {{ backups: {} }}", self.len())
+    }
+}
 
 impl MemBackups {
     pub fn new() -> Self {

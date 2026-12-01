@@ -1,7 +1,11 @@
 //! The runner on the fake SpringBoard, on tokio's paused clock: every path of the apply machine
 //! with a real payload, a real readback, and the sim's own state and log as the oracle. Each
 //! sim fault script has a test: a lost or late reply, an uncertain send, another writer, an
-//! inventory change during the write, a metrics refusal, a partial (failed) read.
+//! inventory change during the write, a metrics refusal, a partial (failed) read, a stalled call.
+//!
+//! No automatic rollback (user decision 2026-12-01): a write that leaves the phone in neither
+//! state ends `RecoveryRequired` with zero further sends, and only a Restore a human approved
+//! sends the backup. The tests named `review_*` reproduce the findings of review round 1.
 
 #![allow(clippy::many_single_char_names)]
 
@@ -11,10 +15,10 @@ use std::time::Duration;
 
 use common::{Bench, SimPhone, edit_move, phone, profiles, session};
 use tidy_core::{
-    AbortReason, ApplyConfig, Cell, DeviceError, FailKind, Op, Outcome, PinStatus, Recovery,
-    Tolerance, Unproven, canon, fingerprint,
+    AbortReason, ApplyConfig, CanonKey, Cell, DeviceError, Ended, FailKind, Op, Outcome, PinStatus,
+    PitfallHint, Record, Recovery, Storage, Tolerance, Unproven, canon, fingerprint,
 };
-use tidy_engine::{Journals, Locks, PinLedger, recover};
+use tidy_engine::{Journals, Locks, PinLedger, Report, RestoreOffer};
 use tidy_sim::{Faults, Icon, Quirks, SimDevice, Slot, WireEvent};
 
 /// Move one app to another page: a write every profile takes.
@@ -69,6 +73,52 @@ fn library_app_appended(d: &mut SimDevice) {
 
 fn verified(o: &Outcome) -> bool {
     matches!(o, Outcome::Verified { .. })
+}
+
+const CHANGED: Outcome = Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed));
+
+/// The user renames the first folder on the phone.
+fn someone_renames_a_folder(d: &mut SimDevice) {
+    let folder = d
+        .state_mut()
+        .pages
+        .iter_mut()
+        .flat_map(|p| p.slots.iter_mut())
+        .find(|s| s.icon.is_folder())
+        .expect("the Demo has a folder");
+    folder
+        .icon
+        .raw
+        .insert("displayName".into(), "Renamed by hand".into());
+}
+
+/// A field no canonical key holds changes: an app's `bundleVersion`.
+fn an_app_updates(d: &mut SimDevice) {
+    let app = d
+        .state_mut()
+        .pages
+        .iter_mut()
+        .flat_map(|p| p.slots.iter_mut())
+        .find(|s| matches!(s.icon.kind, tidy_sim::IconKind::App))
+        .expect("an app");
+    app.icon.raw.insert("bundleVersion".into(), "9.9.9".into());
+}
+
+/// The write is checked as `RecoveryRequired(Changed)` with no send after it, a difference to
+/// show, and a Restore to offer.
+fn needs_a_human(r: &Report, p: &SimPhone) -> RestoreOffer {
+    assert_eq!(r.outcome, CHANGED);
+    assert_eq!(p.sends(), 1, "no automatic send after the write");
+    assert_eq!(p.send_calls(), 1);
+    assert!(!r.difference().is_empty(), "the difference is shown");
+    r.restore_offer().expect("a Restore is offered").clone()
+}
+
+/// The journal of the only apply ends with `end`.
+fn journal_ends(b: &Bench, p: &SimPhone, end: Ended) {
+    let applies = b.store.applies(&p.udid()).unwrap();
+    let rec = b.store.records(&p.udid(), &applies[0]).unwrap();
+    assert_eq!(rec.last(), Some(&Record::End(end)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -265,6 +315,9 @@ async fn an_edit_on_the_phone_since_the_read_is_drift() {
     let r = b.run(&p, &mut s).await;
     assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
     assert_eq!(p.sends(), 0);
+    // Review round 1 (PR 15): the look's replay dropped the user's edit and the report showed
+    // no conflict. Both edits touch the first page.
+    assert!(!r.conflicts().is_empty(), "the lost edit is reported");
     // `force` writes only the approved draft: the merged draft is not it, so no write.
     let p = phone(Quirks::ios27_2());
     let mut s = drafted(&p).await;
@@ -276,6 +329,11 @@ async fn an_edit_on_the_phone_since_the_read_is_drift() {
     let r = b.run_with(&p, &mut s, forced, None).await.unwrap();
     assert_eq!(r.outcome, Outcome::Aborted(AbortReason::PlanChanged));
     assert_eq!(p.sends(), 0);
+    assert_ne!(r.conflicts().len(), 0);
+    assert!(
+        !format!("{r:?}").contains("Conflict"),
+        "Debug shows a count"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -377,7 +435,7 @@ async fn a_late_reply_on_the_send_connection_is_never_read() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_phone_after_the_send_gets_no_rollback() {
+async fn another_phone_after_the_send_gets_nothing_more() {
     let p = SimPhone::with_faults(
         common::widgets_alone(tidy_sim::fixture::demo()),
         Quirks::ios27_2(),
@@ -392,53 +450,138 @@ async fn another_phone_after_the_send_gets_no_rollback() {
     assert_eq!(p.sends(), 1);
 }
 
+/// G10, user decision 2026-12-01: P2's signature (a library app appended) carries a pitfall
+/// hint, and is still not rolled back. A human approves a Restore, which lands.
 #[tokio::test(start_paused = true)]
-async fn a_known_side_effect_is_rolled_back_and_restored() {
+async fn a_known_side_effect_needs_a_human_and_an_approved_restore_lands() {
     let p = phone(Quirks::ios27_2());
-    let before = p.shape();
+    let before = p.sim().device().state().clone();
     let mut s = drafted(&p).await;
-    let approved = s.layout().clone();
     p.hooks()
         .after_send
         .push((1, Box::new(library_app_appended)));
     let b = Bench::new();
     let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
-    assert_eq!(r.outcome, Outcome::Restored);
-    assert_eq!(p.sends(), 2, "the write and one rollback");
-    assert_eq!(p.shape(), before, "the phone holds the backup again");
-    assert_eq!(canon(s.layout()), canon(&approved), "edits kept");
-    let applies = b.store.applies(&p.udid()).unwrap();
-    let rec = b.store.records(&p.udid(), &applies[0]).unwrap();
+    let offer = needs_a_human(&r, &p);
     assert!(
-        rec.iter()
-            .any(|r| matches!(r, tidy_core::Record::RollbackIntent { .. }))
+        r.difference()
+            .iter()
+            .any(|m| m.hint == Some(PitfallHint::LibraryAppsAppended)),
+        "the hint is shown, it triggers nothing"
     );
+    journal_ends(&b, &p, Ended::Failed);
+    assert!(offer.pins_known());
+    assert_eq!(offer.backup(), r.backup.as_ref().unwrap());
+    // The human approves the Restore.
+    let r = b.restore(&p, offer).await;
+    assert!(
+        matches!(r.outcome, Outcome::Restored { .. }),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(p.sends(), 2, "the write and the approved Restore");
+    assert_eq!(
+        common::shape(p.sim().device().state()),
+        common::shape(&before)
+    );
+    // No page went out with pins: the app claims no exact cell of any.
+    assert_ne!(r.cells_not_claimed.len(), 0);
 }
 
-/// G10: a mismatch that changed again before the rollback may be someone else's edit.
+/// Review round 1 (PR 14 and 15): the user renames a folder after the write landed. The
+/// readback names `FolderVanished`, a known hint, and the old code rolled the rename back.
 #[tokio::test(start_paused = true)]
-async fn g10_another_writer_before_the_rollback_needs_a_human() {
+async fn review_a_folder_renamed_after_the_write_landed_is_not_rolled_back() {
     let p = phone(Quirks::ios27_2());
     let mut s = drafted(&p).await;
     p.hooks()
         .after_send
-        .push((1, Box::new(library_app_appended)));
-    // Reads: 1 the test's session, 2 the look, 3 and 4 the readbacks, 5 the precheck.
-    p.hooks()
-        .before_read
-        .push((5, Box::new(someone_moves_an_app)));
-    let r = Bench::new()
-        .run_with(&p, &mut s, cfg(2), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        r.outcome,
-        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+        .push((1, Box::new(someone_renames_a_folder)));
+    let b = Bench::new();
+    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    needs_a_human(&r, &p);
+    assert!(
+        r.difference()
+            .iter()
+            .any(|m| m.hint == Some(PitfallHint::FolderVanished)),
+        "{:?}",
+        r.difference().iter().map(|m| m.hint).collect::<Vec<_>>()
     );
-    assert_eq!(p.sends(), 1, "no automatic rollback");
+    // The rename stays on the phone.
+    let renamed = p
+        .sim()
+        .device()
+        .state()
+        .pages
+        .iter()
+        .flat_map(|pg| pg.slots.iter())
+        .any(|sl| {
+            sl.icon.raw.get("displayName").and_then(|v| v.as_string()) == Some("Renamed by hand")
+        });
+    assert!(renamed);
+    // Report `Debug` shows no folder name; the editor reads the difference by its accessor.
+    let shown = format!("{r:?}");
+    assert!(!shown.contains("Renamed by hand"), "{shown}");
+    let names: Vec<&str> = r
+        .difference()
+        .iter()
+        .flat_map(|m| m.expected.iter().chain(&m.actual))
+        .filter_map(|k| match k {
+            CanonKey::Folder { name, .. } => Some(&**name),
+            _ => None,
+        })
+        .collect();
+    assert_ne!(names.len(), 0);
+    for n in names {
+        assert!(!shown.contains(n), "{n} in {shown}");
+    }
 }
 
-/// G10: an app installed during the write changes the inventory: no automatic rollback.
+/// Review round 1 (PR 14 and 15): the user adds a Library app and reorders a page after the
+/// write landed.
+#[tokio::test(start_paused = true)]
+async fn review_a_library_app_added_and_a_reorder_are_not_rolled_back() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    p.hooks().after_send.push((
+        1,
+        Box::new(|d: &mut SimDevice| {
+            library_app_appended(d);
+            someone_moves_an_app(d);
+        }),
+    ));
+    let b = Bench::new();
+    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    needs_a_human(&r, &p);
+    journal_ends(&b, &p, Ended::Failed);
+}
+
+/// Review round 1 (PR 15): after an uncertain send, the user adds an installed Library app
+/// before the first readback.
+#[tokio::test(start_paused = true)]
+async fn review_an_app_added_before_the_first_readback_after_an_uncertain_send_is_kept() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    p.hooks().uncertain.push(1);
+    // Reads: 1 the test's session, 2 the look, 3 the first readback.
+    p.hooks()
+        .before_read
+        .push((3, Box::new(library_app_appended)));
+    let b = Bench::new();
+    let r = b.run_with(&p, &mut s, cfg(3), None).await.unwrap();
+    needs_a_human(&r, &p);
+    let has_it = p
+        .sim()
+        .device()
+        .state()
+        .pages
+        .iter()
+        .any(|pg| pg.ids().contains(&"app.tidy.demo.recipes"));
+    assert!(has_it, "the user's app stays");
+}
+
+/// G10: an app installed during the write: the default policy tolerates it and says so; the
+/// strict one leaves it to a human. Either way, one send.
 #[tokio::test(start_paused = true)]
 async fn an_app_installed_during_the_write_is_tolerated_or_left_to_a_human() {
     let faults = || Faults {
@@ -461,7 +604,7 @@ async fn an_app_installed_during_the_write_is_tolerated_or_left_to_a_human() {
         ),
         o => panic!("{o:?}"),
     }
-    // Strict: the added app is a mismatch, and the inventory changed: a human decides.
+    // Strict: the added app is a mismatch: a human decides.
     let p = SimPhone::with_faults(
         common::widgets_alone(tidy_sim::fixture::demo()),
         Quirks::ios27_2(),
@@ -494,48 +637,214 @@ async fn an_app_installed_during_the_write_is_tolerated_or_left_to_a_human() {
     )
     .await
     .unwrap();
+    needs_a_human(&r, &p);
+}
+
+/// A Restore runs its own precheck: identity, inventory, and a read that must still be the
+/// state the human saw.
+#[tokio::test(start_paused = true)]
+async fn a_restore_refuses_a_phone_that_changed_since_the_human_saw_it() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    p.hooks()
+        .after_send
+        .push((1, Box::new(library_app_appended)));
+    let b = Bench::new();
+    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    let offer = needs_a_human(&r, &p);
+    // Before the human approves, they edit the phone again.
+    someone_moves_an_app(p.sim().device_mut());
+    let r = b.restore(&p, offer.clone()).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
+    // `force` does not apply to a Restore.
+    let forced = ApplyConfig {
+        force: true,
+        ..cfg(2)
+    };
+    let r = b
+        .restore_with(&p, offer.clone(), forced, None)
+        .await
+        .unwrap();
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
+    assert_eq!(p.send_calls(), 1, "no Restore was sent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_checks_identity_and_inventory_first() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    p.hooks()
+        .after_send
+        .push((1, Box::new(library_app_appended)));
+    let b = Bench::new();
+    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    let offer = needs_a_human(&r, &p);
+    p.hooks().identify_fail = 1;
+    let r = b.restore(&p, offer.clone()).await;
     assert_eq!(
         r.outcome,
-        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+        Outcome::Aborted(AbortReason::Device(DeviceError::Timeout(Op::Identify)))
     );
-    assert_eq!(p.sends(), 1);
+    p.hooks().inventory_fail = 1;
+    let r = b.restore(&p, offer.clone()).await;
+    assert_eq!(
+        r.outcome,
+        Outcome::Aborted(AbortReason::Device(DeviceError::Timeout(Op::Inventory)))
+    );
+    p.sim().device_mut().state_mut().udid = "00000001-0000000000000000".to_owned();
+    let r = b.restore(&p, offer).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::OtherDevice));
+    assert_eq!(p.send_calls(), 1);
 }
 
-/// G11: a rollback whose outcome is unknown is read back, and never sent again.
+/// G11: a Restore is sent once. One whose outcome is unknown is read back, never sent again;
+/// one that never connected ends, and only a new approval sends it.
 #[tokio::test(start_paused = true)]
-async fn g11_an_uncertain_rollback_is_sent_once() {
+async fn g11_a_restore_is_sent_at_most_once_per_approval() {
     let p = phone(Quirks::ios27_2());
     let mut s = drafted(&p).await;
     p.hooks()
         .after_send
         .push((1, Box::new(library_app_appended)));
-    // The rollback is lost: it never lands and its outcome is unknown.
-    p.hooks().lost.push(2);
-    let r = Bench::new()
-        .run_with(&p, &mut s, cfg(2), None)
-        .await
-        .unwrap();
-    assert_eq!(r.outcome, Outcome::Failed(FailKind::RollbackUnverified));
-    assert_eq!(p.sends(), 2, "the write and one rollback, no more");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_rollback_that_never_connects_is_tried_once_more() {
-    let p = phone(Quirks::ios27_2());
-    let before = p.shape();
-    let mut s = drafted(&p).await;
-    p.hooks()
-        .after_send
-        .push((1, Box::new(library_app_appended)));
-    // Send call 2 (the first rollback try) never connects; call 3 goes out.
+    let b = Bench::new();
+    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    let offer = needs_a_human(&r, &p);
+    // Send call 2, the first Restore, never connects.
     p.hooks().not_sent_at.push(2);
-    let r = Bench::new()
-        .run_with(&p, &mut s, cfg(2), None)
+    let r = b.restore(&p, offer.clone()).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::NotSent));
+    assert_eq!(p.send_calls(), 2);
+    // A new approval: send call 3 is lost, its outcome unknown.
+    p.hooks().lost.push(3);
+    let r = b.restore(&p, offer.clone()).await;
+    assert_eq!(r.outcome, Outcome::NotApplied);
+    assert_eq!(p.send_calls(), 3, "no second send of one approval");
+    // And a third approval lands.
+    let r = b.restore(&p, offer).await;
+    assert!(
+        matches!(r.outcome, Outcome::Restored { .. }),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(p.send_calls(), 4);
+}
+
+/// Review round 1 (PR 15): a Restore marks the pin book unknown before it sends, and sends the
+/// pins tidy knew for the backup's pages.
+#[tokio::test(start_paused = true)]
+async fn review_a_restore_invalidates_pins_before_its_send_and_sends_the_known_ones() {
+    let p = phone(Quirks::ideal());
+    let mut s = session(&p).await;
+    let first = common::movable(s.layout())
+        .into_iter()
+        .find(|(page, _)| *page == 0)
+        .unwrap()
+        .1;
+    s.pin(&first, Cell::new(0).unwrap()).unwrap();
+    let b = Bench::new();
+    let r = b.run(&p, &mut s).await;
+    assert!(
+        matches!(
+            r.outcome,
+            Outcome::Verified {
+                pins: PinStatus::Sent,
+                ..
+            }
+        ),
+        "{:?}",
+        r.outcome
+    );
+    let u = p.udid();
+    assert_eq!(b.store.load(&u).unwrap().reattach(s.layout()).len(), 1);
+    // A second write: an app moves from the last page; the user edits the phone after it.
+    assert!(edit_move(&mut s, 3, 0, 0));
+    p.hooks()
+        .after_send
+        .push((2, Box::new(library_app_appended)));
+    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    assert_eq!(r.outcome, CHANGED);
+    let offer = r.restore_offer().unwrap().clone();
+    assert!(offer.pins_known());
+    // The Restore stops right after its pin book line: lock, identify, look, backup, intent,
+    // pins. Nothing went out, and the book claims no pin.
+    let stopped = b
+        .restore_with(&p, offer.clone(), cfg(2), Some(6))
         .await
-        .unwrap();
-    assert_eq!(r.outcome, Outcome::Restored);
-    assert_eq!(p.sends(), 2, "the write and the rollback that left");
-    assert_eq!(p.shape(), before);
+        .unwrap_err();
+    assert_eq!(stopped.effects, 6);
+    assert_eq!(p.send_calls(), 2);
+    let book = b.store.load(&u).unwrap();
+    let mut phone_now = session(&p).await;
+    assert_eq!(book.reattach(phone_now.layout()).len(), 0);
+    let shown = format!("{book:?}");
+    let counts: Vec<&str> = shown
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|n| !n.is_empty())
+        .collect();
+    assert_eq!(counts.len(), 2, "{shown}");
+    assert_eq!(counts[0], counts[1], "every entry is unknown: {shown}");
+    assert_ne!(counts[0], "0", "{shown}");
+    let rec = b.recover(&p).await;
+    assert_eq!(rec[0].outcome, Outcome::NotApplied);
+    // The approved Restore runs: it sends the backup with the pin tidy knew.
+    let r = b.restore(&p, offer).await;
+    assert!(
+        matches!(
+            r.outcome,
+            Outcome::Restored {
+                pins: PinStatus::Sent,
+                ..
+            }
+        ),
+        "{:?}",
+        r.outcome
+    );
+    phone_now = session(&p).await;
+    let book = b.store.load(&u).unwrap();
+    let back = book.reattach(phone_now.layout());
+    assert_eq!(back.len(), 1, "the pinned page has its pin again");
+    assert!(
+        !r.cells_not_claimed.contains(&0),
+        "the pinned page's cells are known"
+    );
+    assert!(!r.cells_not_claimed.is_empty(), "the others are not");
+}
+
+/// Review round 1 (PR 15): the look's reply was superseded by another answer of the phone (an
+/// edit someone else saw). The old runner planned from it anyway and wrote over the edit.
+#[tokio::test(start_paused = true)]
+async fn review_a_superseded_reply_is_read_again_and_never_planned_from() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    // Reads: 1 the test's session, 2 the look. Right after read 2, the phone changes.
+    p.hooks()
+        .after_read
+        .push((2, Box::new(someone_moves_an_app)));
+    let b = Bench::new();
+    let r = b.run(&p, &mut s).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
+    assert_eq!(p.reads(), 3, "the look read again");
+    assert_eq!(p.send_calls(), 0);
+}
+
+/// Review round 1 (PR 15): a reused apply id never sends on another apply's journal.
+#[tokio::test(start_paused = true)]
+async fn review_a_reused_apply_id_never_sends() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    let id = tidy_engine::ApplyId::parse("apply-reused").unwrap();
+    assert!(verified(&b.run_id(&p, &mut s, id.clone()).await.outcome));
+    assert!(edit_move(&mut s, 1, 0, 0));
+    let r = b.run_id(&p, &mut s, id.clone()).await;
+    assert_eq!(
+        r.outcome,
+        Outcome::Aborted(AbortReason::Storage(Storage("journal")))
+    );
+    assert_eq!(p.send_calls(), 1);
+    let rec = b.store.records(&p.udid(), &id).unwrap();
+    assert_eq!(rec.len(), 2);
+    assert_eq!(rec[1], Record::End(Ended::Verified));
 }
 
 /// G13: a pin-only change is a write; its pins count as sent only after a clean send. On a
@@ -648,15 +957,17 @@ async fn g9_a_tolerance_the_state_before_meets_too_is_inconclusive() {
         Outcome::Failed(FailKind::Inconclusive(Unproven::BeforeToo))
     );
     assert_eq!(p.sends(), 1, "no rollback on an inconclusive readback");
-    // The session's read, the look and three readbacks: no precheck for a rollback.
+    // The session's read, the look and three readbacks: nothing more.
     assert_eq!(p.reads(), 5);
 }
 
 // ---- crash and recovery ------------------------------------------------------------------------
 
+/// Recovery needs the target's content exactly, so these run on a profile whose clean write
+/// leaves exactly the target (iOS 27 resets a stack's selection, P14: see the next test).
 #[tokio::test(start_paused = true)]
 async fn an_apply_cut_short_after_the_send_blocks_writes_until_recovered() {
-    let p = phone(Quirks::ios27_2());
+    let p = phone(Quirks::ios26_6());
     let mut s = drafted(&p).await;
     let b = Bench::new();
     // Effects: lock, identify, look, backup, intent, pins, send.
@@ -666,12 +977,12 @@ async fn an_apply_cut_short_after_the_send_blocks_writes_until_recovered() {
     let mut s2 = drafted(&p).await;
     let r = b.run(&p, &mut s2).await;
     assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Unresolved));
-    let rec = recover(&p, &b.stores(), &p.udid()).await.unwrap();
+    let rec = b.recover(&p).await;
     assert_eq!(rec.len(), 1);
     assert!(verified(&rec[0].outcome), "{:?}", rec[0].outcome);
     assert!(rec[0].closed);
     assert_eq!(p.sends(), 1, "recovery never writes");
-    assert_eq!(recover(&p, &b.stores(), &p.udid()).await.unwrap(), vec![]);
+    assert_eq!(b.recover(&p).await, vec![]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -681,8 +992,117 @@ async fn an_apply_cut_short_before_the_send_recovers_as_not_applied() {
     let b = Bench::new();
     b.run_with(&p, &mut s, cfg(2), Some(6)).await.unwrap_err();
     assert_eq!(p.sends(), 0);
-    let rec = recover(&p, &b.stores(), &p.udid()).await.unwrap();
+    let start = tokio::time::Instant::now();
+    let rec = b.recover(&p).await;
     assert_eq!(rec[0].outcome, Outcome::NotApplied);
+    // Every read of the settle window was the state before.
+    let c = ApplyConfig::default();
+    assert_eq!(start.elapsed(), c.first_delay + c.interval * 5);
+}
+
+/// The limit of exact evidence: on a profile that resets a stack's selection on every write
+/// (P14), a write that landed matches only within a tolerance, and recovery cannot run the
+/// comparator without the draft. It asks a human: a false refusal, never a false `Verified`.
+#[tokio::test(start_paused = true)]
+async fn recovery_of_a_write_that_matched_only_within_a_tolerance_asks_a_human() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    let rec = b.recover(&p).await;
+    assert_eq!(rec[0].outcome, CHANGED);
+    assert!(rec[0].closed && rec[0].offer.is_some());
+    assert_eq!(p.sends(), 1);
+}
+
+/// Review round 1 (PR 14 and 15): an app's `bundleVersion` changed after the write landed. The
+/// canonical form is the target's, the raw content is not: recovery said `Verified`.
+#[tokio::test(start_paused = true)]
+async fn review_recovery_needs_the_exact_content_of_the_target() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let approved = s.layout().clone();
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    an_app_updates(p.sim().device_mut());
+    // The reviewer's case: the phone's canonical form is the target's.
+    let now = session(&p).await;
+    assert_eq!(
+        fingerprint(&canon(now.layout())),
+        fingerprint(&canon(&approved))
+    );
+    let rec = b.recover(&p).await;
+    assert_eq!(rec[0].outcome, CHANGED);
+    assert!(rec[0].closed);
+    let offer = rec[0].offer.clone().expect("a Restore is offered");
+    assert!(
+        !offer.pins_known(),
+        "the book before the write died with the process"
+    );
+    assert_eq!(p.sends(), 1);
+}
+
+/// Review round 1 (PR 15): a write that landed shows late (P24). Its first read is the state
+/// before; recovery closed `NotApplied` on it.
+#[tokio::test(start_paused = true)]
+async fn review_recovery_waits_for_a_write_that_shows_late() {
+    let mut q = Quirks::ios26_6();
+    q.apply_delay_reads = 2;
+    let p = phone(q);
+    let mut s = drafted(&p).await;
+    let target = s.layout().clone();
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    let rec = b.recover(&p).await;
+    assert!(verified(&rec[0].outcome), "{:?}", rec[0].outcome);
+    let now = session(&p).await;
+    assert_eq!(canon(now.layout()), canon(&target));
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_keeps_the_journal_open_when_the_phone_does_not_answer() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    p.hooks().stall_identify = 1;
+    let rec = b.recover(&p).await;
+    assert!(!rec[0].closed);
+    // A read that stalls mid-window keeps it open too.
+    let reads = usize::try_from(p.reads()).unwrap();
+    p.hooks().stall_reads.push(reads + 1);
+    let rec = b.recover(&p).await;
+    assert!(!rec[0].closed);
+    assert!(
+        b.store.try_lock(&p.udid()).unwrap().is_some(),
+        "the lock is free"
+    );
+    assert!(verified(&b.recover(&p).await[0].outcome));
+}
+
+/// Review round 1 (PR 15): a torn end line in the journal; recovery appended after it and the
+/// journal read as corrupt from then on.
+#[tokio::test(start_paused = true)]
+async fn review_recovery_cuts_a_torn_tail_and_the_journal_reads_again() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    let u = p.udid();
+    let a = b.store.applies(&u).unwrap()[0].clone();
+    let mut bytes = b.store.journal_bytes(&u, &a).unwrap();
+    bytes.extend_from_slice(&Record::End(Ended::Verified).encode().as_bytes()[..12]);
+    b.store.set_journal_bytes(&u, &a, bytes);
+    let rec = b.recover(&p).await;
+    assert!(rec[0].closed, "{rec:?}");
+    let records = b.store.records(&u, &a).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1], Record::End(Ended::Verified));
+    let mut s2 = drafted(&p).await;
+    assert_ne!(
+        b.run(&p, &mut s2).await.outcome,
+        Outcome::Aborted(AbortReason::Unresolved)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -696,13 +1116,71 @@ async fn a_corrupt_journal_blocks_writes_and_stays_open() {
     let mut bytes = b.store.journal_bytes(&u, &a).unwrap();
     bytes[5] ^= 1;
     b.store.set_journal_bytes(&u, &a, bytes);
-    let rec = recover(&p, &b.stores(), &u).await.unwrap();
+    let rec = b.recover(&p).await;
     assert!(!rec[0].closed);
     let mut s2 = drafted(&p).await;
     assert_eq!(
         b.run(&p, &mut s2).await.outcome,
         Outcome::Aborted(AbortReason::Unresolved)
     );
+}
+
+// ---- deadlines -----------------------------------------------------------------------------------
+
+/// A call that never answers fails at its deadline, and the lock is released.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_read_in_the_look_refuses_and_frees_the_lock() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    p.hooks().stall_reads.push(2);
+    let b = Bench::new();
+    let start = tokio::time::Instant::now();
+    let r = b.run(&p, &mut s).await;
+    assert_eq!(
+        r.outcome,
+        Outcome::Aborted(AbortReason::Device(DeviceError::Timeout(Op::IconState)))
+    );
+    assert_eq!(start.elapsed(), ApplyConfig::default().deadline);
+    assert_eq!(p.send_calls(), 0);
+    assert!(b.store.try_lock(&p.udid()).unwrap().is_some());
+}
+
+/// G11: a send past its deadline is uncertain: read back, never sent again.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_send_is_uncertain_and_sent_once() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    p.hooks().stall_sends_applied.push(1);
+    let r = Bench::new().run(&p, &mut s).await;
+    assert!(verified(&r.outcome), "{:?}", r.outcome);
+    assert_eq!((p.send_calls(), p.sends()), (1, 1));
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    p.hooks().stall_sends_lost.push(1);
+    let r = Bench::new().run(&p, &mut s).await;
+    assert_eq!(r.outcome, Outcome::NotApplied);
+    assert_eq!((p.send_calls(), p.sends()), (1, 0));
+}
+
+/// Readbacks that all stall leave the journal open and the lock free.
+#[tokio::test(start_paused = true)]
+async fn stalled_readbacks_leave_the_journal_open() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    // Reads: 1 the test's session, 2 the look, 3 and 4 the readbacks.
+    p.hooks().stall_reads.extend([3, 4]);
+    let b = Bench::new();
+    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    assert_eq!(
+        r.outcome,
+        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable))
+    );
+    assert!(r.restore_offer().is_none());
+    let u = p.udid();
+    let a = b.store.applies(&u).unwrap()[0].clone();
+    assert!(tidy_core::pending(&b.store.records(&u, &a).unwrap()).is_some());
+    assert!(b.store.try_lock(&u).unwrap().is_some());
+    assert_eq!(p.send_calls(), 1);
 }
 
 #[tokio::test(start_paused = true)]

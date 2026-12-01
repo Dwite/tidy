@@ -1,24 +1,38 @@
 //! Invariants 9 and 10 of O§13, on the fake SpringBoard and tokio's paused clock.
 //!
 //! - 9, crash enumeration: for a random plan and fault script, stop the apply after each of its
-//!   effects in turn (exhaustive, not sampled), then run recovery. The phone must end in the
-//!   state before, the target, or the restored backup, with recovery naming which, or recovery
-//!   reports a failure for a human. Never a silent third state, never a write by recovery.
+//!   effects in turn (exhaustive, not sampled), then run recovery. When the whole run ends
+//!   `RecoveryRequired`, the Restore a human approves is crashed after each of its effects too.
 //! - 10, apply twice: the second run of an approved plan is `AlreadyApplied`, and the sim's log
 //!   shows one `setIconState`.
 //!
-//! The oracle is the sim's own model: its log counts sends, and the expected target is the same
-//! moves made on the sim's page lists, with no core code.
+//! The oracles never use engine or core code: the sim's own log counts sends, and the expected
+//! phone is the moves made on the sim's own page lists. "Strict" compares the sim's state: the
+//! dock and every page as id lists, folder names and members included, and every app's
+//! dictionary as SpringBoard keeps it, but for `iconModDate` (so a changed `bundleVersion` counts).
+//! Asserted:
+//!
+//! - never more than one send per approved apply or Restore, and none by recovery;
+//! - `Verified`, `Restored`, `AlreadyApplied` and `NotApplied` only when the sim's state holds
+//!   the target, the backup or the state before strictly; nothing sent means the sim's state is
+//!   untouched, field for field;
+//! - after `RecoveryRequired`, no send without a new approval: recovery again, or the old
+//!   approval run again, sends nothing.
 
 #![allow(clippy::many_single_char_names)]
 
 mod common;
 
-use common::{Bench, Shape, SimPhone, edit_move, phone, session, shape};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use common::{Bench, Shape, SimPhone, edit_move, session, shape, widgets_alone};
 use proptest::prelude::*;
-use tidy_core::{ApplyConfig, Ended, Outcome, Record};
-use tidy_engine::{Journals, recover};
-use tidy_sim::{Icon, Quirks, SimDevice, Slot};
+use tidy_core::{
+    ApplyConfig, Backups, Device, Ended, FailKind, Outcome, Record, Recovery, Session,
+};
+use tidy_engine::{Journals, RestoreOffer};
+use tidy_sim::{Icon, IconKind, Quirks, SbState, SimDevice, Slot};
 
 fn profile(i: usize) -> Quirks {
     match i % 4 {
@@ -38,7 +52,7 @@ fn arb_moves() -> impl Strategy<Value = Vec<Move>> {
 
 /// The moves on the session, each to another page that holds no widget (a widget stays alone
 /// on its page, K8). `None` when one does not apply.
-fn draft(s: &mut tidy_core::Session, moves: &[Move]) -> Option<Vec<(String, usize, usize)>> {
+fn draft(s: &mut Session, moves: &[Move]) -> Option<Vec<(String, usize, usize)>> {
     let mut done = Vec::new();
     for &(n, to, index) in moves {
         let all = common::movable(s.layout());
@@ -84,40 +98,78 @@ fn expected(before: &Shape, moves: &[(String, usize, usize)]) -> Shape {
     }
 }
 
+/// Every app's dictionary, by id, as the sim keeps it, less `iconModDate`: the phone sets that
+/// one on a write and may cut its fraction (spec, P-volatile), and no user sees it.
+fn apps(s: &SbState) -> BTreeMap<String, plist::Dictionary> {
+    let mut out = BTreeMap::new();
+    let mut todo: Vec<&Icon> = s.dock.iter().collect();
+    todo.extend(
+        s.pages
+            .iter()
+            .flat_map(|p| p.slots.iter().map(|sl| &sl.icon)),
+    );
+    while let Some(i) = todo.pop() {
+        match &i.kind {
+            IconKind::App => {
+                let mut d = i.raw.clone();
+                d.remove("iconModDate");
+                out.insert(i.id.clone(), d);
+            }
+            IconKind::Folder(pages) => todo.extend(pages.iter().flatten()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The sim holds `want` strictly: the same shape, and every app as it was `before`.
+fn holds(now: &SbState, want: &Shape, before: &SbState) -> bool {
+    shape(now) == *want && apps(now) == apps(before)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Script {
     Clean,
     /// The link drops right after the send applied (P23).
     UncertainSend,
-    /// SpringBoard appends a library app: a known side effect, rolled back.
-    SideEffect,
-    /// The same, and the rollback's link drops too (G11).
-    SideEffectUncertainRollback,
-    /// The same, and the rollback is lost: it never lands and its outcome is unknown (G11).
-    SideEffectLostRollback,
     /// The write is lost: it never lands and its outcome is unknown.
     LostSend,
+    /// The send applies and then never answers: its deadline makes it uncertain.
+    StalledSend,
+    /// The write shows only from the third read (P24).
+    DelayedReads,
+    /// SpringBoard (or the user) appends a library app right after the write.
+    SideEffect,
+    /// The user moves an app right after the write landed.
+    UserEdit,
+    /// An app updates right after the write landed: only its `bundleVersion` changes.
+    AppUpdated,
 }
 
 fn arb_script() -> impl Strategy<Value = Script> {
     prop_oneof![
         Just(Script::Clean),
         Just(Script::UncertainSend),
-        Just(Script::SideEffect),
-        Just(Script::SideEffectUncertainRollback),
-        Just(Script::SideEffectLostRollback),
         Just(Script::LostSend),
+        Just(Script::StalledSend),
+        Just(Script::DelayedReads),
+        Just(Script::SideEffect),
+        Just(Script::UserEdit),
+        Just(Script::AppUpdated),
     ]
 }
 
-fn add_library_app(d: &mut SimDevice) {
-    let page = d
-        .state_mut()
+fn last_icon_page(d: &mut SimDevice) -> &mut tidy_sim::Page {
+    d.state_mut()
         .pages
         .iter_mut()
         .rev()
         .find(|p| p.slots.iter().all(|s| !s.icon.is_widget()))
-        .unwrap();
+        .unwrap()
+}
+
+fn add_library_app(d: &mut SimDevice) {
+    let page = last_icon_page(d);
     let cell = page.slots.iter().map(|s| s.cell).max().map_or(0, |c| c + 1);
     page.slots.push(Slot {
         cell,
@@ -125,27 +177,53 @@ fn add_library_app(d: &mut SimDevice) {
     });
 }
 
+fn user_moves_an_app(d: &mut SimDevice) {
+    let slot = last_icon_page(d).slots.remove(0);
+    let first = d
+        .state_mut()
+        .pages
+        .iter_mut()
+        .find(|p| p.slots.iter().all(|s| !s.icon.is_widget()))
+        .unwrap();
+    let cell = first
+        .slots
+        .iter()
+        .map(|s| s.cell)
+        .max()
+        .map_or(0, |c| c + 1);
+    first.slots.push(Slot {
+        cell,
+        icon: slot.icon,
+    });
+}
+
+fn app_updates(d: &mut SimDevice) {
+    let app = d
+        .state_mut()
+        .pages
+        .iter_mut()
+        .flat_map(|p| p.slots.iter_mut())
+        .find(|s| matches!(s.icon.kind, IconKind::App))
+        .unwrap();
+    app.icon.raw.insert("bundleVersion".into(), "9.9.9".into());
+}
+
 fn arm(p: &SimPhone, script: Script) {
     let mut h = p.hooks();
     match script {
-        Script::Clean => {}
+        Script::Clean | Script::DelayedReads => {}
         Script::UncertainSend => h.uncertain.push(1),
-        Script::SideEffect => h.after_send.push((1, Box::new(add_library_app))),
-        Script::SideEffectUncertainRollback => {
-            h.after_send.push((1, Box::new(add_library_app)));
-            h.uncertain.push(2);
-        }
-        Script::SideEffectLostRollback => {
-            h.after_send.push((1, Box::new(add_library_app)));
-            h.lost.push(2);
-        }
         Script::LostSend => h.lost.push(1),
+        Script::StalledSend => h.stall_sends_applied.push(1),
+        Script::SideEffect => h.after_send.push((1, Box::new(add_library_app))),
+        Script::UserEdit => h.after_send.push((1, Box::new(user_moves_an_app))),
+        Script::AppUpdated => h.after_send.push((1, Box::new(app_updates))),
     }
 }
 
 fn cfg() -> ApplyConfig {
     ApplyConfig {
-        readbacks: 2,
+        readbacks: 3,
         ..ApplyConfig::default()
     }
 }
@@ -158,14 +236,119 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+struct Case {
+    p: SimPhone,
+    s: Session,
+    before: SbState,
+    target: Shape,
+}
+
 /// A fresh phone with the plan drafted. `None` when the plan does not apply to the layout.
-async fn setup(q: usize, moves: &[Move]) -> Option<(SimPhone, tidy_core::Session, Shape, Shape)> {
-    let p = phone(profile(q));
-    let before = p.shape();
+async fn setup(q: usize, script: Script, moves: &[Move]) -> Option<Case> {
+    let mut quirks = profile(q);
+    if matches!(script, Script::DelayedReads) {
+        quirks.apply_delay_reads = 2;
+    }
+    let p = SimPhone::new(widgets_alone(tidy_sim::fixture::demo()), quirks);
+    let before = p.sim().device().state().clone();
     let mut s = session(&p).await;
     let done = draft(&mut s, moves)?;
-    let target = expected(&before, &done);
-    Some((p, s, before, target))
+    let target = expected(&shape(&before), &done);
+    arm(&p, script);
+    Some(Case {
+        p,
+        s,
+        before,
+        target,
+    })
+}
+
+/// What a claim needs of the sim, strictly. `None`: the claim never holds here.
+fn claim_holds(o: &Outcome, now: &SbState, target: &Shape, before: &SbState) -> Option<bool> {
+    match o {
+        Outcome::Verified { .. } | Outcome::AlreadyApplied => Some(holds(now, target, before)),
+        Outcome::NotApplied => Some(holds(now, &shape(before), before)),
+        Outcome::Failed(_) | Outcome::Aborted(_) => Some(true),
+        Outcome::Restored { .. } => None,
+    }
+}
+
+fn recovery_required(o: &Outcome) -> bool {
+    matches!(o, Outcome::Failed(FailKind::RecoveryRequired(_)))
+}
+
+/// After `RecoveryRequired`, nothing is sent without a new approval: recovery again sends
+/// nothing, and the old approval run again (a session on the state before, the same moves)
+/// sends nothing either.
+async fn no_send_without_a_new_approval(
+    p: &SimPhone,
+    b: &Bench,
+    backup: &tidy_core::BackupId,
+    moves: &[Move],
+) -> Result<(), TestCaseError> {
+    let calls = p.send_calls();
+    b.recover(p).await;
+    prop_assert_eq!(p.send_calls(), calls, "recovery sent");
+    let old = b.backups.load(&p.udid(), backup).unwrap();
+    let grid = p.read_grid().await.unwrap();
+    let (mut s, _) = Session::read(&old, Arc::new(grid), p.looks()).unwrap();
+    if draft(&mut s, moves).is_some() {
+        let r = b.run_with(p, &mut s, cfg(), None).await.unwrap();
+        prop_assert!(
+            matches!(r.outcome, Outcome::Aborted(_)),
+            "the old approval ran again: {:?}",
+            r.outcome
+        );
+        prop_assert_eq!(p.send_calls(), calls, "the old approval sent again");
+    }
+    Ok(())
+}
+
+/// The Restore of `offer`, whole and crashed after each of its effects. Its claims hold
+/// strictly against `back_to` (the state the backup holds), and it sends at most once.
+async fn restore_holds(
+    make: impl AsyncFn() -> (SimPhone, Bench, RestoreOffer),
+    back_to: &SbState,
+) -> Result<(), TestCaseError> {
+    let want = shape(back_to);
+    let (p, b, offer) = make().await;
+    let calls = p.send_calls();
+    let full = b.restore_with(&p, offer, cfg(), None).await.unwrap();
+    prop_assert!(p.send_calls() <= calls + 1, "a Restore sent twice");
+    let now = p.sim().device().state().clone();
+    match &full.outcome {
+        Outcome::Restored { .. } => prop_assert!(holds(&now, &want, back_to), "Restored, but not"),
+        Outcome::Verified { .. } | Outcome::AlreadyApplied => {
+            prop_assert!(false, "{:?}", full.outcome);
+        }
+        _ => {}
+    }
+    for k in 1..=full.effects {
+        let (p, b, offer) = make().await;
+        let calls = p.send_calls();
+        let at_offer = p.sim().device().state().clone();
+        let stopped = b.restore_with(&p, offer, cfg(), Some(k)).await;
+        prop_assert!(stopped.is_err(), "k={k}: ended early");
+        prop_assert!(p.send_calls() <= calls + 1);
+        let sent = p.send_calls();
+        let rec = b.recover(&p).await;
+        prop_assert_eq!(p.send_calls(), sent, "k={}: recovery sent", k);
+        let now = p.sim().device().state().clone();
+        for r in &rec {
+            match &r.outcome {
+                Outcome::Restored { .. } => {
+                    prop_assert!(holds(&now, &want, back_to), "k={k}: Restored, but not");
+                }
+                Outcome::NotApplied => prop_assert!(
+                    holds(&now, &shape(&at_offer), &at_offer),
+                    "k={k}: NotApplied, but not"
+                ),
+                Outcome::Failed(_) => {}
+                o => prop_assert!(false, "k={k}: recovery of a Restore said {o:?}"),
+            }
+        }
+    }
+    Ok(())
 }
 
 proptest! {
@@ -179,25 +362,53 @@ proptest! {
         script in arb_script(),
     ) {
         rt().block_on(async {
-            // The run with no crash: how many effects, how many sends.
-            let Some((p, mut s, _, _)) = setup(q, &moves).await else { return Ok(()) };
-            arm(&p, script);
-            let full = Bench::new().run_with(&p, &mut s, cfg(), None).await.unwrap();
+            // The run with no crash.
+            let Some(Case { p, mut s, before, target }) = setup(q, script, &moves).await else {
+                return Ok(());
+            };
+            let b = Bench::new();
+            let full = b.run_with(&p, &mut s, cfg(), None).await.unwrap();
             if matches!(full.outcome, Outcome::Aborted(tidy_core::AbortReason::Rejected(_))) {
                 return Ok(());
             }
-            let all_sends = p.sends();
+            prop_assert!(p.send_calls() <= 1, "more than one send: {}", p.send_calls());
+            let now = p.sim().device().state().clone();
+            let claim = claim_holds(&full.outcome, &now, &target, &before);
+            prop_assert!(claim == Some(true), "{:?} but the sim holds {:?}", full.outcome, shape(&now));
+            if recovery_required(&full.outcome)
+                && let Some(backup) = &full.backup
+            {
+                no_send_without_a_new_approval(&p, &b, backup, &moves).await?;
+            }
+            // The approved Restore, when one is offered: whole, and crashed at every effect.
+            if full.restore_offer().is_some() {
+                prop_assert_eq!(
+                    &full.outcome,
+                    &Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+                );
+                let moves = moves.clone();
+                let make = async || {
+                    let Case { p, mut s, .. } = setup(q, script, &moves).await.unwrap();
+                    let b = Bench::new();
+                    let r = b.run_with(&p, &mut s, cfg(), None).await.unwrap();
+                    let offer = r.restore_offer().cloned().unwrap();
+                    (p, b, offer)
+                };
+                restore_holds(make, &before).await?;
+            }
+
+            // Crash after each effect in turn.
             for k in 1..=full.effects {
-                let (p, mut s, before, target) = setup(q, &moves).await.unwrap();
-                arm(&p, script);
+                let Case { p, mut s, before, target } = setup(q, script, &moves).await.unwrap();
                 let b = Bench::new();
                 let stopped = b.run_with(&p, &mut s, cfg(), Some(k)).await;
                 prop_assert!(stopped.is_err(), "k={k}: the run ended before its last effect");
-                let sends = p.sends();
-                let rec = recover(&p, &b.stores(), &p.udid()).await.unwrap();
-                prop_assert_eq!(p.sends(), sends, "k={}: recovery wrote", k);
-                prop_assert!(sends <= all_sends, "k={k}: more sends than the full run");
-                let now = p.shape();
+                let calls = p.send_calls();
+                prop_assert!(calls <= 1, "k={k}: {calls} sends");
+                prop_assert!(p.sends() <= 1, "k={k}: the sim logged {} sends", p.sends());
+                let rec = b.recover(&p).await;
+                prop_assert_eq!(p.send_calls(), calls, "k={}: recovery sent", k);
+                let now = p.sim().device().state().clone();
                 let u = p.udid();
                 let applies = b.store.applies(&u).unwrap();
                 let ended = applies.first().and_then(|a| match b.store.records(&u, a).unwrap().last() {
@@ -208,32 +419,26 @@ proptest! {
                     // Nothing to recover: no journal (nothing left the host), or the crash came
                     // after the end line, which then names the phone's state.
                     [] => {
-                        let holds = match ended {
-                            None | Some(Ended::Aborted) => sends == 0 && now == before,
-                            Some(Ended::Verified) => now == target,
-                            Some(Ended::NotApplied | Ended::Restored) => now == before,
+                        let fine = match ended {
+                            None | Some(Ended::Aborted) => calls == 0 && now == before,
+                            Some(Ended::Verified) => holds(&now, &target, &before),
+                            Some(Ended::NotApplied) => holds(&now, &shape(&before), &before),
                             Some(Ended::Failed) => true,
-                            Some(Ended::AlreadyApplied) => false,
+                            Some(Ended::Restored | Ended::AlreadyApplied) => false,
                         };
-                        prop_assert!(holds, "k={k}: journal end {ended:?}, {sends} sends, phone {now:?}");
+                        prop_assert!(fine, "k={k}: journal end {ended:?}, {calls} sends, phone {:?}", shape(&now));
                     }
                     [r] => {
-                        let claim_holds = match &r.outcome {
-                            Outcome::Verified { .. } => now == target,
-                            Outcome::NotApplied | Outcome::Restored => now == before,
-                            Outcome::Failed(_) => true,
-                            other => {
-                                prop_assert!(false, "k={k}: recovery said {other:?}");
-                                false
-                            }
-                        };
-                        prop_assert!(claim_holds, "k={k}: {:?} but the phone is {:?}", r.outcome, now);
+                        let claim = claim_holds(&r.outcome, &now, &target, &before);
+                        prop_assert!(claim == Some(true), "k={k}: {:?} but the sim holds {:?}", r.outcome, shape(&now));
                         prop_assert!(r.closed, "k={k}: the phone answered, so the journal closes");
-                        let named = now == before || now == target;
-                        prop_assert!(
-                            named || matches!(r.outcome, Outcome::Failed(_)),
-                            "k={k}: a silent third state"
-                        );
+                        if recovery_required(&r.outcome) {
+                            let backup = b.store.records(&u, &applies[0]).unwrap();
+                            let Some(Record::Intent { backup, .. }) = backup.first() else {
+                                return Err(TestCaseError::fail("no intent"));
+                            };
+                            no_send_without_a_new_approval(&p, &b, backup, &moves).await?;
+                        }
                     }
                     more => prop_assert!(false, "k={k}: {} journals", more.len()),
                 }
@@ -249,7 +454,9 @@ proptest! {
         moves in arb_moves(),
     ) {
         rt().block_on(async {
-            let Some((p, mut s, _, target)) = setup(q, &moves).await else { return Ok(()) };
+            let Some(Case { p, mut s, before, target }) = setup(q, Script::Clean, &moves).await else {
+                return Ok(());
+            };
             let b = Bench::new();
             let first = b.run_with(&p, &mut s, cfg(), None).await.unwrap();
             if matches!(first.outcome, Outcome::Aborted(tidy_core::AbortReason::Rejected(_))) {
@@ -264,11 +471,14 @@ proptest! {
                     0
                 }
             };
-            prop_assert_eq!(p.shape(), target.clone(), "the sim holds the moves");
+            let now = p.sim().device().state().clone();
+            prop_assert!(holds(&now, &target, &before), "the sim holds the moves");
             let second = b.run_with(&p, &mut s, cfg(), None).await.unwrap();
             prop_assert_eq!(second.outcome, Outcome::AlreadyApplied);
             prop_assert_eq!(p.sends(), sent, "at most one setIconState in the sim's log");
-            prop_assert_eq!(shape(p.sim().device().state()), target);
+            prop_assert_eq!(p.send_calls(), u64::try_from(sent).unwrap());
+            let now = p.sim().device().state().clone();
+            prop_assert!(holds(&now, &target, &before), "AlreadyApplied, and the sim holds it");
             Ok(())
         })?;
     }

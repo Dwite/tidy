@@ -19,8 +19,8 @@ use tidy_core::{
     Tile, Transport, Udid, WireFlags,
 };
 use tidy_engine::{
-    ApplyId, ApplyRequest, Host, MemBackups, MemStore, Report, SendError, Stopped, Stores,
-    WriteDevice,
+    ApplyId, ApplyRequest, Host, MemBackups, MemStore, Recovered, Report, RestoreOffer,
+    RestoreRequest, SendError, Stopped, Stores, WriteDevice,
 };
 use tidy_sim::{Faults, LookupOptions, Quirks, SbState, SimDevice, SimSession, Slot};
 
@@ -34,6 +34,17 @@ pub struct Hooks {
     pub after_send: Vec<(usize, Change)>,
     /// Right before the n-th icon-state read (from 1).
     pub before_read: Vec<(usize, Change)>,
+    /// Right after the n-th icon-state read (from 1) answered: the phone changes, and another
+    /// client of the phone sees it, so that answer is no longer the phone's last.
+    pub after_read: Vec<(usize, Change)>,
+    /// These icon-state reads (from 1) never answer.
+    pub stall_reads: Vec<usize>,
+    /// These sends (from 1) apply on the phone and then never answer.
+    pub stall_sends_applied: Vec<usize>,
+    /// These sends (from 1) never answer, and the phone keeps its state.
+    pub stall_sends_lost: Vec<usize>,
+    /// The next identify calls never answer.
+    pub stall_identify: u8,
     /// The next n sends never connect: nothing leaves.
     pub not_sent: u8,
     /// These send calls (from 1, counting every call) never connect.
@@ -107,6 +118,11 @@ impl SimPhone {
         self.sim().sends()
     }
 
+    /// Send calls the runner made, whether or not they reached the phone.
+    pub fn send_calls(&self) -> u64 {
+        self.sends.load(Ordering::SeqCst)
+    }
+
     /// The phone as the sim holds it: dock ids and page ids, in order. Independent of core.
     pub fn shape(&self) -> Shape {
         shape(self.sim().device().state())
@@ -161,12 +177,18 @@ impl Device for SimPhone {
 
     async fn identify(&self) -> Result<Udid, DeviceError> {
         self.looks.saw_other();
-        {
+        let stall = {
             let mut h = self.hooks();
             if h.identify_fail > 0 {
                 h.identify_fail -= 1;
                 return Err(DeviceError::Timeout(Op::Identify));
             }
+            let stall = h.stall_identify > 0;
+            h.stall_identify = h.stall_identify.saturating_sub(1);
+            stall
+        };
+        if stall {
+            return std::future::pending().await;
         }
         let u = self.sim().identify().map_err(transport)?;
         Udid::parse(&u).map_err(|_| DeviceError::Protocol("bad udid"))
@@ -174,13 +196,18 @@ impl Device for SimPhone {
 
     async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
         let n = usize::try_from(self.reads.fetch_add(1, Ordering::SeqCst) + 1).unwrap();
-        {
+        let stall = {
             let mut h = self.hooks();
             let mut sim = self.sim();
             Self::fire(&mut h.before_read, n, sim.device_mut());
+            h.stall_reads.contains(&n)
+        };
+        if stall {
+            self.looks.saw_other();
+            return std::future::pending().await;
         }
         let got = self.read(SimSession::get_icon_state);
-        match got.and_then(|b| {
+        let got = match got.and_then(|b| {
             RawReply::parse(Bytes::from(b)).map_err(|_| DeviceError::Protocol("not a plist"))
         }) {
             Ok(r) => {
@@ -191,7 +218,14 @@ impl Device for SimPhone {
                 self.looks.saw_other();
                 Err(e)
             }
+        };
+        let mut h = self.hooks();
+        if h.after_read.iter().any(|(at, _)| *at == n) {
+            let mut sim = self.sim();
+            Self::fire(&mut h.after_read, n, sim.device_mut());
+            self.looks.saw_other();
         }
+        got
     }
 
     async fn read_inventory(&self) -> Result<RawInventory, DeviceError> {
@@ -246,6 +280,26 @@ impl WriteDevice for SimPhone {
                 h.not_sent = h.not_sent.saturating_sub(1);
                 return Err(SendError::NotSent(DeviceError::Gone));
             }
+        }
+        let stall = {
+            let h = self.hooks();
+            if h.stall_sends_lost.contains(&n) {
+                Some(false)
+            } else if h.stall_sends_applied.contains(&n) {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        if let Some(applied) = stall {
+            self.looks.saw_other();
+            if applied {
+                let mut sim = self.sim();
+                let conn = sim.connect().expect("the sim connects");
+                let _ = sim.set_icon_state(conn, framed);
+                sim.close(conn);
+            }
+            return std::future::pending().await;
         }
         let mut sim = self.sim();
         let conn = sim
@@ -441,6 +495,80 @@ impl Bench {
         self.run_with(p, s, config(), None)
             .await
             .expect("no stop was asked")
+    }
+
+    /// Apply the session's draft as approved under the journal name `id`.
+    pub async fn run_id(&self, p: &SimPhone, s: &mut Session, id: ApplyId) -> Report {
+        let approved = s.layout().clone();
+        let mut ids = uuids();
+        let now = || UNIX_EPOCH + Duration::from_hours(500_000);
+        tidy_engine::apply(
+            p,
+            &self.stores(),
+            ApplyRequest {
+                id,
+                udid: p.udid(),
+                session: s,
+                approved,
+                flags: WireFlags::default(),
+                policy: ReadbackPolicy::default(),
+                helpers: HelperList::default(),
+                config: config(),
+                reply_wait: Duration::from_secs(3),
+            },
+            Host {
+                page_ids: &mut ids,
+                now: &now,
+                stop_after: None,
+            },
+        )
+        .await
+        .expect("no stop was asked")
+    }
+
+    /// The Restore a human approved, with `cfg`, stopping after `stop_after` effects.
+    pub async fn restore_with(
+        &self,
+        p: &SimPhone,
+        offer: RestoreOffer,
+        cfg: ApplyConfig,
+        stop_after: Option<usize>,
+    ) -> Result<Report, Stopped> {
+        let mut ids = uuids();
+        let now = || UNIX_EPOCH + Duration::from_hours(500_001);
+        tidy_engine::restore(
+            p,
+            &self.stores(),
+            RestoreRequest {
+                id: apply_id(),
+                udid: p.udid(),
+                offer,
+                flags: WireFlags::default(),
+                policy: ReadbackPolicy::default(),
+                helpers: HelperList::default(),
+                config: cfg,
+                reply_wait: Duration::from_secs(3),
+            },
+            Host {
+                page_ids: &mut ids,
+                now: &now,
+                stop_after,
+            },
+        )
+        .await
+    }
+
+    pub async fn restore(&self, p: &SimPhone, offer: RestoreOffer) -> Report {
+        self.restore_with(p, offer, config(), None)
+            .await
+            .expect("no stop was asked")
+    }
+
+    /// Recovery with the default readback window.
+    pub async fn recover(&self, p: &SimPhone) -> Vec<Recovered> {
+        tidy_engine::recover(p, &self.stores(), &p.udid(), &config())
+            .await
+            .expect("recovery runs")
     }
 }
 

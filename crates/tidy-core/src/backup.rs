@@ -1,9 +1,9 @@
 //! The backup port (O§7): where an apply keeps the exact reply it read before it writes.
 //!
 //! A port like [`Device`](crate::Device): core performs no I/O. The engine saves through it
-//! before every send and loads from it for a rollback. A store never overwrites a backup: each
-//! save gets a new [`BackupId`]. `tidy-device` keeps backups in private files (Unix); the engine's
-//! tests use a store in memory.
+//! before every send and loads from it for a Restore a human approved. A store never overwrites
+//! a backup: each save gets a new [`BackupId`]. `tidy-device` keeps backups in private files
+//! (Unix); the engine's tests use a store in memory.
 
 use std::time::SystemTime;
 
