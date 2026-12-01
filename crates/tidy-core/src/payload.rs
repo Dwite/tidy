@@ -48,6 +48,9 @@ pub struct PageUuid(String);
 pub struct BadPageUuid;
 
 impl PageUuid {
+    /// Bytes in every page id: 32 hex digits and 4 dashes.
+    pub const LEN: usize = 36;
+
     /// Parse a UUID. Letters are made uppercase.
     pub fn parse(s: &str) -> Result<Self, BadPageUuid> {
         let groups: Vec<&str> = s.split('-').collect();
@@ -57,6 +60,7 @@ impl PageUuid {
                 .zip([8, 4, 4, 4, 12])
                 .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()));
         if ok {
+            debug_assert_eq!(s.len(), Self::LEN);
             Ok(Self(s.to_ascii_uppercase()))
         } else {
             Err(BadPageUuid)
@@ -457,29 +461,18 @@ fn pin_metadata(
     if pages.iter().all(|p| p.pins().is_empty()) {
         return Ok(Vec::new());
     }
-    let mut seen = HashSet::new();
-    let mut uuids = Vec::with_capacity(pages.len());
-    for _ in pages {
-        let u = next_page_id();
-        if !seen.insert(u.clone()) {
-            return Err(PayloadError::DuplicatePageUuid);
-        }
-        uuids.push(u);
-    }
-    // Charge both values, as `Budget::charge` would on the finished ones, before any is built.
+    // Charge both values, as `Budget::charge` would on the finished ones, before any id is made
+    // or any value built. Every page id is `PageUuid::LEN` bytes.
     let depth = STATE_DEPTH + 1;
     budget.text("listUniqueIdentifiers")?;
     budget.shell(depth)?;
-    for u in &uuids {
-        budget.text(u.as_str())?;
+    for _ in pages {
+        budget.text_of_len(PageUuid::LEN)?;
     }
     budget.text("listMetadata")?;
     budget.shell(depth)?;
-    for (p, u) in pages.iter().zip(&uuids) {
-        if p.pins().is_empty() {
-            continue;
-        }
-        budget.text(u.as_str())?;
+    for p in pages.iter().filter(|p| !p.pins().is_empty()) {
+        budget.text_of_len(PageUuid::LEN)?;
         budget.shell(depth + 1)?;
         budget.text("fixedLocations")?;
         budget.shell(depth + 2)?;
@@ -494,6 +487,15 @@ fn pin_metadata(
             budget.text(key)?;
             budget.scalar()?;
         }
+    }
+    let mut seen = HashSet::new();
+    let mut uuids = Vec::with_capacity(pages.len());
+    for _ in pages {
+        let u = next_page_id();
+        if !seen.insert(u.clone()) {
+            return Err(PayloadError::DuplicatePageUuid);
+        }
+        uuids.push(u);
     }
     let mut meta = Dictionary::new();
     for (p, u) in pages.iter().zip(&uuids) {

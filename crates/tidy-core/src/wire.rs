@@ -339,7 +339,12 @@ impl Budget {
 
     /// One dictionary key, or one string.
     pub(crate) fn text(&mut self, s: &str) -> Result<(), FrameError> {
-        self.add((1, s.len()))
+        self.text_of_len(s.len())
+    }
+
+    /// One dictionary key or string of `len` bytes, charged before it exists.
+    pub(crate) fn text_of_len(&mut self, len: usize) -> Result<(), FrameError> {
+        self.add((1, len))
     }
 
     /// One integer, real, Boolean or date that is not checked for range.
