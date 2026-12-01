@@ -175,13 +175,52 @@ fn changed_keys(a: &Dictionary, b: &Dictionary) -> BTreeSet<String> {
         .collect()
 }
 
+/// One full widget element of a stack (design doc §3.7, §8 fingerprint).
+fn element(u: &str) -> Value {
+    dict(vec![
+        ("uniqueIdentifier", s(u)),
+        ("bundleIdentifier", s("x.app.ext")),
+        ("containerBundleIdentifier", s("x.app")),
+        ("widgetIdentifier", s("x.kind")),
+        ("displayIdentifier", s(u)),
+    ])
+}
+
+/// Every key the design doc names on a widget-like item besides the shape and settings keys
+/// (§3.6, §6: "every existing item dictionary with every key"): P38's `iconLists`, the
+/// extension and container ids, the kind, the dates, data and names a read carries.
+fn native(iconlists: Value) -> Vec<(&'static str, Value)> {
+    let date = plist::Date::from(
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+    );
+    vec![
+        ("iconLists", iconlists),
+        ("bundleIdentifier", s("x.app.ext")),
+        ("containerBundleIdentifier", s("x.app")),
+        ("widgetIdentifier", s("x.kind")),
+        ("defaultDisplayName", s("Fake")),
+        ("bundleVersion", s("1")),
+        ("iconModDate", Value::Date(date)),
+        ("iconData", Value::Data(vec![0x89, 0x50, 0x4e, 0x47])),
+    ]
+}
+
 /// Finding 1, the table: core's list of rewritten keys is the sim's. Every widget-like shape
-/// the sim knows (single, stack, `iconType: custom`, an unknown `elementType`), with each
-/// combination of the settings keys and keys the sim does not know, goes through a write on
-/// every profile. Every key that reads back changed is in [`WIDGET_KEYS_REWRITTEN`].
+/// the sim knows (single, stack, `iconType: custom`, an unknown `elementType`), bare and as a
+/// native dictionary with every key the design doc names (round 6, finding 3: P38's
+/// `iconLists`, empty or with an empty page, included), with each combination of the settings
+/// keys and keys the sim does not know, goes through a write on every profile. Every key that
+/// reads back changed is in [`WIDGET_KEYS_REWRITTEN`]: a key the sim drops or changes fails.
 #[test]
 fn r5_f1_the_sim_rewrites_only_the_keys_core_lists() {
-    let shapes: Vec<Vec<(&str, Value)>> = vec![
+    let stack = || Value::Array(vec![element("x.e1"), element("x.e2")]);
+    let empty = || Value::Array(vec![]);
+    let empty_page = || Value::Array(vec![Value::Array(vec![])]);
+    let with = |mut shape: Vec<(&'static str, Value)>, iconlists: Value| {
+        shape.extend(native(iconlists));
+        shape
+    };
+    let mut shapes: Vec<Vec<(&str, Value)>> = vec![
         vec![("elementType", s("widget"))],
         vec![("elementType", s("futureSingle"))],
         vec![("elementType", s("appPredictions"))],
@@ -201,6 +240,27 @@ fn r5_f1_the_sim_rewrites_only_the_keys_core_lists() {
             ),
         ],
     ];
+    for iconlists in [empty(), empty_page()] {
+        shapes.extend([
+            with(
+                vec![("elementType", s("widget")), ("iconType", s("custom"))],
+                iconlists.clone(),
+            ),
+            with(
+                vec![("iconType", s("custom")), ("elements", stack())],
+                iconlists.clone(),
+            ),
+            with(
+                vec![("elementType", s("appPredictions"))],
+                iconlists.clone(),
+            ),
+            with(vec![("elementType", s("futureSingle"))], iconlists.clone()),
+            with(
+                vec![("elementType", s("futureStack")), ("elements", stack())],
+                iconlists,
+            ),
+        ]);
+    }
     let settings: Vec<Vec<(&str, Value)>> = vec![
         vec![],
         vec![("uniqueIdentifier", s("x.e1"))],
