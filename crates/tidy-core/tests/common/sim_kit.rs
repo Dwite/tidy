@@ -97,14 +97,30 @@ pub fn plan(
     target: &Layout,
     flags: WireFlags,
 ) -> Result<Validated, Rejection> {
+    plan_on(src, inv, target, flags, &Grid::default())
+}
+
+/// The grid the sim reports in `getHomeScreenIconMetrics`, parsed as a phone's would be.
+pub fn metrics_grid(dev: &SimDevice) -> Grid {
+    let reply = RawReply::parse(Bytes::from(dev.metrics())).expect("the sim writes plists");
+    Grid::from_metrics(&tidy_core::RawMetrics::new(reply)).expect("the sim's metrics parse")
+}
+
+/// [`plan`] against `grid`, as a write to a phone checks against the grid its metrics give.
+pub fn plan_on(
+    src: &Read,
+    inv: &Inventory,
+    target: &Layout,
+    flags: WireFlags,
+    grid: &Grid,
+) -> Result<Validated, Rejection> {
     let udid = udid();
-    let grid = Grid::default();
     validate(
         target,
         &WriteContext {
             source: Source::of(&udid, &src.session),
             inventory: inv,
-            grid: &grid,
+            grid,
             flags: &flags,
         },
     )

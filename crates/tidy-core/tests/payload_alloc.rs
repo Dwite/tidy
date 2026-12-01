@@ -124,6 +124,65 @@ fn r4_f6_pin_metadata_is_charged_before_it_is_built() {
     assert!(bytes < 15 * MIB, "build_payload allocated {bytes} bytes");
 }
 
+/// PR 11 follow-up: `pin_metadata` made every page id before it charged them. A request over
+/// the limit at a pin key now stops before the first id is made: the id source is never called.
+#[test]
+fn pin_metadata_makes_no_page_id_before_the_charge() {
+    let _one = one_at_a_time();
+    let id = format!("x.{}", "p".repeat(6 * MIB));
+    let item = dict(vec![
+        ("bundleIdentifier", s(&id)),
+        ("displayIdentifier", s(&id)),
+    ]);
+    let src = read_of(vec![
+        vec![item],
+        vec![dict(vec![
+            ("bundleIdentifier", s("x.two")),
+            ("displayIdentifier", s("x.two")),
+        ])],
+    ]);
+    let dev = phone_with(&[&id, "x.two"]);
+    let inv = inventory(&dev);
+    let pinned = ItemId::Display(DisplayId::parse(&id).unwrap());
+    let target = src.layout().pin(&pinned, Cell::new(5).unwrap()).unwrap();
+    let v = plan(&src, &inv, &target, WireFlags::default()).unwrap();
+    let mut made = 0;
+    let mut ids = uuids();
+    let r = build_payload(&v, &inv, &mut || {
+        made += 1;
+        ids()
+    });
+    assert_eq!(
+        r.unwrap_err(),
+        PayloadError::Frame(FrameError::OverLimit { max: 16 * MIB })
+    );
+    assert_eq!(made, 0, "page ids made before the budget refused");
+    // The same layout with a short id builds, and takes one id per page.
+    let ok = read_of(vec![
+        vec![dict(vec![
+            ("bundleIdentifier", s("x.one")),
+            ("displayIdentifier", s("x.one")),
+        ])],
+        vec![dict(vec![
+            ("bundleIdentifier", s("x.two")),
+            ("displayIdentifier", s("x.two")),
+        ])],
+    ]);
+    let dev = phone_with(&["x.one", "x.two"]);
+    let inv = inventory(&dev);
+    let one = ItemId::Display(DisplayId::parse("x.one").unwrap());
+    let target = ok.layout().pin(&one, Cell::new(5).unwrap()).unwrap();
+    let v = plan(&ok, &inv, &target, WireFlags::default()).unwrap();
+    let mut made = 0;
+    let mut ids = uuids();
+    build_payload(&v, &inv, &mut || {
+        made += 1;
+        ids()
+    })
+    .unwrap();
+    assert_eq!(made, 2);
+}
+
 /// A folder whose read gave `displayName` as a Boolean, so the name is not the model's.
 fn boolean_named_folder() -> Value {
     dict(vec![

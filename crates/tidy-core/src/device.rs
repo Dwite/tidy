@@ -12,7 +12,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::id::BundleId;
+use crate::layout::Grid;
 use crate::looks::Looks;
+use crate::metrics::MetricsError;
 use crate::raw::{RawMessage, RawReply};
 
 /// A device UDID. Display and Debug show only the first and last 4 characters (nothing for a short one), so
@@ -44,7 +46,7 @@ impl Udid {
         &self.0
     }
 
-    /// First and last 4 characters, for logs. A UDID shorter than [`Self::SHOWN_FROM`] shows nothing, since
+    /// First and last 4 characters, for logs. A UDID shorter than 16 characters shows nothing, since
     /// its ends would give away most or all of it.
     pub fn redacted(&self) -> String {
         if self.0.len() < Self::SHOWN_FROM {
@@ -242,6 +244,9 @@ pub enum DeviceError {
     /// The inventory is unusable (G7).
     #[error("inventory unusable: {0}")]
     Inventory(InventoryFault),
+    /// The metrics reply is not one tidy knows. A write takes no default grid in its place.
+    #[error("metrics unusable: {0}")]
+    Metrics(MetricsError),
     #[error("pairing lost: unlock the phone and tap Trust")]
     PairingLost,
     #[error("the phone went away")]
@@ -278,6 +283,18 @@ pub trait Device: Send + Sync {
     fn read_inventory(&self) -> impl Future<Output = Result<RawInventory, DeviceError>> + Send;
 
     fn read_metrics(&self) -> impl Future<Output = Result<RawMetrics, DeviceError>> + Send;
+
+    /// The phone's grid now: a fresh [`Device::read_metrics`], parsed by [`Grid::from_metrics`].
+    /// A failed read is the read's own error (a device may refuse a reply that is not a
+    /// dictionary as [`DeviceError::Protocol`]); a reply the parser does not know is
+    /// [`DeviceError::Metrics`]. Either way there is no fallback to [`Grid::default`]. A write to
+    /// a phone takes its grid from here.
+    fn read_grid(&self) -> impl Future<Output = Result<Grid, DeviceError>> + Send {
+        async move {
+            let m = self.read_metrics().await?;
+            Grid::from_metrics(&m).map_err(DeviceError::Metrics)
+        }
+    }
 
     /// The PNG of one app icon. `None` when the phone has none (web clips, widgets).
     fn icon_png(
@@ -349,6 +366,8 @@ mod tests {
             DeviceError::DeviceSaid(Detail::new(secret)),
             DeviceError::Protocol("x"),
             DeviceError::Inventory(InventoryFault::Partial("x")),
+            DeviceError::Metrics(MetricsError::Missing("homeScreenIconRows")),
+            DeviceError::Metrics(MetricsError::UnknownKeys(2)),
         ];
         for e in errors {
             for shown in [e.to_string(), format!("{e:?}")] {

@@ -4,7 +4,7 @@
 //! is reused (P22). Every call has a timeout. Every reply is checked for a SpringBoard error envelope
 //! before anything else sees it (G4).
 //!
-//! Every request is a look at the phone, recorded in [`Looks`] in one place, [`Session::exchange`]:
+//! Every request is a look at the phone, recorded in [`Looks`] in one place, `Session::exchange`:
 //! before the request goes out, so an error envelope, a transport error or a timeout voids every earlier
 //! proof, and again with the reply once a one-message reply is whole.
 

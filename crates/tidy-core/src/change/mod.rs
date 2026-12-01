@@ -27,7 +27,7 @@
 //! entries. Raw
 //! content compares with [`RawDict::unchanged`](crate::raw::RawDict): key order and value types
 //! count. Not compared by `diff`: the field the phone rewrites on its own (`iconModDate`, at any
-//! depth, see [`volatile`](crate::raw::volatile)), and the order of
+//! depth, see `raw::volatile`), and the order of
 //! the pages that exist on both sides (edits never reorder pages). [`replay`] reports a conflict
 //! for a part the user changed in those ways too.
 

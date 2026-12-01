@@ -110,8 +110,15 @@ impl InstalledApp {
 
 /// Bundle ids of hidden helper apps that SpringBoard drops from a page (P11), beyond what
 /// `SBAppTags` says. The list is data, so a new iOS can add to it without a code change.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HelperList(BTreeSet<BundleId>);
+
+/// The count only: the list names apps (G17).
+impl std::fmt::Debug for HelperList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HelperList({} ids)", self.0.len())
+    }
+}
 
 impl HelperList {
     pub fn new(ids: impl IntoIterator<Item = BundleId>) -> Self {

@@ -75,6 +75,24 @@ async fn metrics_reply_has_the_grid() {
     assert_eq!(d["homeScreenIconRows"].as_signed_integer(), Some(6));
 }
 
+/// The sim's metrics reply parses to the sim's grid, read from the phone, not the defaults.
+#[tokio::test]
+async fn read_grid_gives_the_sims_grid() {
+    let (_, s) = phone();
+    let g = s.read_grid().await.unwrap();
+    assert_eq!(
+        (
+            g.cols,
+            g.rows,
+            g.dock_slots,
+            g.folder_page_slots,
+            g.max_pages
+        ),
+        (4, 6, 4, 9, tidy_core::DEVICE_MAX_PAGES)
+    );
+    assert!(matches!(g.source, tidy_core::GridSource::Metrics(_)));
+}
+
 #[tokio::test]
 async fn icons_and_wallpaper() {
     let (c, s) = phone();

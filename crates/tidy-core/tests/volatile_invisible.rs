@@ -11,7 +11,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use plist::{Dictionary, Value};
 use proptest::prelude::*;
-use proptest::test_runner::{FileFailurePersistence, RngSeed};
 use tidy_core::{Grid, Layout, RawReply, ReadbackPolicy, Session, WriteFacts, diff, replay};
 
 use common::dates::portable_date;
@@ -274,22 +273,7 @@ fn two_reads(a: &Value, b: &Value) -> Option<(Layout, Layout)> {
 }
 
 fn config() -> ProptestConfig {
-    let env = |name: &str, default: u64| {
-        std::env::var(name).ok().map_or(default, |v| {
-            v.parse()
-                .unwrap_or_else(|_| panic!("{name}={v:?} is not a number"))
-        })
-    };
-    ProptestConfig {
-        cases: env("PROPTEST_CASES", 256)
-            .try_into()
-            .expect("PROPTEST_CASES fits a u32"),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
-            "proptest-regressions",
-        ))),
-        rng_seed: RngSeed::Fixed(env("PROPTEST_RNG_SEED", 0x000d_a7e5)),
-        ..ProptestConfig::default()
-    }
+    common::env::fixed_config(256, 0x000d_a7e5)
 }
 
 proptest! {

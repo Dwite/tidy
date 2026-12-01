@@ -1,5 +1,8 @@
 //! Review round 5: no two inputs that differ in string content or date value parse to equal
 //! values. Replies are binary only; protocol messages may be XML, without CDATA or loose dates.
+//!
+//! The RNG seed is fixed, so every OS explores the same cases; set `PROPTEST_RNG_SEED` to explore
+//! others.
 
 mod common;
 
@@ -9,10 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use plist::Value;
 use proptest::prelude::*;
-use proptest::test_runner::FileFailurePersistence;
 use tidy_core::{RawError, RawMessage, RawReply};
 
 use common::dates::{date_round_trips, system_time_tick};
+use common::env::fixed_config;
 
 /// A binary plist whose root is one object: `marker` then `payload`.
 fn one_object(marker: u8, payload: &[u8]) -> Bytes {
@@ -116,11 +119,7 @@ fn date_of(v: &Value) -> SystemTime {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(fixed_config(512, 0x0072_a3e5))]
 
     /// Two strings written as binary read back as themselves, so as two values.
     #[test]
@@ -586,11 +585,7 @@ fn node() -> impl Strategy<Value = Node> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(fixed_config(512, 0x0072_a3e5))]
 
     /// Review round 6: every document of the accepted grammar reads as exactly the value it
     /// says. Written again by the `plist` XML writer, it reads as the same value.
@@ -625,5 +620,44 @@ proptest! {
         let (ra, rb) = (read(&a, seed_a).unwrap(), read(&b, seed_b).unwrap());
         let same = strict(&value_of(&a)) == strict(&value_of(&b));
         prop_assert_eq!(ra == rb, same, "{:?} vs {:?}", a, b);
+    }
+}
+
+/// `{:.k$e}` text with the trailing zeros of its mantissa cut: `1.500e0` is `1.5e0`.
+fn trimmed(t: &str) -> String {
+    let (m, e) = t.split_once('e').expect("an exponent form");
+    let m = if m.contains('.') {
+        m.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        m
+    };
+    format!("{m}e{e}")
+}
+
+proptest! {
+    #![proptest_config(fixed_config(2048, 0x0072_a3e5))]
+
+    /// A real reads as the nearest `f64`, so two decimals can read as one value. A real text is
+    /// accepted exactly when no decimal with fewer significant digits reads back as its `f64`,
+    /// and it is the nearest decimal of its length. The oracle finds both by formatting the
+    /// value at each precision, not by the shortest-form printer `RawMessage` uses.
+    #[test]
+    fn a_real_reads_only_in_its_shortest_form(
+        x in any::<f64>().prop_filter("finite, not zero", |x| x.is_finite() && *x != 0.0),
+        k in 0usize..20,
+    ) {
+        let t = format!("{x:.k$e}");
+        let y: f64 = t.parse().unwrap();
+        prop_assume!(y.is_finite() && y != 0.0);
+        let t = trimmed(&t);
+        let digits = t.split_once('e').unwrap().0.bytes().filter(u8::is_ascii_digit).count();
+        let shorter = (0..digits - 1)
+            .any(|j| format!("{y:.j$e}").parse::<f64>().unwrap().to_bits() == y.to_bits());
+        let nearest = trimmed(&format!("{y:.p$e}", p = digits - 1)) == t;
+        let read = RawMessage::parse(Bytes::from(format!("<plist><real>{t}</real></plist>")));
+        prop_assert_eq!(read.is_ok(), !shorter && nearest, "{} gave {:?}", t, read);
+        if let Ok(m) = read {
+            prop_assert_eq!(m.value().as_real().map(f64::to_bits), Some(y.to_bits()));
+        }
     }
 }

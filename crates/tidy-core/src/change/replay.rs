@@ -460,12 +460,14 @@ fn same_grid(a: &Grid, b: &Grid) -> bool {
         a.rows,
         a.dock_slots,
         a.folder_page_slots,
+        a.folder_max_pages,
         a.max_pages,
     ) == (
         b.cols,
         b.rows,
         b.dock_slots,
         b.folder_page_slots,
+        b.folder_max_pages,
         b.max_pages,
     )
 }

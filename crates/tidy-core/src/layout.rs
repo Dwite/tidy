@@ -104,15 +104,19 @@ impl PartialEq for TopForm {
 /// Nothing is cut to fit.
 pub const MAX_PLACES: usize = 256;
 
-/// Where the grid numbers came from.
+/// [`Grid::folder_max_pages`] when the phone gives no cap: [`MAX_PLACES`].
+pub(crate) const FOLDER_PAGES_UNCAPPED: u16 = 256;
+const _: () = assert!(FOLDER_PAGES_UNCAPPED as usize == MAX_PLACES);
+
+/// Where the grid numbers came from. There is no mix: a metrics reply gives every number or
+/// none ([`Grid::from_metrics`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridSource {
-    /// Spec §4 defaults. The phone's metrics were not read.
+    /// Spec §4 defaults. The phone's metrics were not read. For the sim and the demo only: a
+    /// write to a phone never uses them (see [`crate::metrics`]).
     Defaults,
-    /// `getHomeScreenIconMetrics` reply (spec §1.3).
+    /// `getHomeScreenIconMetrics` reply (spec §1.3), as [`Grid::from_metrics`] parsed it.
     Metrics(RawDict),
-    /// Some numbers from metrics, the rest from defaults.
-    Mixed,
 }
 
 /// Most pages a phone keeps (P15). iOS drops every page after the 15th of a write, so a write is
@@ -127,6 +131,11 @@ pub struct Grid {
     pub dock_slots: u8,
     /// Icons per folder page. Unverified, OQ10.
     pub folder_page_slots: u8,
+    /// Most pages a folder may have in a write: the phone's `homeScreenIconFolderMaxPages`, or
+    /// [`MAX_PLACES`] when the reply has none (and in the defaults). Validation
+    /// ([`Violation::FolderTooManyPages`](crate::Violation::FolderTooManyPages)) and the wire
+    /// self-check (K5) hold a write to it; [`Layout::new`] holds a layout to [`MAX_PLACES`] only.
+    pub folder_max_pages: u16,
     /// Pages the grid reports. A write is held to [`Grid::page_cap`], never more than
     /// [`DEVICE_MAX_PAGES`].
     pub max_pages: u8,
@@ -141,6 +150,7 @@ impl Default for Grid {
             rows: 6,
             dock_slots: 4,
             folder_page_slots: 9,
+            folder_max_pages: FOLDER_PAGES_UNCAPPED,
             max_pages: DEVICE_MAX_PAGES,
             source: GridSource::Defaults,
         }
@@ -153,8 +163,9 @@ impl Grid {
         u16::from(self.cols) * u16::from(self.rows)
     }
 
-    /// Most pages a write may carry: `max_pages`, never more than [`DEVICE_MAX_PAGES`] (P15). A
-    /// grid read from metrics may report more; the phone still drops the pages after the 15th.
+    /// Most pages a write may carry: `max_pages`, never more than [`DEVICE_MAX_PAGES`] (P15).
+    /// [`Grid::from_metrics`] refuses a reply that reports more; a grid built by hand may still
+    /// say more, and the phone drops the pages after the 15th.
     pub fn page_cap(&self) -> u8 {
         self.max_pages.min(DEVICE_MAX_PAGES)
     }
@@ -294,15 +305,17 @@ pub enum ReadOnly {
 /// A layout breaks a limit. See [`Layout::new`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    /// Zero columns, zero rows, zero dock slots, zero folder page slots, or more than 32 cells.
+    /// Zero columns, zero rows, zero dock slots, zero folder page slots, zero folder pages, or
+    /// more than 32 cells.
     #[error(
-        "grid {cols} x {rows} with {dock_slots} dock and {folder_page_slots} folder slots is not usable"
+        "grid {cols} x {rows} with {dock_slots} dock, {folder_page_slots} folder slots and {folder_max_pages} folder pages is not usable"
     )]
     BadGrid {
         cols: u8,
         rows: u8,
         dock_slots: u8,
         folder_page_slots: u8,
+        folder_max_pages: u16,
     },
     #[error("dock has {found} items, the grid allows {max} (P16)")]
     DockOverCapacity { found: usize, max: u8 },
@@ -478,12 +491,19 @@ impl Layout {
 
 pub(crate) fn check_grid(g: &Grid) -> Result<(), LayoutError> {
     let cells = g.cells();
-    if g.cols == 0 || g.rows == 0 || g.dock_slots == 0 || g.folder_page_slots == 0 || cells > 32 {
+    if g.cols == 0
+        || g.rows == 0
+        || g.dock_slots == 0
+        || g.folder_page_slots == 0
+        || g.folder_max_pages == 0
+        || cells > 32
+    {
         return Err(LayoutError::BadGrid {
             cols: g.cols,
             rows: g.rows,
             dock_slots: g.dock_slots,
             folder_page_slots: g.folder_page_slots,
+            folder_max_pages: g.folder_max_pages,
         });
     }
     Ok(())
@@ -867,6 +887,10 @@ mod tests {
             },
             Grid {
                 folder_page_slots: 0,
+                ..Grid::default()
+            },
+            Grid {
+                folder_max_pages: 0,
                 ..Grid::default()
             },
         ] {

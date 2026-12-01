@@ -59,7 +59,7 @@ async fn icon_state_reply_is_kept_byte_for_byte() {
 
 #[tokio::test]
 async fn an_xml_springboard_reply_is_refused() {
-    // A phone sends SpringBoard replies as binary plists. The XML reader reads distinct inputs as
+    // A phone sends SpringBoard replies as binary plists. The XML reader reads distinct values as
     // one value (CDATA, leap seconds), so XML is never a reply.
     let reply = xml(&Value::Array(vec![]));
     let s = session(Scripted::serving(&reply));
@@ -202,6 +202,65 @@ async fn metrics_must_be_a_dictionary() {
     let m = dict(vec![("homeScreenIconColumns", Value::Integer(4.into()))]);
     let s = session(Scripted::serving(&binary(&m)));
     assert!(s.read_metrics().await.is_ok());
+}
+
+/// A metrics reply tidy does not know is an error, never a default grid: a missing key, a count
+/// that is a real, an unknown key. The read itself happened (one request each).
+#[tokio::test]
+async fn read_grid_refuses_a_metrics_reply_it_does_not_know() {
+    let full = |extra: Vec<(&'static str, Value)>| {
+        let mut pairs: Vec<(&str, Value)> = vec![
+            ("homeScreenIconColumns", 4.into()),
+            ("homeScreenIconRows", 6.into()),
+            ("homeScreenIconDockMaxCount", 4.into()),
+            ("homeScreenIconFolderColumns", 3.into()),
+            ("homeScreenIconFolderRows", 3.into()),
+        ];
+        pairs.extend(extra);
+        dict(pairs)
+    };
+    let s = session(Scripted::serving(&binary(&full(vec![]))));
+    let g = s.read_grid().await.unwrap();
+    assert_eq!(
+        (g.cols, g.rows, g.dock_slots, g.folder_page_slots),
+        (4, 6, 4, 9)
+    );
+    assert!(matches!(g.source, tidy_core::GridSource::Metrics(_)));
+    for bad in [
+        dict(vec![("homeScreenIconColumns", 4.into())]),
+        full(vec![("homeScreenIconRows", Value::Real(6.0))]),
+        full(vec![("homeScreenIconLayoutV2", 1.into())]),
+        full(vec![("homeScreenIconMaxPages", 40.into())]),
+    ] {
+        let c = Scripted::serving(&binary(&bad));
+        let s = session(c.clone());
+        assert!(
+            matches!(s.read_grid().await, Err(DeviceError::Metrics(_))),
+            "{bad:?}"
+        );
+        assert_eq!(c.sent.lock().unwrap().len(), 1);
+    }
+}
+
+/// Review round 1 follow-up: `read_grid` keeps the read's own error. A reply that is not a
+/// dictionary is a protocol error of the read; a dictionary the parser does not know is
+/// `DeviceError::Metrics`, which counts unknown keys and shows none (finding 1).
+#[tokio::test]
+async fn read_grid_keeps_the_reads_error_and_shows_no_unknown_key() {
+    let s = session(Scripted::serving(&binary(&Value::Array(vec![]))));
+    assert!(matches!(s.read_grid().await, Err(DeviceError::Protocol(_))));
+    let s = session(Scripted::serving(&binary(&dict(vec![
+        ("homeScreenIconColumns", 4.into()),
+        ("com.example.syntheticprivate", 1.into()),
+    ]))));
+    let e = s.read_grid().await.unwrap_err();
+    assert_eq!(
+        e,
+        DeviceError::Metrics(tidy_core::MetricsError::UnknownKeys(1))
+    );
+    for text in [e.to_string(), format!("{e:?}")] {
+        assert!(!text.contains("example"), "{text}");
+    }
 }
 
 #[tokio::test]
