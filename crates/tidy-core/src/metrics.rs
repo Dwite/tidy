@@ -12,12 +12,30 @@
 //!   `homeScreenIconDockMaxCount`, `homeScreenIconFolderColumns`, `homeScreenIconFolderRows`
 //!   (the keys HM reads, `homescreen/model.py`);
 //! - two integer keys are optional: `homeScreenIconMaxPages` (absent: [`DEVICE_MAX_PAGES`], the
-//!   cap P15 shows a phone keeps anyway) and `homeScreenIconFolderMaxPages` (checked, not used);
+//!   cap P15 shows a phone keeps anyway) and `homeScreenIconFolderMaxPages` (absent:
+//!   [`MAX_PLACES`], the most pages tidy edits in a folder anyway);
 //! - four size keys are optional: `homeScreenWidth`, `homeScreenHeight`, `homeScreenIconWidth`,
-//!   `homeScreenIconHeight`, each an integer or a real, finite, above zero (checked, not used);
-//! - every other key is refused ([`MetricsError::UnknownKey`]): an unknown key may change what
-//!   the numbers mean. The real-phone probe (`tidy-device` `tests/real_phone.rs`) prints the key
-//!   names a phone sends, so the list can grow with evidence.
+//!   `homeScreenIconHeight`, each an integer or a real, finite, above zero. They are checked and
+//!   then ignored: a write holds cells, pages and folder pages, never points, so no rule of the
+//!   write path has a size to hold;
+//! - every other key is refused ([`MetricsError::UnknownKeys`]): an unknown key may change what
+//!   the numbers mean.
+//!
+//! Every count the parser takes is a limit a write is held to, twice: by validation and by the
+//! wire self-check of the built payload (`selfcheck` K5, K7, K8).
+//!
+//! | key | [`Grid`] field | validation | self-check |
+//! |---|---|---|---|
+//! | columns, rows | `cols`, `rows` | placement (`PageOverflow`, `PlacementUnknown`) | K8 |
+//! | dock max count | `dock_slots` | `DockFull` | K7 |
+//! | folder columns times folder rows | `folder_page_slots` | `FolderPageOverflow` | K5 |
+//! | folder max pages | `folder_max_pages` | `FolderTooManyPages` | K5 |
+//! | max pages | `max_pages`, through [`Grid::page_cap`] | `TooManyPages` | K7 |
+//!
+//! An unknown key may be private: a bundle id used as a key, say. A [`MetricsError`] counts the
+//! unknown keys and never holds their text, so no log or error line shows one. The real-phone
+//! probe (`tidy-device` `tests/real_phone.rs`) prints the known key names a phone sends and a
+//! count of the rest.
 //!
 //! Limits: every count is at least 1. A page and a folder page hold at most 32 cells (the
 //! placement bitmask, [`Layout::new`](crate::Layout::new)); the dock holds at most 32 items; a
@@ -32,9 +50,10 @@
 use plist::Value;
 
 use crate::device::RawMetrics;
-use crate::layout::{DEVICE_MAX_PAGES, Grid, GridSource, MAX_PLACES, check_grid};
+use crate::layout::{
+    DEVICE_MAX_PAGES, FOLDER_PAGES_UNCAPPED, Grid, GridSource, MAX_PLACES, check_grid,
+};
 use crate::raw::RawDict;
-use crate::untrusted::shown;
 
 /// Most cells on a page or a folder page, and most dock items, a metrics reply may give.
 const MAX_CELLS: i128 = 32;
@@ -81,8 +100,8 @@ pub const METRICS_KEYS: [&str; 11] = [
 
 /// A metrics reply tidy does not know. Every one refuses a write on a phone.
 ///
-/// `Display` and `Debug` print fixed text, a known key name, or an unknown key name through
-/// [`shown`]: quoted, escaped, cut. A metrics reply carries no app id or name.
+/// `Display` and `Debug` print fixed text, a known key name, or a count. An unknown key's text is
+/// never kept: it may be private.
 #[derive(Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MetricsError {
@@ -99,9 +118,9 @@ pub enum MetricsError {
     /// Columns times rows of the page or of a folder page is over 32.
     #[error("{0} times its rows is over 32 cells")]
     TooManyCells(&'static str),
-    /// A key the parser does not know. The name is cut to [`MAX_SHOWN`](crate::untrusted::MAX_SHOWN).
-    #[error("unknown key {}", shown(.0))]
-    UnknownKey(Box<str>),
+    /// Keys the parser does not know, and how many. Their text is not kept.
+    #[error("the metrics reply has {0} unknown keys")]
+    UnknownKeys(usize),
 }
 
 impl std::fmt::Debug for MetricsError {
@@ -121,9 +140,12 @@ impl Grid {
 /// [`Grid::from_metrics`] on a parsed value.
 pub(crate) fn grid_from_value(v: &Value) -> Result<Grid, MetricsError> {
     let d = v.as_dictionary().ok_or(MetricsError::NotADictionary)?;
-    if let Some(k) = d.keys().find(|k| !METRICS_KEYS.contains(&k.as_str())) {
-        let cut: String = k.chars().take(crate::untrusted::MAX_SHOWN + 1).collect();
-        return Err(MetricsError::UnknownKey(cut.into()));
+    let unknown = d
+        .keys()
+        .filter(|k| !METRICS_KEYS.contains(&k.as_str()))
+        .count();
+    if unknown > 0 {
+        return Err(MetricsError::UnknownKeys(unknown));
     }
     let count = |key: &'static str, max: i128| -> Result<Option<i128>, MetricsError> {
         let Some(v) = d.get(key) else {
@@ -148,8 +170,8 @@ pub(crate) fn grid_from_value(v: &Value) -> Result<Grid, MetricsError> {
     let folder_rows = required(FOLDER_ROWS, MAX_CELLS)?;
     let max_pages =
         count(MAX_PAGES, i128::from(DEVICE_MAX_PAGES))?.unwrap_or(i128::from(DEVICE_MAX_PAGES));
-    // Checked for shape only: tidy needs no folder page cap of the phone's.
-    count(FOLDER_MAX_PAGES, MAX_PLACES as i128)?;
+    let folder_max_pages =
+        count(FOLDER_MAX_PAGES, MAX_PLACES as i128)?.unwrap_or(i128::from(FOLDER_PAGES_UNCAPPED));
     for key in SIZES {
         let ok = match d.get(key) {
             None => true,
@@ -167,13 +189,14 @@ pub(crate) fn grid_from_value(v: &Value) -> Result<Grid, MetricsError> {
     if folder_cols * folder_rows > MAX_CELLS {
         return Err(MetricsError::TooManyCells(FOLDER_COLUMNS));
     }
-    // Every value is in 1..=32 or 1..=15 now: each fits a `u8`.
+    // Every value is in 1..=32 or 1..=15 now: each fits a `u8`. Folder pages are in 1..=256.
     let byte = |n: i128| u8::try_from(n).expect("checked above");
     let grid = Grid {
         cols: byte(cols),
         rows: byte(rows),
         dock_slots: byte(dock_slots),
         folder_page_slots: byte(folder_cols * folder_rows),
+        folder_max_pages: u16::try_from(folder_max_pages).expect("checked above"),
         max_pages: byte(max_pages),
         source: GridSource::Metrics(RawDict::new(d.clone())),
     };
@@ -237,7 +260,12 @@ mod tests {
         d.insert(FOLDER_MAX_PAGES.into(), int(15));
         d.insert("homeScreenWidth".into(), Value::Real(390.0));
         d.insert("homeScreenIconHeight".into(), int(60));
-        assert_eq!(parse(d).unwrap().max_pages, 11);
+        let g = parse(d).unwrap();
+        assert_eq!((g.max_pages, g.folder_max_pages), (11, 15));
+        assert_eq!(
+            parse(iphone()).unwrap().folder_max_pages,
+            u16::try_from(MAX_PLACES).unwrap()
+        );
     }
 
     #[test]
@@ -276,6 +304,7 @@ mod tests {
             (MAX_PAGES, int(16)),
             (MAX_PAGES, int(0)),
             (FOLDER_MAX_PAGES, int(257)),
+            (FOLDER_MAX_PAGES, int(0)),
             ("homeScreenWidth", Value::Real(f64::NAN)),
             ("homeScreenWidth", Value::Real(-1.0)),
             ("homeScreenIconWidth", Value::Real(1e9)),
@@ -299,17 +328,32 @@ mod tests {
         assert_eq!(parse(d), Err(MetricsError::TooManyCells(FOLDER_COLUMNS)));
     }
 
+    /// Review round 1, finding 1: an unknown key may be private (a bundle id used as a key). The
+    /// error counts the unknown keys and holds none of their text, in `Display` and in `Debug`.
     #[test]
-    fn an_unknown_key_is_refused_and_shown_escaped() {
+    fn an_unknown_key_is_refused_and_counted_never_shown() {
+        let private = [
+            "com.example.syntheticprivate",
+            "SyntheticPrivateName",
+            "homeScreenIconColumnsV2\n",
+        ];
         let mut d = iphone();
-        d.insert("homeScreenIconColumnsV2\n".into(), int(4));
+        for k in private {
+            d.insert(k.into(), int(4));
+        }
         let e = parse(d).unwrap_err();
-        assert!(matches!(e, MetricsError::UnknownKey(_)));
-        assert_eq!(
-            e.to_string(),
-            "unknown key \"homeScreenIconColumnsV2\\u{a}\""
-        );
-        assert_eq!(format!("{e:?}"), format!("MetricsError({e})"));
+        assert_eq!(e, MetricsError::UnknownKeys(3));
+        let shown = [e.to_string(), format!("{e:?}"), format!("{e:#?}")];
+        assert_eq!(shown[0], "the metrics reply has 3 unknown keys");
+        assert_eq!(shown[1], format!("MetricsError({e})"));
+        for text in &shown {
+            for k in private {
+                assert!(!text.contains(k.trim()), "{text}");
+            }
+            for part in ["example", "synthetic", "Synthetic", "Private", "V2"] {
+                assert!(!text.contains(part), "{text}");
+            }
+        }
     }
 
     #[test]

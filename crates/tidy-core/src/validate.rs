@@ -154,6 +154,14 @@ pub enum Violation {
     /// The page does not place on the fresh grid (P16).
     PageOverflow(PageKey),
     FolderPageOverflow(FolderKey),
+    /// The folder has more pages than the fresh grid's
+    /// [`folder_max_pages`](crate::Grid::folder_max_pages) (the phone's
+    /// `homeScreenIconFolderMaxPages`).
+    FolderTooManyPages {
+        folder: FolderKey,
+        found: usize,
+        max: u16,
+    },
     /// The page does not place provably (K8): the two placement rules tidy knows, first fit
     /// with back-fill ([`place_page`]) and the order-preserving rule a read implies, disagree,
     /// or the page holds a widget beside any other item, which SpringBoard may move (P25). Which
@@ -247,6 +255,11 @@ impl fmt::Display for Violation {
             Self::FolderPageOverflow(k) => {
                 write!(f, "folder #{} has a page over capacity", k.get())
             }
+            Self::FolderTooManyPages { folder, found, max } => write!(
+                f,
+                "folder #{} has {found} pages, the grid allows {max}",
+                folder.get()
+            ),
             Self::PlacementUnknown(k) => write!(
                 f,
                 "page #{}: tidy cannot tell where the phone puts its tiles (P16)",
@@ -1055,9 +1068,17 @@ impl<'a> Validator<'a> {
             Node::Icon(i) => self.icon(i, f),
             Node::Folder(fo) => {
                 // A folder has no id of its own on the wire.
-                let max = usize::from(self.cx.grid.folder_page_slots);
+                let grid = self.cx.grid;
+                let max = usize::from(grid.folder_page_slots);
                 if fo.pages().iter().any(|p| p.len() > max) {
                     f.violations.push(Violation::FolderPageOverflow(fo.key()));
+                }
+                if fo.pages().len() > usize::from(grid.folder_max_pages) {
+                    f.violations.push(Violation::FolderTooManyPages {
+                        folder: fo.key(),
+                        found: fo.pages().len(),
+                        max: grid.folder_max_pages,
+                    });
                 }
             }
             Node::Other(t) => {

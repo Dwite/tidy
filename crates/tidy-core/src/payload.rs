@@ -185,9 +185,9 @@ pub enum KeepRule {
     /// K5: a folder carries `iconType` (P5).
     #[error("a folder carries `iconType`")]
     FolderIconType,
-    /// K5: a folder is nested, has no pages, an empty or over-full page, or a page that is not a
-    /// list (P16, P17).
-    #[error("a folder is nested, or has a missing, empty or over-full page")]
+    /// K5: a folder is nested, has no pages or more than the grid allows, an empty or over-full
+    /// page, or a page that is not a list (P16, P17).
+    #[error("a folder is nested, has no pages or too many, or an empty or over-full page")]
     FolderShape,
     /// K6: a widget-like item is in a folder or in the dock.
     #[error("a widget is in a folder or in the dock")]

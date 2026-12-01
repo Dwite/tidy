@@ -609,7 +609,8 @@ fn unkept<T>(rule: KeepRule, id: Option<&str>) -> Result<T, Unkept<'_>> {
 /// - **K5** A folder has `listType: folder` and no `iconType` at all: `iconType: folder` makes
 ///   it vanish (P5), and the phone's handling of any other value is not known, so the key would
 ///   be lost or worse. A folder is not inside a folder (`NestedFolderDropped`). Its `iconLists`
-///   is a non-empty list of pages, each a non-empty list (an empty one is dropped,
+///   is a non-empty list of at most `folder_max_pages` pages (the phone's
+///   `homeScreenIconFolderMaxPages`), each a non-empty list (an empty one is dropped,
 ///   `EmptyFolderDropped`) of at most `folder_page_slots` items (P16), each an icon.
 /// - **K6** A widget-like item (`elementType`, `iconType: custom` or an `elements` list) is on a
 ///   page, never in a folder or the dock (`MalformedItemDropped`, `DockOverflow`). It has an
@@ -821,8 +822,13 @@ impl Keep<'_> {
             return unkept(KeepRule::FolderIconType, None);
         }
         let slots = usize::from(self.grid.folder_page_slots);
+        let max_pages = usize::from(self.grid.folder_max_pages);
         let pages = match d.get("iconLists") {
-            Some(Value::Array(pages)) if site != Site::Folder && !pages.is_empty() => pages,
+            Some(Value::Array(pages))
+                if site != Site::Folder && !pages.is_empty() && pages.len() <= max_pages =>
+            {
+                pages
+            }
             _ => return unkept(KeepRule::FolderShape, None),
         };
         for page in pages {
@@ -1159,6 +1165,27 @@ mod tests {
         for f in [nested, empty_page, no_pages, full, not_a_list] {
             assert_eq!(rule(&[], &[vec![f]]), Some(KeepRule::FolderShape));
         }
+    }
+
+    /// Review round 1, finding 2: the phone's `homeScreenIconFolderMaxPages` holds, on a page
+    /// and in the dock; at the cap the folder passes.
+    #[test]
+    fn k5_a_folder_holds_the_grids_folder_page_cap() {
+        let two = || folder(vec![list(vec![app("x.a")]), list(vec![app("x.b")])]);
+        let capped = |n: u16| Grid {
+            folder_max_pages: n,
+            ..Grid::default()
+        };
+        assert_eq!(
+            rule_on(&capped(1), &[], &[vec![two()]]),
+            Some(KeepRule::FolderShape)
+        );
+        assert_eq!(
+            rule_on(&capped(1), &[two()], &[vec![app("x.c")]]),
+            Some(KeepRule::FolderShape)
+        );
+        assert_eq!(rule_on(&capped(2), &[], &[vec![two()]]), None);
+        assert_eq!(rule_on(&capped(2), &[two()], &[vec![app("x.c")]]), None);
     }
 
     #[test]

@@ -90,8 +90,9 @@ fn int(v: &Value) -> Option<i128> {
         .or_else(|| i.as_unsigned().map(i128::from))
 }
 
-/// `(cols, rows, dock, folder slots, max pages)` if tidy may use `d`, by the documented rules.
-fn oracle(d: &Dictionary) -> Option<(i128, i128, i128, i128, i128)> {
+/// `(cols, rows, dock, folder slots, folder pages, max pages)` if tidy may use `d`, by the
+/// documented rules.
+fn oracle(d: &Dictionary) -> Option<(i128, i128, i128, i128, i128, i128)> {
     if d.keys().any(|k| !METRICS_KEYS.contains(&k.as_str())) {
         return None;
     }
@@ -105,7 +106,7 @@ fn oracle(d: &Dictionary) -> Option<(i128, i128, i128, i128, i128)> {
     }
     let pages = count("homeScreenIconMaxPages", i128::from(DEVICE_MAX_PAGES))?
         .unwrap_or(i128::from(DEVICE_MAX_PAGES));
-    count("homeScreenIconFolderMaxPages", 256)?;
+    let folder_pages = count("homeScreenIconFolderMaxPages", 256)?.unwrap_or(256);
     for k in SIZES {
         let ok = match d.get(k) {
             None => true,
@@ -117,7 +118,7 @@ fn oracle(d: &Dictionary) -> Option<(i128, i128, i128, i128, i128)> {
         }
     }
     let (cols, rows, dock, fc, fr) = (req[0], req[1], req[2], req[3], req[4]);
-    (cols * rows <= 32 && fc * fr <= 32).then_some((cols, rows, dock, fc * fr, pages))
+    (cols * rows <= 32 && fc * fr <= 32).then_some((cols, rows, dock, fc * fr, folder_pages, pages))
 }
 
 fn metrics(d: &Dictionary) -> RawMetrics {
@@ -141,6 +142,7 @@ proptest! {
                     i128::from(g.rows),
                     i128::from(g.dock_slots),
                     i128::from(g.folder_page_slots),
+                    i128::from(g.folder_max_pages),
                     i128::from(g.max_pages),
                 );
                 prop_assert_eq!(numbers, want);
@@ -164,5 +166,34 @@ fn a_reply_that_is_not_a_dictionary_is_refused() {
         v.to_writer_binary(&mut out).unwrap();
         let m = RawMetrics::new(RawReply::parse(Bytes::from(out)).unwrap());
         assert!(Grid::from_metrics(&m).is_err());
+    }
+}
+
+/// Review round 1, finding 1: a reply with keys tidy does not know is refused, and no error text
+/// on the way to the user (the parser's error, then the device error a write shows) holds any part
+/// of a key: an unknown key may be private. The keys are synthetic.
+#[test]
+fn an_unknown_key_never_reaches_an_error_text() {
+    let private = ["com.example.syntheticprivate", "SyntheticPrivateName"];
+    let mut d = Dictionary::new();
+    for k in REQUIRED {
+        d.insert(k.into(), Value::Integer(Integer::from(3)));
+    }
+    for k in private {
+        d.insert(k.into(), Value::Integer(Integer::from(1)));
+    }
+    let e = Grid::from_metrics(&metrics(&d)).unwrap_err();
+    let device = tidy_core::DeviceError::Metrics(e.clone());
+    for text in [
+        e.to_string(),
+        format!("{e:?}"),
+        device.to_string(),
+        format!("{device:?}"),
+        format!("{device:#?}"),
+    ] {
+        assert!(text.contains("2 unknown keys"), "{text}");
+        for part in ["example", "ynthetic", "rivate"] {
+            assert!(!text.contains(part), "{text}");
+        }
     }
 }

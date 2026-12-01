@@ -80,3 +80,71 @@ fn validate_checks_the_phones_grid_not_the_defaults() {
         "{refused:?}"
     );
 }
+
+/// Review round 1, finding 2: the phone's `homeScreenIconFolderMaxPages` is a limit, held by
+/// validation and by the wire self-check. The phone allows 1 folder page; an edit moves an app
+/// into a new second page of a one-page folder. The defaults pass it; the phone's grid refuses it.
+/// The sim does not model the cap, so the metrics reply is the sim's with the key added.
+#[test]
+fn validate_and_the_self_check_hold_the_phones_folder_page_cap() {
+    let mut state = SbState::empty();
+    for id in ["x.a", "x.b", "x.c"] {
+        state.install(App::user(id, "Fake"));
+    }
+    let folder = tidy_sim::fixture::folder("F", vec![vec![Icon::app("x.a")]]);
+    let page = packed_page(&mut state, vec![folder, Icon::app("x.b"), Icon::app("x.c")]);
+    state.pages = vec![page];
+    let mut dev = SimDevice::new(state, Quirks::ios27_2());
+    let src = read(&mut dev);
+    let inv = inventory(&dev);
+    let capped = |n: i64| {
+        let mut v = plist::Value::from_reader(std::io::Cursor::new(dev.metrics())).unwrap();
+        v.as_dictionary_mut()
+            .unwrap()
+            .insert("homeScreenIconFolderMaxPages".into(), n.into());
+        let mut out = Vec::new();
+        v.to_writer_binary(&mut out).unwrap();
+        let reply = tidy_core::RawReply::parse(bytes::Bytes::from(out)).unwrap();
+        Grid::from_metrics(&tidy_core::RawMetrics::new(reply)).unwrap()
+    };
+    let one = capped(1);
+    assert_eq!(one.folder_max_pages, 1);
+
+    let key = src
+        .layout()
+        .pages()
+        .iter()
+        .flat_map(|p| p.tiles())
+        .find_map(|t| match t {
+            tidy_core::Tile::Folder(f) => Some(f.key()),
+            _ => None,
+        })
+        .unwrap();
+    let b = ItemId::Display(DisplayId::parse("x.b").unwrap());
+    let target = src
+        .layout()
+        .move_item(
+            &b,
+            Place {
+                container: Container::Folder { key, page: 1 },
+                index: 0,
+            },
+        )
+        .unwrap();
+
+    let refused = plan_on(&src, &inv, &target, WireFlags::default(), &one).unwrap_err();
+    assert!(
+        refused
+            .violations()
+            .contains(&Violation::FolderTooManyPages {
+                folder: key,
+                found: 2,
+                max: 1
+            }),
+        "{refused:?}"
+    );
+    for g in [capped(2), Grid::default()] {
+        let v = plan_on(&src, &inv, &target, WireFlags::default(), &g).unwrap();
+        build_payload(&v, &inv, &mut uuids()).unwrap();
+    }
+}

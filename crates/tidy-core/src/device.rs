@@ -285,8 +285,10 @@ pub trait Device: Send + Sync {
     fn read_metrics(&self) -> impl Future<Output = Result<RawMetrics, DeviceError>> + Send;
 
     /// The phone's grid now: a fresh [`Device::read_metrics`], parsed by [`Grid::from_metrics`].
-    /// A failed read or an unknown reply is an error ([`DeviceError::Metrics`]); there is no
-    /// fallback to [`Grid::default`]. A write to a phone takes its grid from here.
+    /// A failed read is the read's own error (a device may refuse a reply that is not a
+    /// dictionary as [`DeviceError::Protocol`]); a reply the parser does not know is
+    /// [`DeviceError::Metrics`]. Either way there is no fallback to [`Grid::default`]. A write to
+    /// a phone takes its grid from here.
     fn read_grid(&self) -> impl Future<Output = Result<Grid, DeviceError>> + Send {
         async move {
             let m = self.read_metrics().await?;
@@ -365,6 +367,7 @@ mod tests {
             DeviceError::Protocol("x"),
             DeviceError::Inventory(InventoryFault::Partial("x")),
             DeviceError::Metrics(MetricsError::Missing("homeScreenIconRows")),
+            DeviceError::Metrics(MetricsError::UnknownKeys(2)),
         ];
         for e in errors {
             for shown in [e.to_string(), format!("{e:?}")] {

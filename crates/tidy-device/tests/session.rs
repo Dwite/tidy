@@ -242,6 +242,27 @@ async fn read_grid_refuses_a_metrics_reply_it_does_not_know() {
     }
 }
 
+/// Review round 1 follow-up: `read_grid` keeps the read's own error. A reply that is not a
+/// dictionary is a protocol error of the read; a dictionary the parser does not know is
+/// `DeviceError::Metrics`, which counts unknown keys and shows none (finding 1).
+#[tokio::test]
+async fn read_grid_keeps_the_reads_error_and_shows_no_unknown_key() {
+    let s = session(Scripted::serving(&binary(&Value::Array(vec![]))));
+    assert!(matches!(s.read_grid().await, Err(DeviceError::Protocol(_))));
+    let s = session(Scripted::serving(&binary(&dict(vec![
+        ("homeScreenIconColumns", 4.into()),
+        ("com.example.syntheticprivate", 1.into()),
+    ]))));
+    let e = s.read_grid().await.unwrap_err();
+    assert_eq!(
+        e,
+        DeviceError::Metrics(tidy_core::MetricsError::UnknownKeys(1))
+    );
+    for text in [e.to_string(), format!("{e:?}")] {
+        assert!(!text.contains("example"), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn icon_png_cases() {
     let id = BundleId::parse("fake.app").unwrap();
