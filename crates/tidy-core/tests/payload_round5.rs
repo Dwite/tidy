@@ -14,7 +14,8 @@ use plist::{Dictionary, Value};
 use sim_kit::{Read, inventory, plan, read, send, uuids};
 use tidy_core::item::WIDGET_KEYS_REWRITTEN;
 use tidy_core::{
-    Cell, DisplayId, Grid, ItemId, KeepRule, RawReply, Session, Violation, WireFlags, build_payload,
+    Cell, DisplayId, Grid, ItemId, KeepRule, RawDict, RawReply, Session, Violation, WireFlags,
+    build_payload,
 };
 use tidy_sim::fixture::gapped_page;
 use tidy_sim::{App, Icon, Quirks, SbState, SetOutcome, SimDevice};
@@ -166,16 +167,138 @@ fn r5_f1b_an_opaque_stack_with_a_selection_is_refused() {
     );
 }
 
-/// The keys of `a` and `b` whose values differ, or that only one of them has.
-fn changed_keys(a: &Dictionary, b: &Dictionary) -> BTreeSet<String> {
-    a.keys()
-        .chain(b.keys())
-        .filter(|k| a.get(k.as_str()) != b.get(k.as_str()))
-        .cloned()
+/// How the sim classes a widget-like item: a stack has an `elements` array.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Class {
+    Single,
+    Stack,
+}
+
+/// What a write does to one settings key.
+#[derive(Clone, Copy, Debug)]
+enum Rewrite {
+    /// Reads back with the value sent (its place among the keys may change).
+    Kept,
+    /// Reads back absent.
+    Dropped,
+    /// `userSelectedElementIdentifier` reads back as the `uniqueIdentifier` sent; without one,
+    /// as the selection sent (`Kept`), or absent with no selection.
+    FromUniqueElseKept,
+    /// As `FromUniqueElseKept`, except a selection without `uniqueIdentifier` reads back as a
+    /// new id the phone made (P12).
+    FromUniqueElseNew,
+}
+
+/// The expected rewrite per (class, profile), for `uniqueIdentifier` and
+/// `userSelectedElementIdentifier`. Every other key, top level and nested, reads back
+/// byte-equal. `tidy-sim` `apply.rs` `parse_widget` and `device.rs` `icon_value` are the
+/// source; a sim change on any row fails the test below.
+const REWRITES: [(Class, &str, Rewrite, Rewrite); 8] = [
+    (
+        Class::Single,
+        "ios26_6",
+        Rewrite::Dropped,
+        Rewrite::FromUniqueElseNew,
+    ),
+    (
+        Class::Single,
+        "ios27_0",
+        Rewrite::Dropped,
+        Rewrite::FromUniqueElseNew,
+    ),
+    (
+        Class::Single,
+        "ios27_2",
+        Rewrite::Dropped,
+        Rewrite::FromUniqueElseNew,
+    ),
+    (
+        Class::Single,
+        "ideal",
+        Rewrite::Dropped,
+        Rewrite::FromUniqueElseKept,
+    ),
+    (Class::Stack, "ios26_6", Rewrite::Kept, Rewrite::Kept),
+    (Class::Stack, "ios27_0", Rewrite::Kept, Rewrite::Dropped),
+    (Class::Stack, "ios27_2", Rewrite::Kept, Rewrite::Dropped),
+    (Class::Stack, "ideal", Rewrite::Kept, Rewrite::Kept),
+];
+
+/// The `userSelectedElementIdentifier` a write reads back with.
+#[derive(Debug)]
+enum Want<'a> {
+    Is(&'a str),
+    /// A string the write did not carry.
+    New,
+}
+
+const UNIQUE: &str = "uniqueIdentifier";
+const SELECTED: &str = "userSelectedElementIdentifier";
+
+/// Check `back` against `item` sent on `profile`, per [`REWRITES`]. Returns the settings keys
+/// whose value changed.
+fn check_rewrite(item: &Dictionary, back: &Dictionary, profile: &str) -> BTreeSet<&'static str> {
+    let class = if item.get("elements").and_then(Value::as_array).is_some() {
+        Class::Stack
+    } else {
+        Class::Single
+    };
+    let &(_, _, unique_rule, selected_rule) = REWRITES
+        .iter()
+        .find(|r| r.0 == class && r.1 == profile)
+        .unwrap_or_else(|| panic!("no row for {class:?} on {profile}"));
+    let sent = |k: &str| item.get(k).and_then(Value::as_string);
+    let want_unique = match unique_rule {
+        Rewrite::Kept => sent(UNIQUE),
+        _ => None,
+    };
+    let want_selected = match (selected_rule, sent(UNIQUE), sent(SELECTED)) {
+        (Rewrite::Kept, _, sel) => sel.map(Want::Is),
+        (Rewrite::Dropped, _, _) | (_, None, None) => None,
+        (Rewrite::FromUniqueElseKept | Rewrite::FromUniqueElseNew, Some(u), _) => Some(Want::Is(u)),
+        (Rewrite::FromUniqueElseKept, None, Some(sel)) => Some(Want::Is(sel)),
+        (Rewrite::FromUniqueElseNew, None, Some(_)) => Some(Want::New),
+    };
+    let got = |k: &str| {
+        back.get(k)
+            .map(|v| v.as_string().unwrap_or_else(|| panic!("{k}: {v:?}")))
+    };
+    assert_eq!(got(UNIQUE), want_unique, "{profile}: {UNIQUE} of {item:?}");
+    match (want_selected, got(SELECTED)) {
+        (Some(Want::New), Some(g)) => assert!(
+            !g.is_empty() && Some(g) != sent(SELECTED) && Some(g) != sent(UNIQUE),
+            "{profile}: {SELECTED} {g:?} of {item:?} is not a new id"
+        ),
+        (Some(Want::Is(w)), Some(g)) if w == g => {}
+        (None, None) => {}
+        (want, g) => panic!("{profile}: {SELECTED} is {g:?}, want {want:?}, of {item:?}"),
+    }
+    // Every other key: the same set, each value byte-equal (`same_repr`: nested key order,
+    // reals by bit pattern, dates and data exact). The top-level order is the sim's.
+    let rest = |d: &Dictionary| {
+        let mut keys: Vec<&String> = d
+            .keys()
+            .filter(|k| *k != UNIQUE && *k != SELECTED)
+            .collect();
+        keys.sort();
+        let mut out = Dictionary::new();
+        for k in keys {
+            out.insert(k.clone(), d[k.as_str()].clone());
+        }
+        RawDict::new(out)
+    };
+    assert!(
+        rest(item).same_repr(&rest(back)),
+        "{profile}: a key other than the settings keys changed:\n sent {item:?}\n back {back:?}"
+    );
+    [UNIQUE, SELECTED]
+        .into_iter()
+        .filter(|k| item.get(k) != back.get(k))
         .collect()
 }
 
-/// One full widget element of a stack (design doc §3.7, §8 fingerprint).
+/// One full widget element of a stack (design doc §3.7, §8 fingerprint), with the nested
+/// data, date, number and unknown keys a read may carry inside an element.
 fn element(u: &str) -> Value {
     dict(vec![
         ("uniqueIdentifier", s(u)),
@@ -183,16 +306,30 @@ fn element(u: &str) -> Value {
         ("containerBundleIdentifier", s("x.app")),
         ("widgetIdentifier", s("x.kind")),
         ("displayIdentifier", s(u)),
+        ("iconData", Value::Data(vec![0x89, 0x50, 0x4e, 0x47, 0x0d])),
+        ("iconModDate", Value::Date(whole_second_date())),
+        ("x-real", Value::Real(2.5)),
+        (
+            "x-nested",
+            dict(vec![
+                ("b", Value::Boolean(true)),
+                ("a", Value::Array(vec![s("x"), Value::Integer(3.into())])),
+            ]),
+        ),
     ])
+}
+
+fn whole_second_date() -> plist::Date {
+    plist::Date::from(
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+    )
 }
 
 /// Every key the design doc names on a widget-like item besides the shape and settings keys
 /// (§3.6, §6: "every existing item dictionary with every key"): P38's `iconLists`, the
 /// extension and container ids, the kind, the dates, data and names a read carries.
 fn native(iconlists: Value) -> Vec<(&'static str, Value)> {
-    let date = plist::Date::from(
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
-    );
+    let date = whole_second_date();
     vec![
         ("iconLists", iconlists),
         ("bundleIdentifier", s("x.app.ext")),
@@ -209,8 +346,10 @@ fn native(iconlists: Value) -> Vec<(&'static str, Value)> {
 /// the sim knows (single, stack, `iconType: custom`, an unknown `elementType`), bare and as a
 /// native dictionary with every key the design doc names (round 6, finding 3: P38's
 /// `iconLists`, empty or with an empty page, included), with each combination of the settings
-/// keys and keys the sim does not know, goes through a write on every profile. Every key that
-/// reads back changed is in [`WIDGET_KEYS_REWRITTEN`]: a key the sim drops or changes fails.
+/// keys and keys the sim does not know, goes through a write on every profile. Round 7,
+/// finding 3: the two settings keys read back exactly as [`REWRITES`] says for the item's class
+/// and the profile, and every other key, nested ones included, reads back byte-equal. The keys
+/// the table rewrites are [`WIDGET_KEYS_REWRITTEN`], no more and no fewer.
 #[test]
 fn r5_f1_the_sim_rewrites_only_the_keys_core_lists() {
     let stack = || Value::Array(vec![element("x.e1"), element("x.e2")]);
@@ -291,19 +430,12 @@ fn r5_f1_the_sim_rewrites_only_the_keys_core_lists() {
             let item = dict(pairs);
             for (name, quirks) in Quirks::profiles() {
                 let back = written_back(&item, quirks);
-                let changed = changed_keys(item.as_dictionary().unwrap(), &back);
-                for k in &changed {
-                    assert!(
-                        WIDGET_KEYS_REWRITTEN.contains(&k.as_str()),
-                        "{name}: the sim rewrote `{k}` of {item:?}"
-                    );
-                }
-                seen_rewrite.extend(changed);
+                seen_rewrite.extend(check_rewrite(item.as_dictionary().unwrap(), &back, name));
             }
         }
     }
     // Each listed key is one the sim does rewrite: the table is not wider than the evidence.
-    let listed: BTreeSet<String> = WIDGET_KEYS_REWRITTEN.map(str::to_owned).into();
+    let listed: BTreeSet<&str> = WIDGET_KEYS_REWRITTEN.into();
     assert_eq!(seen_rewrite, listed);
 }
 

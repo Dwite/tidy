@@ -129,8 +129,8 @@ fn sorted(mut v: Vec<P>) -> Vec<String> {
 ///
 /// - dates are whole seconds, folder and widget key order is the sim's;
 /// - a pinned page keeps its items (P19);
-/// - the sim put every item, pinned or not, on the cell the draft gives it, except where the
-///   sim keeps the cells the phone held (see [`kept_cells`]): there it holds exactly those cells;
+/// - the sim put every item, pinned or not, on the cell the draft gives it, except on a page
+///   the documented limit covers (see [`kept_cells`]): there it holds exactly the old cells;
 /// - round 3: no reorder is tolerated, `WidgetsReflowed` (P25) included: K8 refuses a page the
 ///   sim would reorder, so an accepted page reads back in the order sent;
 /// - a stack's chosen element is not compared (P14).
@@ -201,15 +201,14 @@ fn same_layout_with(
     Ok(())
 }
 
-/// The old page whose cells the sim keeps for the draft page `e`, as `tidy-sim` `apply.rs`
-/// `build_page` decides it: the write sends the page without pins, the profile keeps gaps
-/// (`ideal`), and some page before the write holds the same icons in the same order. The page
-/// then keeps every cell of that old page (its pins and gaps included), so its cells are
-/// checked against that page. Every other page is checked against `place_page`.
-///
-/// This is the documented limit in `selfcheck` (round-5 finding 2): tidy cannot read pins, and
-/// writes carry only the draft's own, so an unchanged page on `ideal` keeps a pin the draft
-/// dropped. An edited page is new to the sim and packs, as on the iOS profiles (P18).
+/// The old page whose cells the sim keeps for the draft page `e`. This is the documented limit
+/// in the `selfcheck` module docs (PR 11 rounds 5 and 7, finding 1), word for word: "on a
+/// profile that keeps gaps, a page sent without pins whose icons and order equal an old page
+/// keeps that page's old cells (pinned or not); the three iOS profiles compact it". `tidy-sim`
+/// `apply.rs` `build_page` decides it the same way: no pins sent, `gaps_close_without_pins`
+/// off, and the first page before the write with the same icon keys in the same order. The
+/// page then holds exactly that old page's cells; every other page is checked against
+/// `place_page`. An edited page matches no old page and packs, as on the iOS profiles.
 fn kept_cells<'a>(
     e: &tidy_core::Page,
     dev: &SimDevice,
@@ -237,34 +236,46 @@ fn icon_key(t: &Tile) -> tidy_sim::IconKey {
                 .collect();
             tidy_sim::IconKey::Folder(format!("folder:{name}:{}", members.join(",")))
         }
-        other => tidy_sim::IconKey::Item(core_key(other)),
+        other => tidy_sim::IconKey::Item(item_id(other).expect("not a folder")),
     }
 }
 
-/// What a tile of a core page and a slot of a sim page are matched by: the wire id of an item,
-/// the member ids of a folder (P35: a folder has no id).
-fn core_key(t: &Tile) -> String {
+/// What a tile of a core page and a slot of a sim page are matched by, kind first, as the
+/// sim's `IconKey`: an item by its wire id, a folder by its member ids (P35: a folder has no
+/// id). An app whose id spells a folder's members never matches the folder.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CellKey {
+    Item(String),
+    Folder(Vec<String>),
+}
+
+/// The wire id of a tile that is not a folder.
+fn item_id(t: &Tile) -> Option<String> {
     match t {
-        Tile::Folder(f) => {
-            let members: Vec<String> = f
-                .icons()
-                .map(|i| wire_id(i.id(), i.raw().as_dictionary()))
-                .collect();
-            format!("folder:{}", members.join(","))
-        }
-        Tile::Icon(i) => wire_id(i.id(), i.raw().as_dictionary()),
-        Tile::Widget(w) => wire_id(w.id(), w.raw().as_dictionary()),
-        Tile::Opaque(o) => wire_id(o.id(), o.raw().as_dictionary()),
+        Tile::Folder(_) => None,
+        Tile::Icon(i) => Some(wire_id(i.id(), i.raw().as_dictionary())),
+        Tile::Widget(w) => Some(wire_id(w.id(), w.raw().as_dictionary())),
+        Tile::Opaque(o) => Some(wire_id(o.id(), o.raw().as_dictionary())),
     }
 }
 
-fn sim_key(icon: &tidy_sim::Icon) -> String {
+fn core_key(t: &Tile) -> CellKey {
+    match t {
+        Tile::Folder(f) => CellKey::Folder(
+            f.icons()
+                .map(|i| wire_id(i.id(), i.raw().as_dictionary()))
+                .collect(),
+        ),
+        other => CellKey::Item(item_id(other).expect("not a folder")),
+    }
+}
+
+fn sim_key(icon: &tidy_sim::Icon) -> CellKey {
     match &icon.kind {
         tidy_sim::IconKind::Folder(pages) => {
-            let members: Vec<&str> = pages.iter().flatten().map(|c| c.id.as_str()).collect();
-            format!("folder:{}", members.join(","))
+            CellKey::Folder(pages.iter().flatten().map(|c| c.id.clone()).collect())
         }
-        _ => icon.id.clone(),
+        _ => CellKey::Item(icon.id.clone()),
     }
 }
 
@@ -272,13 +283,13 @@ fn sim_key(icon: &tidy_sim::Icon) -> String {
 fn same_cells(want: &tidy_core::Page, sim: &tidy_sim::Page) -> Result<(), String> {
     let cells = place_page(&tidy_core::Grid::default(), want.tiles(), want.pins())
         .map_err(|e| format!("the draft does not place: {e:?}"))?;
-    let mut want: Vec<(String, u8)> = want
+    let mut want: Vec<(CellKey, u8)> = want
         .tiles()
         .iter()
         .zip(cells)
         .map(|(t, c)| (core_key(t), c.get()))
         .collect();
-    let mut got: Vec<(String, u8)> = sim
+    let mut got: Vec<(CellKey, u8)> = sim
         .slots
         .iter()
         .map(|s| (sim_key(&s.icon), s.cell))
@@ -1388,7 +1399,12 @@ fn refuse_or_land(
     let Ok(built) = payload(&src, &inv, &target, flags) else {
         return Ok(Ended::Refused);
     };
-    let unreported = !dev.state().unreported_web.is_empty();
+    let held = dev
+        .state()
+        .unreported_web
+        .iter()
+        .find(|d| str_of(d, "displayIdentifier") == Some(UNREPORTED_CLIP))
+        .cloned();
     let before = dev.state().pages.clone();
     let mut notes = send(&mut dev, &built);
     let is_clip =
@@ -1397,26 +1413,18 @@ fn refuse_or_land(
     if clip {
         // The one exclusion, P25 (`tidy-sim` `apply.rs`, `stray_web_clips`): after the write the
         // phone put a web clip on a page that neither the source read nor the inventory shows,
-        // a lone widget's page included. No check before the write can see it. The readback
-        // must not take the result for the target: the comparator either says it is not the
-        // target, or matches it only by naming the clip as added (G8).
-        prop_assert!(unreported, "the sim placed a clip the phone did not hold");
+        // a lone widget's page included. No check before the write can see it.
         let back = read(&mut dev);
         let verdict = readback(&back, &target, &src, &built, &inv);
-        let named = |t: &Tolerance| matches!(t, Tolerance::WebClipsAdded(ids) if ids.iter().any(|d| d.as_str() == UNREPORTED_CLIP));
-        let reported = match &verdict {
-            Verdict::Match { tolerated, .. } => tolerated.iter().any(named),
-            _ => true,
-        };
-        prop_assert!(
-            reported,
-            "P25: a stray web clip read back as the target: {verdict:?}"
-        );
-        // The exclusion is the clip alone: it leaves the phone's state, the note goes, and every
-        // check below runs on the rest.
-        let gone = without_clip(&mut dev);
-        prop_assert!(gone == 1, "the clip is on {gone} cells");
+        take_out_the_clip(&mut dev, held.as_ref(), &verdict)?;
         notes.retain(|n| !is_clip(n));
+    } else if held.is_some() && dev.quirks().stray_webclip_after_write {
+        // The profile places the clip wherever its rule finds room, so none was left.
+        let room = first_free_after_last(&dev.state().pages, dev.state().grid);
+        prop_assert!(
+            room.is_none(),
+            "P25: the clip stayed off while {room:?} had room"
+        );
     }
     let bad: Vec<_> = notes.iter().filter(|n| is_failure(n)).collect();
     prop_assert!(
@@ -1445,6 +1453,106 @@ fn refuse_or_land(
         Ended::LandedWithClip
     } else {
         Ended::Landed
+    })
+}
+
+/// The P25 exclusion, after the sim placed the unreported clip. The readback must not take the
+/// result for the target: the comparator either says it is not the target, or matches it only
+/// by naming the clip as added (G8). The exclusion is the clip alone: the item placed is the
+/// clip as the phone held it (`held`), on the cell the sim's rule gives it. Then it leaves the
+/// phone's state, so every later check runs on the rest.
+fn take_out_the_clip(
+    dev: &mut SimDevice,
+    held: Option<&Dictionary>,
+    verdict: &Verdict,
+) -> Result<(), TestCaseError> {
+    let Some(held) = held else {
+        return Err(TestCaseError::fail(
+            "the sim placed a clip the phone did not hold",
+        ));
+    };
+    let named = |t: &Tolerance| matches!(t, Tolerance::WebClipsAdded(ids) if ids.iter().any(|d| d.as_str() == UNREPORTED_CLIP));
+    let reported = match verdict {
+        Verdict::Match { tolerated, .. } => tolerated.iter().any(named),
+        _ => true,
+    };
+    prop_assert!(
+        reported,
+        "P25: a stray web clip read back as the target: {verdict:?}"
+    );
+    let at = the_clip_as_held(dev, held).map_err(TestCaseError::fail)?;
+    let gone = without_clip(dev);
+    prop_assert!(gone == 1, "the clip is on {gone} cells");
+    let want = first_free_after_last(&dev.state().pages, dev.state().grid);
+    prop_assert!(
+        want == Some(at),
+        "P25: the clip is on page {} cell {}, the first page with room is {want:?}",
+        at.0,
+        at.1
+    );
+    Ok(())
+}
+
+/// The one item the sim placed as the unreported clip: a web clip whose dictionary is, key by
+/// key and byte by byte, `held`, the clip the sim's store held before the write. Returns its
+/// page and cell.
+fn the_clip_as_held(dev: &SimDevice, held: &Dictionary) -> Result<(usize, u8), String> {
+    let state = dev.state();
+    let found: Vec<(usize, &tidy_sim::Slot)> = state
+        .pages
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| p.slots.iter().map(move |s| (i, s)))
+        .filter(|(_, s)| s.icon.id == UNREPORTED_CLIP)
+        .collect();
+    let [(page, slot)] = found.as_slice() else {
+        return Err(format!("the clip's id is on {} cells", found.len()));
+    };
+    if !matches!(slot.icon.kind, tidy_sim::IconKind::WebClip) {
+        return Err(format!("the placed item is a {:?}", slot.icon.kind));
+    }
+    let same = |d: &Dictionary| {
+        tidy_core::RawDict::new(d.clone()).same_repr(&tidy_core::RawDict::new(held.clone()))
+    };
+    if !same(&slot.icon.raw) {
+        return Err(format!(
+            "the placed clip is {:?}, the phone held {held:?}",
+            slot.icon.raw
+        ));
+    }
+    match state.web_items.get(UNREPORTED_CLIP) {
+        Some(d) if same(d) => Ok((*page, slot.cell)),
+        other => Err(format!("the store holds {other:?} for the clip")),
+    }
+}
+
+/// Where the sim puts a 1x1 clip on `pages` (P25), derived here from its rule, not by calling
+/// it: the first page, in order, with a free cell at or after the cell of its last icon, and
+/// that cell. `stray_web_clips` appends the clip to a page with every icon held on its cell,
+/// and an appended icon flows after the last held cell (`tidy-sim` `place.rs`). `None` if no
+/// page has room.
+fn first_free_after_last(pages: &[tidy_sim::Page], grid: tidy_sim::Grid) -> Option<(usize, u8)> {
+    let (cols, rows) = (usize::from(grid.cols()), usize::from(grid.rows()));
+    pages.iter().enumerate().find_map(|(i, p)| {
+        let mut used = vec![false; cols * rows];
+        for s in &p.slots {
+            let f = s.icon.footprint();
+            let (col, row) = (usize::from(s.cell) % cols, usize::from(s.cell) / cols);
+            for y in row..row + usize::from(f.h) {
+                for x in col..col + usize::from(f.w) {
+                    used[y * cols + x] = true;
+                }
+            }
+        }
+        let last = p
+            .slots
+            .iter()
+            .map(|s| usize::from(s.cell))
+            .max()
+            .unwrap_or(0);
+        (last..cols * rows)
+            .find(|&c| !used[c])
+            .map(|c| (i, u8::try_from(c).expect("a grid has at most 256 cells")))
     })
 }
 
@@ -1496,8 +1604,9 @@ fn readback(
 /// refuses.
 ///
 /// "The target" includes the sim's own cell of every item, not only the order a read shows
-/// (P18). Where the sim keeps the cells the phone held (an unchanged page sent without pins on
-/// `ideal`, round-5 finding 2), the page must hold exactly those cells (see [`kept_cells`]).
+/// (P18). On a page the documented limit covers (an unchanged page sent without pins on a
+/// profile that keeps gaps, pinned or not; rounds 5 and 7, finding 1), the page must hold
+/// exactly the old page's cells (see [`kept_cells`]).
 ///
 /// The one exclusion is P25: the web clip the phone held unreported and put on a page after the
 /// write. The comparator must name the clip or not match; then the clip alone leaves the result
@@ -1610,5 +1719,102 @@ fn r6_f1_an_edited_page_is_checked_cell_by_cell() {
         let back = read(&mut dev);
         same_layout(&target, back.layout(), &dev, &before)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+/// Round 7, finding 1: the documented limit holds with no pin at all. The phone holds
+/// `[x.a@0, x.b@8]` with an empty pin map; the draft is the read, unchanged and unpinned. The
+/// page goes out without pins and its icons and order equal the old page, so `ideal` (gaps
+/// kept) keeps the old cells `[0, 8]` and the three iOS profiles compact it to `[0, 1]`. The
+/// oracle's [`kept_cells`] covers the page on `ideal` and checks the old cells exactly.
+#[test]
+fn r7_f1_an_unchanged_unpinned_page_keeps_its_gap_on_ideal_only() {
+    use tidy_sim::{App, Icon as SimIcon, SbState};
+    for (name, quirks) in Quirks::profiles() {
+        let mut state = SbState::empty();
+        for id in ["x.a", "x.b"] {
+            state.install(App::user(id, "Fake"));
+        }
+        let mut page = tidy_sim::fixture::gapped_page(
+            &mut state,
+            vec![SimIcon::app("x.a"), SimIcon::app("x.b")],
+            &[0, 8],
+        );
+        page.pins.clear();
+        state.pages = vec![page];
+        let mut dev = SimDevice::new(state, quirks);
+        let src = read(&mut dev);
+        let inv = inventory(&dev);
+        let target = src.layout().clone();
+        assert!(target.pages()[0].pins().is_empty(), "{name}");
+        let built = payload(&src, &inv, &target, WireFlags::default()).unwrap();
+        let before = dev.state().pages.clone();
+        let notes = send(&mut dev, &built);
+        assert!(!notes.iter().any(is_failure), "{name}: {notes:?}");
+        let cells: Vec<(&str, u8)> = dev.state().pages[0]
+            .slots
+            .iter()
+            .map(|s| (s.icon.id.as_str(), s.cell))
+            .collect();
+        let want: [(&str, u8); 2] = match name {
+            "ideal" => [("x.a", 0), ("x.b", 8)],
+            "ios26_6" | "ios27_0" | "ios27_2" => [("x.a", 0), ("x.b", 1)],
+            other => panic!("no expected cells for profile {other}"),
+        };
+        assert_eq!(cells, want, "{name}");
+        assert_eq!(
+            kept_cells(&target.pages()[0], &dev, &before).is_some(),
+            name == "ideal",
+            "{name}"
+        );
+        let back = read(&mut dev);
+        same_layout(&target, back.layout(), &dev, &before)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+/// Round 7, finding 4: the oracle matches cells by kind and id. The phone holds a folder with
+/// `x.child` at cell 0 and an app whose id is `folder:x.child` at cell 1; the draft is the
+/// read. A string key made both `folder:x.child`, so a sim that swapped their cells (and kept
+/// the slot order a read shows) passed. Keyed by kind, the swap fails.
+#[test]
+fn r7_f4_a_folder_and_an_app_named_like_it_keep_their_own_cells() {
+    use tidy_sim::{App, Icon as SimIcon, SbState, Slot};
+    const LOOKALIKE: &str = "folder:x.child";
+    for (name, quirks) in Quirks::profiles() {
+        let mut state = SbState::empty();
+        for id in ["x.child", LOOKALIKE] {
+            state.install(App::user(id, "Fake"));
+        }
+        let folder = tidy_sim::fixture::folder("F", vec![vec![SimIcon::app("x.child")]]);
+        let page =
+            tidy_sim::fixture::packed_page(&mut state, vec![folder, SimIcon::app(LOOKALIKE)]);
+        state.pages = vec![page];
+        let mut dev = SimDevice::new(state, quirks);
+        let src = read(&mut dev);
+        let inv = inventory(&dev);
+        let target = src.layout().clone();
+        let built = payload(&src, &inv, &target, WireFlags::default()).unwrap();
+        let before = dev.state().pages.clone();
+        let notes = send(&mut dev, &built);
+        assert!(!notes.iter().any(is_failure), "{name}: {notes:?}");
+        let back = read(&mut dev);
+        same_layout(&target, back.layout(), &dev, &before)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        // The swap, in the slot order a read shows: the folder first, at cell 1.
+        let mut swapped = dev.state().pages[0].clone();
+        let cells: Vec<u8> = swapped.slots.iter().map(|s| s.cell).collect();
+        assert_eq!(cells, [0, 1], "{name}");
+        swapped.slots = swapped
+            .slots
+            .into_iter()
+            .zip([1, 0])
+            .map(|(s, cell)| Slot { cell, ..s })
+            .collect();
+        assert!(
+            same_cells(&target.pages()[0], &swapped).is_err(),
+            "{name}: a folder and an app swapped cells and the oracle passed"
+        );
     }
 }
