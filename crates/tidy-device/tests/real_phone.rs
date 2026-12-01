@@ -549,10 +549,10 @@ impl<D: Device> Device for PrivateKeys<D> {
     async fn icon_png(
         &self,
         id: &tidy_core::BundleId,
-    ) -> Result<Option<bytes::Bytes>, tidy_core::DeviceError> {
+    ) -> Result<Option<tidy_core::PngBytes>, tidy_core::DeviceError> {
         self.inner.icon_png(id).await
     }
-    async fn wallpaper_png(&self) -> Result<Option<bytes::Bytes>, tidy_core::DeviceError> {
+    async fn wallpaper_png(&self) -> Result<Option<tidy_core::PngBytes>, tidy_core::DeviceError> {
         self.inner.wallpaper_png().await
     }
 }

@@ -63,6 +63,43 @@ pub struct DeviceInfo {
     pub transport: Transport,
 }
 
+/// The bytes of one PNG from the phone: an app icon or the wallpaper.
+///
+/// The image is the phone's own data (G17), so `Debug` shows only its length, such as
+/// `PngBytes(<1024 bytes>)`, and there is no `Display`. [`PngBytes::bytes`] gives the bytes, to
+/// draw them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PngBytes(Bytes);
+
+impl PngBytes {
+    pub fn new(bytes: impl Into<Bytes>) -> Self {
+        Self(bytes.into())
+    }
+
+    /// The image, to decode and draw. Never for a message.
+    pub fn bytes(&self) -> &Bytes {
+        &self.0
+    }
+
+    pub fn into_bytes(self) -> Bytes {
+        self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for PngBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PngBytes(<{} bytes>)", self.0.len())
+    }
+}
+
 /// The reply to the Installation Proxy `Lookup`, proven complete (G7).
 ///
 /// The only constructor, [`RawInventory::new`], takes the message that holds `LookupResult` and
@@ -281,11 +318,11 @@ pub trait Device: Send + Sync {
     fn icon_png(
         &self,
         id: &BundleId,
-    ) -> impl Future<Output = Result<Option<Bytes>, DeviceError>> + Send;
+    ) -> impl Future<Output = Result<Option<PngBytes>, DeviceError>> + Send;
 
     /// The Home Screen wallpaper PNG, with a short timeout (G18). Any error means: draw a neutral
     /// backdrop. Never substitute a preview image.
-    fn wallpaper_png(&self) -> impl Future<Output = Result<Option<Bytes>, DeviceError>> + Send;
+    fn wallpaper_png(&self) -> impl Future<Output = Result<Option<PngBytes>, DeviceError>> + Send;
 }
 
 #[cfg(test)]
@@ -364,6 +401,15 @@ mod tests {
                 .reveal()
                 .starts_with("com.example.secret on <name>'s")
         );
+    }
+
+    #[test]
+    fn a_png_prints_only_its_length() {
+        let png = PngBytes::new(&b"\x89PNG\r\n\x1a\nsecret"[..]);
+        for shown in [format!("{png:?}"), format!("{png:#?}")] {
+            assert_eq!(shown, "PngBytes(<14 bytes>)");
+        }
+        assert_eq!(&png.bytes()[8..], b"secret");
     }
 
     #[test]

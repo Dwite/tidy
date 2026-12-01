@@ -54,8 +54,8 @@ pub use compare::{
 };
 pub use decode::{DecodeError, DecodeNote, NoteKey, NoteSite, error_envelope, error_envelope_in};
 pub use device::{
-    BadUdid, Detail, Device, DeviceError, DeviceInfo, InventoryFault, Op, RawInventory, RawMetrics,
-    Transport, Udid,
+    BadUdid, Detail, Device, DeviceError, DeviceInfo, InventoryFault, Op, PngBytes, RawInventory,
+    RawMetrics, Transport, Udid,
 };
 pub use edit::{Container, ContainerKind, EditError, Place};
 pub use history::UNDO_DEPTH;
