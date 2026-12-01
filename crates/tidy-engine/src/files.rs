@@ -1,22 +1,29 @@
 //! The file stores, under one root:
 //!
-//! - `<root>/device-key`: 32 random bytes, made once per root. A phone's directory is named by
-//!   the first 32 hex digits of SHA-256 over a fixed label, this key and the UDID in lowercase.
-//!   So no path holds a UDID, one phone has one directory whatever case a transport reports,
-//!   and a name says nothing outside its root.
+//! - `<root>/device-key`: 32 random bytes and their SHA-256 check, made once, when the root holds
+//!   no phone directory yet. A phone's directory is named by the first 32 hex digits of SHA-256
+//!   over a fixed label, this key and the UDID in lowercase. So no path holds a UDID, one phone
+//!   has one directory whatever case a transport reports, and a name says nothing outside its
+//!   root. A root that holds a phone directory and no key, or a key that does not check, fails
+//!   closed ([`StoreError::MissingKey`], [`StoreError::BadKey`]): a new key would name every
+//!   phone anew, and hide its journals and its lock.
 //! - `<root>/<phone>/write.lock`: an OS advisory lock (`File::try_lock`). The OS drops it when
 //!   the process dies.
-//! - `<root>/<phone>/journal/<apply>.log`: `begin` creates it exclusively with the intent;
-//!   `append` cuts a torn last line off, appends, syncs and reads it back.
+//! - `<root>/<phone>/journal/<apply>.log`: `begin` writes the intent to a temp file, syncs it and
+//!   links it to the journal's name only if no journal has that name. So a published journal
+//!   always holds its whole intent. `append` cuts a torn last line off, appends, syncs and reads
+//!   it back.
 //! - `<root>/<phone>/pins.ledger`: a new temp file, synced, then renamed over the old one.
 //!
-//! Durability. On Unix a record is synced (`fsync`) before `begin` or `append` returns, and so is
-//! every directory that holds a name the call made: the parent of each new directory, the
-//! journal directory after a new journal, the phone's directory after the pin book's rename. On
-//! Windows a file's own data is flushed (`sync_all` is `FlushFileBuffers`), but no directory is:
-//! after a power loss a new journal, directory or pin book name may be missing even though the
-//! call returned. That is weaker than on Unix: an intent can be lost, and with it the block on new
-//! writes. tidy ships writes on macOS only, and Windows builds keep it compiling and tested.
+//! Durability. On Unix a record is synced (`fsync`) before `begin` or `append` returns. `begin`,
+//! the pin book's `save` and a new key also sync every directory from the one that holds the new
+//! name up to the root's parent, each time, not only when the call made the directory: a process
+//! that died after it made a directory and before it synced its parent left a name that is not
+//! durable yet, and the next call makes it so before an intent counts. On Windows a file's own
+//! data is flushed (`sync_all` is `FlushFileBuffers`), but no directory is: after a power loss a
+//! new journal, directory or pin book name may be missing even though the call returned. That is
+//! weaker than on Unix: an intent can be lost, and with it the block on new writes. tidy ships
+//! writes on macOS only, and Windows builds keep it compiling and tested.
 //!
 //! On Unix every directory is `0700` and every file `0600`: the pin book holds app ids. Other
 //! targets get the platform's defaults.
@@ -27,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
-use tidy_core::{PinBook, Record, Udid, append_point, decode_journal};
+use tidy_core::{PinBook, Record, Udid, append_point, begins_journal, decode_journal};
 
 use crate::store::{ApplyId, Journals, Locks, PinLedger, StoreError, WriteLock, confirm};
 
@@ -47,7 +54,7 @@ impl FileStore {
 
     /// The directory of `udid`: an opaque name, see the module docs.
     fn phone(&self, udid: &Udid) -> Result<PathBuf, StoreError> {
-        let key = device_key(&self.root)?;
+        let key = self.device_key()?;
         let mut h = Sha256::new();
         h.update(b"tidy-device-dir-1\0");
         h.update(key);
@@ -71,37 +78,119 @@ impl FileStore {
             .journal_dir(udid)?
             .join(format!("{}.log", apply.as_str())))
     }
+
+    /// The key of the root. A root with no phone directory gets one; see the module docs. Two
+    /// processes that make it at once agree: the key goes to a temp file first and is linked to
+    /// its name only if no key is there. A phone directory is only ever made after the key is
+    /// linked and synced, so a phone directory with no key means the key was lost.
+    fn device_key(&self) -> Result<[u8; 32], StoreError> {
+        let path = self.root.join("device-key");
+        if let Some(bytes) = read_capped(&path)? {
+            return key_of(&bytes);
+        }
+        if holds_phones(&self.root)? {
+            // Another process may have linked its key since the read.
+            return match read_capped(&path)? {
+                Some(bytes) => key_of(&bytes),
+                None => Err(StoreError::MissingKey),
+            };
+        }
+        private_dirs(&self.root)?;
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).map_err(|_| StoreError::Io(io::ErrorKind::Other))?;
+        let tmp = self.root.join(temp_name("device-key"));
+        let made = (|| {
+            let mut f = private_options().write(true).create_new(true).open(&tmp)?;
+            f.write_all(&key)?;
+            f.write_all(&key_check(&key))?;
+            f.sync_all()?;
+            match std::fs::hard_link(&tmp, &path) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+                _ => Ok(()),
+            }
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        made?;
+        #[cfg(unix)]
+        self.sync_up(&self.root)?;
+        // Another process may have linked its key first: the one on disk counts.
+        key_of(&read_capped(&path)?.ok_or(StoreError::MissingKey)?)
+    }
+
+    /// Sync `dir` and every directory above it up to the root's parent (Unix): every name on
+    /// the path to a new file is durable when this returns, whoever made it.
+    #[cfg(unix)]
+    fn sync_up(&self, dir: &Path) -> io::Result<()> {
+        debug_assert!(dir.starts_with(&self.root));
+        let mut at = dir;
+        loop {
+            sync_dir(at)?;
+            if at == self.root {
+                return sync_dir(non_empty_parent(at));
+            }
+            match at.parent() {
+                Some(p) => at = p,
+                None => return Ok(()),
+            }
+        }
+    }
 }
 
-/// The key of `root`, made on first use. Two processes that make it at once agree: the key goes
-/// to a temp file first and is linked to its name only if no key is there.
-fn device_key(root: &Path) -> Result<[u8; 32], StoreError> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = root.join("device-key");
-    if let Some(bytes) = read_capped(&path)? {
-        return bytes.try_into().map_err(|_| StoreError::BadKey);
+/// The label of the device key's check.
+const KEY_LABEL: &[u8] = b"tidy-device-key-1\0";
+
+/// SHA-256 over the label and `key`.
+fn key_check(key: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(KEY_LABEL);
+    h.update(key);
+    h.finalize().into()
+}
+
+/// The key of a `device-key` file: 32 bytes and their check, nothing else.
+fn key_of(bytes: &[u8]) -> Result<[u8; 32], StoreError> {
+    let (key, check) = bytes.split_at_checked(32).ok_or(StoreError::BadKey)?;
+    let key: [u8; 32] = key.try_into().map_err(|_| StoreError::BadKey)?;
+    if check == key_check(&key) {
+        Ok(key)
+    } else {
+        Err(StoreError::BadKey)
     }
-    private_dirs(root)?;
-    let mut key = [0u8; 32];
-    getrandom::fill(&mut key).map_err(|_| StoreError::Io(io::ErrorKind::Other))?;
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let tmp = root.join(format!(".device-key-{}-{n}.tmp", std::process::id()));
-    let made = (|| {
-        let mut f = private_options().write(true).create_new(true).open(&tmp)?;
-        f.write_all(&key)?;
-        f.sync_all()?;
-        match std::fs::hard_link(&tmp, &path) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
-            _ => Ok(()),
+}
+
+/// Whether `root` holds a phone directory: a name of 32 lowercase hex digits.
+fn holds_phones(root: &Path) -> Result<bool, StoreError> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let phone = name.to_str().is_some_and(|n| {
+            n.len() == 32 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if phone {
+            return Ok(true);
         }
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    made?;
-    #[cfg(unix)]
-    sync_dir(root)?;
-    // Another process may have linked its key first: the one on disk counts.
-    let bytes = read_capped(&path)?.ok_or(StoreError::BadKey)?;
-    bytes.try_into().map_err(|_| StoreError::BadKey)
+    }
+    Ok(false)
+}
+
+/// A temp file name no other call of any process uses at the same time. It starts with a dot
+/// and does not end in `.log`, so no listing takes it for a store file.
+fn temp_name(what: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!(".{what}-{}-{n}.tmp", std::process::id())
+}
+
+/// The parent of `p`, `.` for a relative path with one part.
+#[cfg(unix)]
+fn non_empty_parent(p: &Path) -> &Path {
+    p.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 #[cfg(unix)]
@@ -152,11 +241,7 @@ fn private_dirs(dir: &Path) -> io::Result<()> {
             _ => {}
         }
         #[cfg(unix)]
-        sync_dir(
-            d.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?;
+        sync_dir(non_empty_parent(d))?;
     }
     Ok(())
 }
@@ -165,6 +250,8 @@ fn private_dirs(dir: &Path) -> io::Result<()> {
 /// for Windows.
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
     File::open(dir)?.sync_all()
 }
 
@@ -210,26 +297,26 @@ impl Locks for FileStore {
 
 impl Journals for FileStore {
     fn begin(&self, udid: &Udid, apply: &ApplyId, record: &Record) -> Result<(), StoreError> {
-        append_point(&[], record)?;
+        begins_journal(record)?;
         let dir = self.journal_dir(udid)?;
         private_dirs(&dir)?;
         let path = dir.join(format!("{}.log", apply.as_str()));
-        let mut f = match private_options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(f) => f,
+        // The whole intent first, under a temp name; the journal's name only once it is synced.
+        let tmp = dir.join(temp_name(apply.as_str()));
+        let written = (|| {
+            let mut f = private_options().write(true).create_new(true).open(&tmp)?;
+            f.write_all(record.encode().as_bytes())?;
+            f.sync_all()
+        })();
+        let linked = written.and_then(|()| std::fs::hard_link(&tmp, &path));
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(StoreError::Exists),
-            Err(e) => return Err(e.into()),
-        };
-        f.write_all(record.encode().as_bytes())?;
-        f.sync_all()?;
+            r => r?,
+        }
         #[cfg(unix)]
-        sync_dir(&dir)?;
-        f.seek(SeekFrom::Start(0))?;
-        confirm(&read_all(&mut f)?, record)
+        self.sync_up(&dir)?;
+        confirm(&read_capped(&path)?.unwrap_or_default(), record)
     }
 
     fn append(&self, udid: &Udid, apply: &ApplyId, record: &Record) -> Result<(), StoreError> {
@@ -304,7 +391,64 @@ impl PinLedger for FileStore {
         }
         written?;
         #[cfg(unix)]
-        sync_dir(&dir)?;
+        self.sync_up(&dir)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    thread_local! {
+        /// Every directory `sync_dir` synced on this thread.
+        pub(super) static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn intent() -> Record {
+        let d = |n: u8| tidy_core::ContentDigest::from_hex(&format!("{n:02x}").repeat(32));
+        Record::Intent {
+            kind: tidy_core::WriteKind::Apply,
+            backup: tidy_core::BackupId::parse("b").unwrap(),
+            payload: [3; 32],
+            before: d(1).unwrap(),
+            target: d(2).unwrap(),
+            grid: tidy_core::GridDigest::from_hex(&"05".repeat(32)).unwrap(),
+            pins_only: false,
+        }
+    }
+
+    /// Review round 2 (PR 14), finding 6: a parent was synced only by the call that made its
+    /// child, so a process that died between the two left a name the next one took as durable.
+    /// Every `begin` syncs the whole chain up to the root's parent, on every call.
+    #[test]
+    fn every_begin_syncs_the_directory_chain() {
+        let base = std::env::temp_dir().join(format!("tidy-engine-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("store");
+        let udid = Udid::parse("0000000a-000000000000000b").unwrap();
+        FileStore::new(&root)
+            .begin(&udid, &ApplyId::parse("a1").unwrap(), &intent())
+            .unwrap();
+        // Another process: every directory is there, and it made none of them.
+        let f = FileStore::new(&root);
+        let journal = f.journal_dir(&udid).unwrap();
+        SYNCED.with(|s| s.borrow_mut().clear());
+        f.begin(&udid, &ApplyId::parse("a2").unwrap(), &intent())
+            .unwrap();
+        let synced = SYNCED.with(|s| s.borrow().clone());
+        let phone = journal.parent().unwrap().to_path_buf();
+        for dir in [&journal, &phone, &root, &base] {
+            assert!(synced.contains(dir), "{} not synced", dir.display());
+        }
+        SYNCED.with(|s| s.borrow_mut().clear());
+        f.save(&PinBook::new(udid.clone())).unwrap();
+        let synced = SYNCED.with(|s| s.borrow().clone());
+        for dir in [&phone, &root, &base] {
+            assert!(synced.contains(dir), "save: {} not synced", dir.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -213,9 +213,20 @@ impl std::fmt::Debug for ContentDigest {
 
 /// [`ContentDigest`] of any value.
 pub(crate) fn content_digest(v: &Value) -> ContentDigest {
-    let mut h = ShaSink(<sha2::Sha256 as sha2::Digest>::new());
+    let mut h = ShaSink::new(false);
     h.walk(vec![Work::Val(v)]);
-    ContentDigest(sha2::Digest::finalize(h.0).into())
+    ContentDigest(sha2::Digest::finalize(h.sha).into())
+}
+
+/// SHA-256 of a dictionary under [`RawDict::same_repr`]: key order counts at every depth, and
+/// so does the volatile field. Two dictionaries that are `==` have one value; two that are not
+/// have two (barring a SHA-256 collision). The grid digest hashes its metrics reply with this.
+pub(crate) fn repr_digest(d: &RawDict) -> [u8; 32] {
+    let mut h = ShaSink::new(true);
+    let mut work = Vec::new();
+    h.open_dict(&d.0, &mut work);
+    h.walk(work);
+    sha2::Digest::finalize(h.sha).into()
 }
 
 /// One protocol message: lockdown, usbmuxd or Installation Proxy. Binary or XML.
@@ -1170,12 +1181,29 @@ impl Sink for Fnv128 {
     }
 }
 
-/// SHA-256 over the same canonical encoding: [`ContentDigest`].
-struct ShaSink(sha2::Sha256);
+/// SHA-256 over the same canonical encoding: [`ContentDigest`], or with `ordered`
+/// [`repr_digest`].
+struct ShaSink {
+    sha: sha2::Sha256,
+    ordered: bool,
+}
+
+impl ShaSink {
+    fn new(ordered: bool) -> Self {
+        Self {
+            sha: <sha2::Sha256 as sha2::Digest>::new(),
+            ordered,
+        }
+    }
+}
 
 impl Sink for ShaSink {
     fn bytes(&mut self, b: &[u8]) {
-        sha2::Digest::update(&mut self.0, b);
+        sha2::Digest::update(&mut self.sha, b);
+    }
+
+    fn ordered(&self) -> bool {
+        self.ordered
     }
 }
 
@@ -1189,6 +1217,11 @@ enum Work<'a> {
 /// same bytes here.
 trait Sink {
     fn bytes(&mut self, b: &[u8]);
+
+    /// Keep each dictionary's key order and its volatile field, as [`RawDict::same_repr`] does.
+    fn ordered(&self) -> bool {
+        false
+    }
 
     fn tagged(&mut self, tag: u8, payload: &[u8]) {
         self.bytes(&[tag]);
@@ -1226,9 +1259,16 @@ trait Sink {
     }
 
     fn open_dict<'a>(&mut self, d: &'a Dictionary, work: &mut Vec<Work<'a>>) {
-        let mut entries: Vec<(&'a String, &'a Value)> = visible(d).collect();
+        let ordered = self.ordered();
+        let mut entries: Vec<(&'a String, &'a Value)> = if ordered {
+            entries(d, Volatile::Counted).collect()
+        } else {
+            visible(d).collect()
+        };
         self.tagged(b'D', &(entries.len() as u64).to_be_bytes());
-        entries.sort_by(|a, b| a.0.cmp(b.0));
+        if !ordered {
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+        }
         for (k, v) in entries.into_iter().rev() {
             work.push(Work::Val(v));
             work.push(Work::Key(k));

@@ -77,12 +77,12 @@ pub use item::{
     WidgetBody, WidgetSize,
 };
 pub use journal::{
-    BackupId, BadBackupId, Ended, JournalError, Observed, Pending, Record, WriteKind, append_point,
-    decode_journal, pending, reconcile,
+    BackupId, BadBackupId, Ended, JournalError, Observed, Pending, PhoneRead, Record, WriteKind,
+    append_point, begins_journal, decode_journal, pending, reconcile,
 };
 pub use layout::{
-    DEVICE_MAX_PAGES, Grid, GridSource, Layout, LayoutError, MAX_PLACES, Page, PageLock, Pins,
-    ReadOnly,
+    DEVICE_MAX_PAGES, Grid, GridDigest, GridSource, Layout, LayoutError, MAX_PLACES, Page,
+    PageLock, Pins, ReadOnly,
 };
 pub use looks::Looks;
 pub use metrics::{METRICS_KEYS, MetricsError};

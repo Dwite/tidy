@@ -430,6 +430,8 @@ Rules:
 ## 7. Apply state machine
 
 > **Decision 2026-12-01 (user, binding): no automatic rollback in v1.** The `RollingBack` state and the rollback rows of the table below are superseded. When a write leaves the phone in neither the state before nor the target, the apply ends in `Failed { kind: RecoveryRequired }`, the app shows the difference, and it offers a Restore. A Restore is a separate apply of the backup that a human approves. It runs the whole machine with its own fresh precheck (lock, identity, inventory, a new read), and it refuses when the phone changed since the human saw the difference. Nothing is sent automatically after a write, for any mismatch or pitfall hint: tidy cannot tell its own SpringBoard side effect from a user edit made during the write. Recovery after a crash judges by raw content: the journal keeps the content digest of the state before and of the exact target, `Verified` and `Restored` need the target's content exactly, and `NotApplied` needs the state before over a whole settle window. Grafts G10 and G11 in [core.md](core.md) state the rule.
+>
+> **Review round 2 (PR 14).** `NotApplied` needs a complete settle window in which every read is the state before, both after a send and in recovery: a mismatch anywhere in the window is `RecoveryRequired(Changed)`, a failed read anywhere leaves the journal open, and a recovery window shorter than `readbacks` keeps the apply pending. The journal intent (`tidy-journal-3`) also keeps the digest of the approved grid (`GridDigest`, equal exactly when the grids are `==`); recovery certifies nothing (`Verified`, `Restored`, `NotApplied`, `PinsUnknown`) from a read on another grid. Another phone after the send is `Failed(DeviceChanged)` with no end line: the first phone's intent stays open. A journal is published whole with its intent (temp file, sync, link), and a journal without a whole, valid intent is corrupt, never empty.
 
 Pure `step` in `tidy-core::apply`, async runner in `tidy-engine`. Same pattern as `rune::machine`: each state carries only what is valid in it, `step` returns effects instead of doing them.
 
@@ -478,21 +480,22 @@ Transitions (happy path first):
 | Sending | `Sent(Ok(r))` | Written | `Reopen` |
 | Sending | `Sent(Err)` | Written (unknown) | `Reopen`. A send error does not prove the write failed |
 | Written | `Reopened(Ok(u))`, `u == udid` | ReadingBack{1} | `ReadAfter(cfg.first_delay)` |
-| Written | `Reopened(Ok(other))` | Failed(DeviceChanged) | no rollback to an unknown phone (P23, P28) |
+| Written | `Reopened(Ok(other))` | Failed(DeviceChanged) | no send to an unknown phone (P23, P28); no end line, the first phone's intent stays open |
 | ReadingBack{n} | `ReadBack(Ok(l))` Match | Verified | `Journal`, `ReleaseLock` |
 | ReadingBack{n<N} | Unchanged / Mismatch / Err | ReadingBack{n+1} | `ReadAfter(cfg.interval)` (P24, default 6 x 3 s) |
-| ReadingBack{N} | last = Unchanged | NotApplied | |
-| ReadingBack{N} | last = Mismatch | Failed(RecoveryRequired(Changed)) | journal end, show the difference, offer a Restore. No send (decision 2026-12-01) |
-| ReadingBack{N} | last = Err | Failed(RecoveryRequired(Unreadable)) | no end line: the journal stays pending, recovery reads the phone |
+| ReadingBack{N} | any read of the window = Mismatch | Failed(RecoveryRequired(Changed)) | journal end, show the difference, offer a Restore. No send (decision 2026-12-01) |
+| ReadingBack{N} | else any read = Err | Failed(RecoveryRequired(Unreadable)) | no end line: the journal stays pending, recovery reads the phone |
+| ReadingBack{N} | else any read = Inconclusive | Failed(Inconclusive) | journal end (G9) |
+| ReadingBack{N} | every read of the window = Unchanged | NotApplied | journal end |
 | Restore (own apply, human-approved) | readback == backup | Restored{tolerated, unverified} | fresh lock, identity, inventory and read first; refused if the phone changed since the human saw it |
 
 Crash and retry (idempotency):
 
-- Journal: `devices/<udid>/journal/<apply-id>.log`, one appended, fsync'd record per transition. Write-to-temp + rename for backups.
+- Journal: `<root>/<phone>/journal/<apply-id>.log`, where `<phone>` is a keyed hash of the UDID (`<root>/device-key`, made only for a root with no phone directory; a missing or damaged key fails closed). The intent is written to a temp file, synced, and linked to the journal's name, so a published journal always starts with a whole intent; later records are appended and fsync'd. On Unix every `begin` syncs each directory up to the root's parent, on every call. Write-to-temp + rename for backups.
 - Lock: OS advisory lock (`fd-lock`) on `devices/<udid>/write.lock`, held for the whole run. The OS releases it when the process dies, so staleness is never a guess (P27).
 - On start, the engine scans for journals without a terminal record and reconciles by reading the phone, never by trusting the journal:
   - last record before `Sending`: nothing left the host. Mark `Aborted(Interrupted)`.
-  - `Sending` or later: read the phone over the readback window, by raw content (the journal keeps the content digests). Last read `== target` exactly: `Verified` (a Restore: `Restored`). Every read `== before`: `NotApplied`. A read fails: the journal stays pending. Else: show "interrupted write; phone matches neither". Offer Restore through the normal approval path. No silent automatic write after a crash.
+  - `Sending` or later: read the phone over the readback window, by raw content on the approved grid (the journal keeps the content digests and the grid digest). Last read `== target` exactly, on that grid: `Verified` (a Restore: `Restored`). Every read of a complete window `== before`, on that grid: `NotApplied`. A read fails, the window is short, or another phone answers: the journal stays pending. Else: show "interrupted write; phone matches neither". Offer Restore through the normal approval path. No silent automatic write after a crash.
 - Re-running an approved plan whose target is already on the phone ends in `AlreadyApplied` with no write.
 - Each `setIconState` uses a connection that is closed after the reply wait (P21, P22). Every read opens a new connection.
 

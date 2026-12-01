@@ -233,7 +233,8 @@ impl Session {
     /// The [`ContentDigest`] of the tree a write of the draft must leave on the phone: a reply
     /// with this digest is an exact [`Verdict::Match`] of [`Session::compare_readback`] with
     /// these `used` facts, no tolerance. The apply journal keeps it, so recovery after a crash
-    /// can tell the target from a phone that only shares its canonical form.
+    /// can tell the target from a phone that only shares its canonical form. It keeps the
+    /// draft's grid beside it ([`Grid::digest`]): a reply on another grid is no match.
     pub fn expected_content(&self, used: &WriteFacts) -> ContentDigest {
         content_digest(&target_tree(self.layout(), used))
     }
