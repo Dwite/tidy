@@ -7,7 +7,7 @@
 //!   before it allocates (G2).
 //! - Replies stay raw. A SpringBoard error reply is `DeviceError::DeviceSaid` (G4). An empty, partial or
 //!   failed inventory is an error (G7).
-//! - [`BackupStore`] keeps each raw state reply in a private file. Unix only: the store is not built for
+//! - `BackupStore` keeps each raw state reply in a private file. Unix only: the store is not built for
 //!   other targets, so nothing writes phone data there without private file modes.
 //!
 //! Nothing here changes the phone. The wire commands are the closed enum [`Command`], all reads. The
