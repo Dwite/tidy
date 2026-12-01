@@ -44,7 +44,7 @@ impl Udid {
         &self.0
     }
 
-    /// First and last 4 characters, for logs. A UDID shorter than [`Self::SHOWN_FROM`] shows nothing, since
+    /// First and last 4 characters, for logs. A UDID shorter than 16 characters shows nothing, since
     /// its ends would give away most or all of it.
     pub fn redacted(&self) -> String {
         if self.0.len() < Self::SHOWN_FROM {

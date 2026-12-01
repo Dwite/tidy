@@ -1,5 +1,8 @@
 //! Review round 5: no two inputs that differ in string content or date value parse to equal
 //! values. Replies are binary only; protocol messages may be XML, without CDATA or loose dates.
+//!
+//! The RNG seed is fixed, so every OS explores the same cases; set `PROPTEST_RNG_SEED` to explore
+//! others.
 
 mod common;
 
@@ -9,10 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use plist::Value;
 use proptest::prelude::*;
-use proptest::test_runner::FileFailurePersistence;
 use tidy_core::{RawError, RawMessage, RawReply};
 
 use common::dates::{date_round_trips, system_time_tick};
+use common::env::fixed_config;
 
 /// A binary plist whose root is one object: `marker` then `payload`.
 fn one_object(marker: u8, payload: &[u8]) -> Bytes {
@@ -116,11 +119,7 @@ fn date_of(v: &Value) -> SystemTime {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(fixed_config(512, 0x0072_a3e5))]
 
     /// Two strings written as binary read back as themselves, so as two values.
     #[test]
@@ -586,11 +585,7 @@ fn node() -> impl Strategy<Value = Node> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(fixed_config(512, 0x0072_a3e5))]
 
     /// Review round 6: every document of the accepted grammar reads as exactly the value it
     /// says. Written again by the `plist` XML writer, it reads as the same value.

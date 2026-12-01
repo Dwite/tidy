@@ -1,7 +1,7 @@
 //! The raw layer (O§2.2): the exact bytes of one reply, plus their bounded parse.
 //!
 //! [`RawReply::parse`] is the only way to make a reply. It accepts only a binary plist: a real
-//! phone sends SpringBoard replies as `bplist00`. The XML reader collapses distinct inputs to one
+//! phone sends SpringBoard replies as `bplist00`. The XML reader collapses distinct values to one
 //! value (it drops CDATA sections and reads a leap second as the second before it), so an XML
 //! reply could read equal to a target it is not. A binary date is accepted only in the one
 //! encoding `plist` writes for it, so two different dates never parse to one value. A 4-byte
@@ -856,8 +856,8 @@ impl RawDict {
         Self::new(out)
     }
 
-    /// Same representation: the write path would send the same plist for both. See
-    /// [`same_repr`]; every key counts.
+    /// Same representation: the write path would send the same plist for both. See the
+    /// crate-private `raw::same_repr`; every key counts.
     pub fn same_repr(&self, other: &Self) -> bool {
         same_repr_dict(&self.0, &other.0, Volatile::Counted)
     }

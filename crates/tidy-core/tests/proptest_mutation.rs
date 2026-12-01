@@ -26,6 +26,7 @@
 
 mod common;
 
+use common::env::parse_env_number;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -34,7 +35,6 @@ use bytes::Bytes;
 use plist::{Dictionary, Value};
 use proptest::prelude::*;
 use proptest::sample::Index;
-use proptest::test_runner::{FileFailurePersistence, RngSeed};
 use tidy_core::{Grid, RawReply, ReadbackPolicy, Unproven, Verdict, WriteFacts};
 
 use common::judge::Judge;
@@ -1228,19 +1228,6 @@ fn shift_volatile(v: &Value, seed: u64) -> Value {
     walk(v, &mut seed)
 }
 
-/// The number in the environment variable `name`, else `default`. A value that is not a number
-/// panics: a mistyped seed must not run the fixed cases while it claims to explore others.
-fn env_number(name: &str, default: u64) -> u64 {
-    parse_env_number(name, std::env::var(name).ok().as_deref(), default)
-}
-
-fn parse_env_number(name: &str, value: Option<&str>, default: u64) -> u64 {
-    value.map_or(default, |v| {
-        v.parse()
-            .unwrap_or_else(|_| panic!("{name}={v:?} is not a number"))
-    })
-}
-
 /// Review round 6: an unparsable `PROPTEST_RNG_SEED` fell back to the fixed seed silently.
 #[test]
 #[should_panic(expected = "PROPTEST_RNG_SEED=\"0xbad\" is not a number")]
@@ -1255,13 +1242,7 @@ fn a_seed_parses_or_defaults() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: env_number("PROPTEST_CASES", 2048).try_into().expect("PROPTEST_CASES fits a u32"),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
-        // The default ChaCha RNG with a fixed seed: Windows and macOS explore the same cases.
-        rng_seed: RngSeed::Fixed(env_number("PROPTEST_RNG_SEED", 0x7d1d_5eed)),
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(common::env::fixed_config(2048, 0x7d1d_5eed))]
 
     /// The target read back is an exact `Match`, and so is any read that differs from it in
     /// volatile fields alone.

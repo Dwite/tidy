@@ -11,7 +11,6 @@ mod common;
 use std::sync::Arc;
 
 use proptest::prelude::*;
-use proptest::test_runner::{FileFailurePersistence, RngSeed};
 use tidy_core::{
     Container, DecodeError, Grid, Looks, Place, RawReply, ReadbackPolicy, Session, TargetHeld,
     WriteFacts,
@@ -114,22 +113,7 @@ fn swap(s: &mut Session) -> bool {
 }
 
 fn config() -> ProptestConfig {
-    let env = |name: &str, default: u64| {
-        std::env::var(name).ok().map_or(default, |v| {
-            v.parse()
-                .unwrap_or_else(|_| panic!("{name}={v:?} is not a number"))
-        })
-    };
-    ProptestConfig {
-        cases: env("PROPTEST_CASES", 256)
-            .try_into()
-            .expect("PROPTEST_CASES fits a u32"),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
-            "proptest-regressions",
-        ))),
-        rng_seed: RngSeed::Fixed(env("PROPTEST_RNG_SEED", 0x0070_0f5e)),
-        ..ProptestConfig::default()
-    }
+    common::env::fixed_config(256, 0x0070_0f5e)
 }
 
 proptest! {

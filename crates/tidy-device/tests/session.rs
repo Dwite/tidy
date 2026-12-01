@@ -59,7 +59,7 @@ async fn icon_state_reply_is_kept_byte_for_byte() {
 
 #[tokio::test]
 async fn an_xml_springboard_reply_is_refused() {
-    // A phone sends SpringBoard replies as binary plists. The XML reader reads distinct inputs as
+    // A phone sends SpringBoard replies as binary plists. The XML reader reads distinct values as
     // one value (CDATA, leap seconds), so XML is never a reply.
     let reply = xml(&Value::Array(vec![]));
     let s = session(Scripted::serving(&reply));

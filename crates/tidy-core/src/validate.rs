@@ -12,7 +12,7 @@
 //! pages that changed.
 //!
 //! Messages never carry raw app names or ids (G17). [`Violation`] prints ids through
-//! [`shown`](crate::untrusted::shown), and its `Debug` is its `Display`.
+//! [`shown`], and its `Debug` is its `Display`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
