@@ -10,6 +10,12 @@
 //! type goes in [`Shown::add`] or [`Shown::add_display`], one line each, and its name in
 //! [`COVERED`]: the table must hold exactly the named entries, so a lost entry fails the test.
 //!
+//! The type registry (`common/registry.rs`) reads core's sources: every public type must be the
+//! outermost type of a row here, or be in [`SAFE`] with the reason it cannot print text of the
+//! phone. A type with `Display` needs a `{}` row. Each private type ([`PRIVATE`]) has rows of its
+//! own, and every optional private field of a public type ([`registry::Api::optional_private`])
+//! must be filled in the fixture: the test checks each is `Some` before it formats anything.
+//!
 //! A UDID is hex, so it cannot hold the mark. The values that hold one (a [`Udid`], a
 //! [`DeviceInfo`], a write's [`Source`]) are checked for the UDID and for every 4 characters of
 //! it but `0000`. A non-canonical binary date is checked for its bits, in hex and in decimal.
@@ -17,6 +23,8 @@
 //! The reveal paths (`describe`, `reveal`) must still give the text: the last checks prove the
 //! canaries reach the values the oracle looks at.
 
+#[path = "common/registry.rs"]
+mod registry;
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
 
@@ -27,13 +35,14 @@ use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use plist::{Date, Dictionary, Value};
-use sim_kit::{Read, inventory, plan, uuids};
+use sim_kit::{Read, inventory, metrics_grid, plan, uuids};
 use tidy_core::{
-    CanonKey, ChangeSet, Container, DecodeError, Detail, DeviceError, DeviceInfo, DisplayId,
-    FolderName, Grid, HelperList, ItemId, Layout, Looks, Names, Place, RawError, RawInventory,
-    RawMessage, RawMetrics, RawReply, ReadbackPolicy, Rejection, Session, Source, Tile, Transport,
-    Udid, Verdict, Violation, WidgetBody, WidgetKey, WireFlags, WriteContext, WriteFacts,
-    build_payload, canon, decode_inventory, diff, error_envelope, fingerprint, replay,
+    CanonKey, ChangeSet, Container, DecodeError, DecodeNote, Detail, DeviceError, DeviceInfo,
+    DisplayId, DockTile, ElemKey, Folder, FolderName, Grid, HelperList, Icon, IconKind, ItemId,
+    Layout, Looks, Names, Place, PngBytes, RawError, RawInventory, RawMessage, RawMetrics,
+    RawReply, ReadbackPolicy, Rejection, Session, Source, Tile, Transport, Udid, Verdict,
+    Violation, WidgetBody, WidgetKey, WireFlags, WriteContext, WriteFacts, build_payload, canon,
+    decode_inventory, diff, error_envelope, fingerprint, replay,
 };
 use tidy_sim::{App, Quirks, SbState, SimDevice};
 
@@ -60,32 +69,53 @@ const NON_CANONICAL_SECS: f64 = 1e-12;
 
 /// Every entry of the table, by name. Each must be there, and nothing else.
 const COVERED: &[&str] = &[
+    "BundleId",
     "Canon",
+    "CanonKey",
     "Change",
     "ChangeSet",
     "Conflict",
+    "ConflictReason",
     "DecodeError",
     "DecodeError readback",
+    "DecodeNote",
     "DecodeNote list",
     "DecodeNote list legacy",
+    "Detail",
     "DeviceError DeviceSaid",
     "DeviceError Transport",
     "DeviceInfo",
+    "DisplayId",
     "DockTile",
     "EditError",
+    "ElemKey",
     "Fingerprint",
+    "Folder",
     "FolderName default",
+    "FolderPage",
+    "Grid",
+    "GridSource",
+    "HelperList",
     "Icon to the library",
+    "IconKind",
     "InstalledApp",
     "Inventory",
     "InventoryError",
+    "ItemId",
     "Layout",
     "Layout draft",
     "Layout legacy",
-    "Mismatch",
+    "Looks",
+    "Lost",
     "MetricsError",
+    "Mismatch",
     "Names",
+    "NoteKey",
+    "Opaque",
     "Page",
+    "PngBytes",
+    "PrivateText",
+    "RawDict",
     "RawError message XML mismatched",
     "RawError message XML tag",
     "RawError message XML unclosed",
@@ -99,10 +129,14 @@ const COVERED: &[&str] = &[
     "RawError reply non-canonical date",
     "RawError reply not UTF-8",
     "RawInventory",
+    "RawMessage",
     "RawMetrics",
     "RawReply",
     "RawReply legacy",
     "Rejection",
+    "ReplayRefused",
+    "Replayed",
+    "Session",
     "Source",
     "Tile",
     "Udid",
@@ -110,6 +144,8 @@ const COVERED: &[&str] = &[
     "Verdict",
     "Violation",
     "Warning",
+    "Widget",
+    "WidgetBody",
     "WidgetKey stack",
     "WirePayload",
     "WriteContext",
@@ -119,10 +155,105 @@ const COVERED: &[&str] = &[
     "replay refused",
 ];
 
-/// One formatted value: its table name, the format, the text, and the text it must not hold
-/// besides the mark and the schema keys.
+/// The private types: each has rows of its own, with `{}` when it has `Display`. The macro-made
+/// ones are checked against the sources; [`Detail`] and [`PngBytes`] are named here.
+const PRIVATE: &[&str] = &[
+    "BundleId",
+    "Detail",
+    "DisplayId",
+    "NoteKey",
+    "PngBytes",
+    "PrivateText",
+    "Udid",
+];
+
+/// Public types of core that no row formats, and why none can print text of the phone. A type
+/// that holds a private type counts on that type's own rows.
+const SAFE: &[(&str, &str)] = &[
+    ("AddedApps", "fixed words"),
+    ("AnonId", "a content hash and a count"),
+    ("AppType", "a fixed type name from tidy and a flag"),
+    ("BadPageUuid", "unit error, fixed text"),
+    ("BadUdid", "unit error, fixed text"),
+    ("Cell", "a cell number"),
+    ("Container", "a page or folder key and an index"),
+    ("ContainerKind", "fixed words"),
+    ("DatePrecision", "fixed words"),
+    ("DecodeLimits", "numbers"),
+    ("EmptyId", "unit error, fixed text"),
+    ("FolderKey", "a session counter"),
+    ("Footprints", "numbers"),
+    ("FrameError", "fixed text and numbers"),
+    (
+        "History",
+        "crate-private module, out of callers' reach; prints inside the Session row",
+    ),
+    ("IgnoredHidden", "fixed words"),
+    ("InventoryFault", "fixed text from tidy (&'static str)"),
+    ("InventoryStamp", "Debug prints a fixed word, not the hash"),
+    ("ItemKind", "fixed words"),
+    ("KeepRule", "fixed text"),
+    ("KeyKind", "fixed words"),
+    ("KeysExhausted", "a KeyKind"),
+    ("KindTag", "fixed words"),
+    (
+        "LayoutError",
+        "keys, counts, a PlaceError and ItemId (row ItemId)",
+    ),
+    (
+        "NonEmptyVec",
+        "generic: prints its elements, each with its own Debug",
+    ),
+    ("NoteSite", "fixed words and a page number"),
+    ("Op", "fixed words"),
+    ("PageKey", "a session counter"),
+    ("PageLock", "ItemId (row ItemId) or a fixed word"),
+    (
+        "PageUuid",
+        "a random UUID tidy makes for a page; no read gives one",
+    ),
+    ("Part", "fixed words and keys"),
+    ("PayloadError", "fixed text, counts and page keys"),
+    ("Pins", "ItemId (row ItemId) and cells"),
+    ("PitfallHint", "fixed words"),
+    ("Place", "a Container and an index"),
+    ("PlaceError", "counts, cells and ItemId (row ItemId)"),
+    ("PlistFormat", "fixed words"),
+    ("ReadOnly", "fixed words"),
+    ("ReadbackPolicy", "an AddedApps"),
+    (
+        "Revealed",
+        "the reveal path: its Display names ids for a person on purpose; no Debug",
+    ),
+    ("SelfCheckError", "fixed text, page keys and a KeepRule"),
+    ("Shape", "fixed words"),
+    (
+        "Shown",
+        "the reveal path's quoting: made from `reveal` text inside Revealed; no Debug of its own",
+    ),
+    ("Site", "fixed words and counts"),
+    ("StateForm", "fixed words"),
+    ("TargetHeld", "a SHA-256, counters and a Grid (row Grid)"),
+    (
+        "Tolerance",
+        "lists of DisplayId and BundleId (rows of their own) and counts",
+    ),
+    ("Transport", "fixed words"),
+    ("Unproven", "fixed words"),
+    ("Unverifiable", "fixed words"),
+    ("Validator", "no Debug and no Display"),
+    ("WebItemRemoval", "fixed words"),
+    ("WidgetSize", "fixed words"),
+    ("WireFlags", "fixed words and a flag"),
+    ("WriteFacts", "sets of BundleId (row BundleId)"),
+    ("WriteLimits", "numbers"),
+];
+
+/// One formatted value: its table name, its outermost type, the format, the text, and the text it
+/// must not hold besides the mark and the schema keys.
 struct Row {
     what: String,
+    ty: String,
     format: &'static str,
     text: String,
     secrets: Vec<String>,
@@ -134,35 +265,57 @@ struct Shown(Vec<Row>);
 
 impl Shown {
     /// `{:?}` and `{:#?}` of `v`.
-    fn add(&mut self, what: &str, v: &impl Debug) {
+    fn add<T: Debug + ?Sized>(&mut self, what: &str, v: &T) {
         self.add_hiding(what, v, &[]);
     }
 
     /// `{:?}`, `{:#?}` and `{}` of `v`.
-    fn add_display(&mut self, what: &str, v: &(impl Debug + Display)) {
+    fn add_display<T: Debug + Display + ?Sized>(&mut self, what: &str, v: &T) {
         self.add_display_hiding(what, v, &[]);
     }
 
     /// As [`Shown::add`], and no text holds any of `secrets`.
-    fn add_hiding(&mut self, what: &str, v: &impl Debug, secrets: &[String]) {
+    fn add_hiding<T: Debug + ?Sized>(&mut self, what: &str, v: &T, secrets: &[String]) {
+        let ty = std::any::type_name::<T>();
         for (format, text) in [("{:?}", format!("{v:?}")), ("{:#?}", format!("{v:#?}"))] {
-            self.push(what, format, text, secrets);
+            self.push(what, ty, format, text, secrets);
         }
     }
 
     /// As [`Shown::add_display`], and no text holds any of `secrets`.
-    fn add_display_hiding(&mut self, what: &str, v: &(impl Debug + Display), secrets: &[String]) {
+    fn add_display_hiding<T: Debug + Display + ?Sized>(
+        &mut self,
+        what: &str,
+        v: &T,
+        secrets: &[String],
+    ) {
         self.add_hiding(what, v, secrets);
-        self.push(what, "{}", format!("{v}"), secrets);
+        let ty = std::any::type_name::<T>();
+        self.push(what, ty, "{}", format!("{v}"), secrets);
     }
 
-    fn push(&mut self, what: &str, format: &'static str, text: String, secrets: &[String]) {
+    fn push(
+        &mut self,
+        what: &str,
+        ty: &str,
+        format: &'static str,
+        text: String,
+        secrets: &[String],
+    ) {
         self.0.push(Row {
             what: what.to_owned(),
+            ty: registry::outer(ty),
             format,
             text,
             secrets: secrets.to_vec(),
         });
+    }
+
+    /// Every public type of core is formatted here or named in [`SAFE`] (see the module docs).
+    fn assert_every_type_checked(&self, api: &registry::Api) {
+        let rows: Vec<(String, &'static str)> =
+            self.0.iter().map(|r| (r.ty.clone(), r.format)).collect();
+        registry::check(api, &rows, SAFE, PRIVATE);
     }
 
     fn assert_clean(&self) {
@@ -177,6 +330,7 @@ impl Shown {
             format,
             text,
             secrets,
+            ..
         } in &self.0
         {
             assert!(
@@ -457,6 +611,203 @@ fn stack_key(l: &Layout) -> WidgetKey {
         .expect("a stack")
 }
 
+/// Rows of an icon's parts: its id, kind and raw dictionary, and its bundle id.
+fn icon_parts(shown: &mut Shown, i: &Icon) {
+    shown.add("ItemId", i.id());
+    shown.add("IconKind", i.kind());
+    shown.add("RawDict", i.raw());
+    if let IconKind::App { bundle } = i.kind() {
+        assert!(bundle.reveal().contains(MARK));
+        shown.add_display("BundleId", bundle);
+    }
+}
+
+/// Rows of a folder's parts: the folder, its name, its pages and their icons.
+fn folder_parts(shown: &mut Shown, f: &Folder) {
+    shown.add("Folder", f);
+    if let FolderName::Custom(name) = f.name() {
+        assert!(name.reveal().contains(MARK));
+        shown.add_display("PrivateText", name);
+    }
+    for p in f.pages() {
+        shown.add("FolderPage", p);
+        for i in p.icons() {
+            icon_parts(shown, i);
+        }
+    }
+}
+
+/// Rows of the parts of one tile.
+fn tile_parts(shown: &mut Shown, t: &Tile) {
+    match t {
+        Tile::Icon(i) => icon_parts(shown, i),
+        Tile::Folder(f) => folder_parts(shown, f),
+        Tile::Widget(w) => {
+            shown.add("Widget", w);
+            shown.add("WidgetBody", w.body());
+            shown.add("RawDict", w.raw());
+            shown.add("ItemId", w.id());
+            assert!(w.display().reveal().contains(MARK));
+            shown.add_display("DisplayId", w.display());
+        }
+        Tile::Opaque(o) => {
+            shown.add("Opaque", o);
+            shown.add("RawDict", o.raw());
+        }
+    }
+}
+
+/// Rows of every key of a canonical form, at every depth, and of a stack's elements.
+fn canon_parts(shown: &mut Shown, keys: &[CanonKey]) {
+    for k in keys {
+        shown.add("CanonKey", k);
+        match k {
+            CanonKey::Folder { pages, .. } => pages.iter().for_each(|p| canon_parts(shown, p)),
+            CanonKey::Widget {
+                body: WidgetKey::Stack { elements, .. },
+                ..
+            } => elements.iter().for_each(|e| shown.add("ElemKey", e)),
+            _ => {}
+        }
+    }
+}
+
+/// Core's public types, read from its sources.
+fn core_api() -> registry::Api {
+    registry::scan(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        PRIVATE,
+    )
+}
+
+/// For each optional private field of a public type, by its registry name: whether the fixture
+/// fills it everywhere it can occur.
+struct Filled(Vec<(&'static str, bool)>);
+
+impl Filled {
+    /// The names are exactly the registry's, and every field is filled.
+    fn assert_all(&self) {
+        let names: BTreeSet<&str> = self.0.iter().map(|(n, _)| *n).collect();
+        let api = core_api();
+        let want: BTreeSet<&str> = api.optional_private.iter().map(String::as_str).collect();
+        assert_eq!(
+            names, want,
+            "the fixture must check exactly the optional private fields of core"
+        );
+        for (name, ok) in &self.0 {
+            assert!(
+                ok,
+                "the fixture leaves {name} empty, so its canary never reaches the oracle"
+            );
+        }
+    }
+}
+
+/// True when `v` is not empty and all true.
+fn every(v: impl IntoIterator<Item = bool>) -> bool {
+    let v: Vec<bool> = v.into_iter().collect();
+    !v.is_empty() && v.iter().all(|b| *b)
+}
+
+/// Which optional private fields `base` fills: every widget, stack, element and default-named
+/// folder of the read must have each one.
+fn filled(base: &Layout) -> Filled {
+    let keys: Vec<CanonKey> = canon(base).pages().iter().flatten().cloned().collect();
+    let widgets: Vec<(&Option<_>, &Option<_>, &WidgetKey)> = keys
+        .iter()
+        .filter_map(|k| match k {
+            CanonKey::Widget {
+                kind,
+                container,
+                body,
+                ..
+            } => Some((kind, container, body)),
+            _ => None,
+        })
+        .collect();
+    let elements: Vec<&ElemKey> = widgets
+        .iter()
+        .filter_map(|(_, _, b)| match b {
+            WidgetKey::Stack { elements, .. } => Some(elements),
+            WidgetKey::Single(_) => None,
+        })
+        .flatten()
+        .collect();
+    let tiles: Vec<&Tile> = base.pages().iter().flat_map(|p| p.tiles()).collect();
+    let bodies: Vec<&WidgetBody> = tiles
+        .iter()
+        .filter_map(|t| match t {
+            Tile::Widget(w) => Some(w.body()),
+            _ => None,
+        })
+        .collect();
+    let defaults: Vec<bool> = tiles
+        .iter()
+        .filter_map(|t| match t {
+            Tile::Folder(f) => match f.name() {
+                FolderName::Default {
+                    default_display_name,
+                } => Some(default_display_name.is_some()),
+                FolderName::Custom(_) => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let single = |f: fn(&WidgetBody) -> Option<bool>| every(bodies.iter().filter_map(|b| f(b)));
+    let elem = |f: fn(&ElemKey) -> bool| every(elements.iter().map(|e| f(e)));
+    Filled(vec![
+        (
+            "CanonKey::Widget.container",
+            every(widgets.iter().map(|w| w.1.is_some())),
+        ),
+        (
+            "CanonKey::Widget.kind",
+            every(widgets.iter().map(|w| w.0.is_some())),
+        ),
+        ("ElemKey.bundle", elem(|e| e.bundle.is_some())),
+        ("ElemKey.container", elem(|e| e.container.is_some())),
+        ("ElemKey.display", elem(|e| e.display.is_some())),
+        ("ElemKey.unique", elem(|e| e.unique.is_some())),
+        ("ElemKey.widget", elem(|e| e.widget.is_some())),
+        ("FolderName::Default.default_display_name", every(defaults)),
+        (
+            "WidgetBody::Single.selected",
+            single(|b| match b {
+                WidgetBody::Single { selected, .. } => Some(selected.is_some()),
+                WidgetBody::Stack { .. } => None,
+            }),
+        ),
+        (
+            "WidgetBody::Single.unique",
+            single(|b| match b {
+                WidgetBody::Single { unique, .. } => Some(unique.is_some()),
+                WidgetBody::Stack { .. } => None,
+            }),
+        ),
+        (
+            "WidgetBody::Stack.selected",
+            single(|b| match b {
+                WidgetBody::Stack { selected, .. } => Some(selected.is_some()),
+                WidgetBody::Single { .. } => None,
+            }),
+        ),
+        (
+            "WidgetKey::Single.0",
+            every(widgets.iter().filter_map(|w| match w.2 {
+                WidgetKey::Single(id) => Some(id.is_some()),
+                WidgetKey::Stack { .. } => None,
+            })),
+        ),
+        (
+            "WidgetKey::Stack.unique",
+            every(widgets.iter().filter_map(|w| match w.2 {
+                WidgetKey::Stack { unique, .. } => Some(unique.is_some()),
+                WidgetKey::Single(_) => None,
+            })),
+        ),
+    ])
+}
+
 /// The source read, its session, the draft the session made, and the phone's answers.
 struct World {
     grid: Arc<Grid>,
@@ -479,17 +830,26 @@ fn decode_and_edit(shown: &mut Shown) -> World {
     let (mut session, notes) = Session::read(&source, grid.clone(), &looks).expect("decodes");
     shown.add("DecodeNote list", &notes);
     let base = session.base().clone();
+    filled(&base).assert_all();
     shown.add("Layout", &base);
     for p in base.pages() {
-        shown.add("Page", p);
+        shown.add("Page", p.as_ref());
         for t in p.tiles() {
             shown.add("Tile", t);
+            tile_parts(shown, t);
         }
     }
     for t in base.dock() {
         shown.add("DockTile", t);
+        match t {
+            DockTile::Icon(i) => icon_parts(shown, i),
+            DockTile::Folder(f) => folder_parts(shown, f),
+        }
     }
     shown.add("Canon", &canon(&base));
+    for keys in canon(&base).pages() {
+        canon_parts(shown, keys);
+    }
     shown.add("FolderName default", &default_folder_name(&base));
     shown.add("WidgetKey stack", &stack_key(&base));
     shown.add_display("Fingerprint", &fingerprint(&canon(&base)));
@@ -500,6 +860,15 @@ fn decode_and_edit(shown: &mut Shown) -> World {
     shown.add("RawReply legacy", &legacy_reply);
     shown.add("Layout legacy", legacy.base());
     shown.add("DecodeNote list legacy", &legacy_notes);
+    let mut keys = 0;
+    for n in notes.iter().chain(&legacy_notes) {
+        shown.add("DecodeNote", n);
+        if let DecodeNote::UnknownTopLevelKey(k) = n {
+            keys += 1;
+            shown.add_display("NoteKey", k);
+        }
+    }
+    assert!(keys > 0, "the legacy reply has unknown top-level keys");
 
     let key = folder_key(&base);
     session.rename_folder(key, RENAMED).expect("renames");
@@ -508,6 +877,7 @@ fn decode_and_edit(shown: &mut Shown) -> World {
         .to_library(&id(APP_ONE))
         .expect("goes to the library");
     shown.add("Icon to the library", &gone);
+    shown.add("Session", &session);
     let draft = session.layout().clone();
     shown.add("Layout draft", &draft);
     let missing = session.move_item(
@@ -539,7 +909,15 @@ fn change_list(shown: &mut Shown, w: &World) -> (ChangeSet, Names) {
     let names = Names::for_layouts(&w.base, &w.draft).with_label(id(APP_TWO), LABEL);
     shown.add("Names", &names);
     shown.add("replay", &replay(&w.base, &w.draft, &w.base));
+    shown.add(
+        "Replayed",
+        &replay(&w.base, &w.draft, &w.base).expect("replays"),
+    );
     shown.add("replay refused", &replay(&w.base, &w.draft, &w.legacy));
+    shown.add_display(
+        "ReplayRefused",
+        &replay(&w.base, &w.draft, &w.legacy).expect_err("refused"),
+    );
     let edited = reply(&source_value(Form::PhoneEdited));
     let (fresh, _) = Session::read(&edited, w.grid.clone(), &Looks::new()).expect("decodes");
     let merged = replay(&w.base, &w.draft, fresh.base()).expect("merges");
@@ -550,6 +928,8 @@ fn change_list(shown: &mut Shown, w: &World) -> (ChangeSet, Names) {
     shown.add("replay conflicts", &merged);
     for c in &merged.conflicts {
         shown.add("Conflict", c);
+        shown.add("Lost", &c.lost);
+        shown.add("ConflictReason", &c.reason);
     }
     (changes, names)
 }
@@ -563,8 +943,14 @@ fn write_path(shown: &mut Shown, w: &World) -> Rejection {
             .expect("decodes")
             .0,
     };
-    let inv = inventory(&phone(None));
+    let sim = phone(None);
+    let inv = inventory(&sim);
     shown.add("Inventory", &inv);
+    let grid = metrics_grid(&sim);
+    shown.add("Grid", &grid);
+    shown.add("GridSource", &grid.source);
+    let helpers = HelperList::new(inv.iter().map(|a| a.bundle.clone()));
+    shown.add("HelperList", &helpers);
     for a in inv.iter() {
         shown.add("InstalledApp", a);
     }
@@ -647,10 +1033,14 @@ fn readback(shown: &mut Shown, w: &mut World) -> Verdict {
 fn error_paths(shown: &mut Shown, w: &mut World) -> DecodeError {
     let envelope = reply(&dict(&[("error", s("qzkSpringBoardSaid"))]));
     let said = Session::read(&envelope, w.grid.clone(), &Looks::new()).expect_err("an envelope");
-    assert!(matches!(&said, DecodeError::DeviceSaid(_)), "{said:?}");
+    let DecodeError::DeviceSaid(detail) = &said else {
+        panic!("{said:?}")
+    };
+    shown.add("Detail", detail);
     shown.add_display("DecodeError", &said);
     shown.add("error_envelope", &error_envelope(&envelope));
     w.looks.saw(&envelope);
+    shown.add("Looks", &w.looks);
     let on_readback = w
         .session
         .compare_readback(
@@ -704,6 +1094,10 @@ fn error_paths(shown: &mut Shown, w: &mut World) -> DecodeError {
         &refused,
         &date_secrets(),
     );
+    shown.add(
+        "PngBytes",
+        &PngBytes::new(&b"\x89PNG\r\n\x1a\nqzkPixelsOfAnIcon"[..]),
+    );
     let metrics = RawMetrics::new(reply(&dict(&[("qzkMetricKey", s("qzkMetricValue"))])));
     shown.add("RawMetrics", &metrics);
     shown.add_display(
@@ -715,6 +1109,7 @@ fn error_paths(shown: &mut Shown, w: &mut World) -> DecodeError {
         ("Error", s("qzkInstallationProxySaid")),
     ]));
     let complete = message(&dict(&[("Status", s("Complete"))]));
+    shown.add("RawMessage", &inv_error);
     let raw_inv = RawInventory::new(inv_error, &complete).expect("a complete reply");
     shown.add("RawInventory", &raw_inv);
     shown.add_display(
@@ -742,6 +1137,7 @@ fn no_debug_or_display_text_of_core_shows_text_of_the_phone() {
     let said = error_paths(&mut shown, &mut w);
 
     shown.assert_clean();
+    shown.assert_every_type_checked(&core_api());
 
     // The reveal paths still give the text, so the canaries reached what the oracle read.
     let text = changes.describe(&names);
