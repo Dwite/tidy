@@ -12,8 +12,8 @@
 //!   readback are judged by `Session::compare_readback`, which takes only the phone's last
 //!   answer. A reply that is not the last answer any more is read again, never planned from.
 //!   `Session::readback_after_apply` is called only with the `TargetHeld` of a `Match`, and a
-//!   `Match` counts only when it succeeds. When an apply ends without a match, the newest reply
-//!   goes to `Session::reread_keeping_edits`, and its conflicts join those of the look.
+//!   match at the end of a successful window counts only when it succeeds. If the window does
+//!   not verify, the newest reply goes to `Session::reread_keeping_edits`, and its conflicts join those of the look.
 //! - The grid of a write comes from `Device::read_grid`. A metrics failure refuses the write;
 //!   there is no default grid here.
 //! - The inventory fails closed (G7): a read or decode failure refuses the write.
@@ -44,10 +44,11 @@ use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, BackupId, Backups, Canon, Conflict, ContentDigest,
     DecodeError, Device, DeviceError, Effect, Ended, Event, FailKind, Grid, HelperList, Identity,
     Inventory, ItemId, Layout, Lock, Looked, Looks, Mark, Mismatch, Observed, Op, Outcome,
-    PageUuid, Pending, PhoneRead, PinBook, PinChange, PinMark, PinStatus, Plan, RawReply,
-    ReadbackPolicy, Record, Recovery, Seen, Sent, Session, Source, Storage, Udid, Verdict, Warning,
-    WireFlags, WirePayload, WriteContext, WriteFacts, WriteKind, build_payload, canon,
-    decode_inventory, error_envelope, fingerprint, pending, reconcile, step, validate,
+    PageUuid, PhoneRead, PinBook, PinChange, PinMark, PinStatus, Plan, RawReply, Readback,
+    ReadbackPolicy, Record, Recovery, Seen, Sent, Session, SettleWindow, Source, Storage, Udid,
+    Unverifiable, Verdict, Warning, WireFlags, WirePayload, Write, WriteContext, WriteFacts,
+    WriteKind, build_payload, canon, decode_inventory, error_envelope, fingerprint, judge, pending,
+    reconcile, step, validate,
 };
 
 use crate::port::{SendError, WriteDevice};
@@ -306,6 +307,7 @@ async fn drive<'r, D: WriteDevice, B: Backups>(
         inventory: None,
         target: None,
         target_content: None,
+        limits: Vec::new(),
         payload: None,
         facts: WriteFacts::default(),
         backup: None,
@@ -327,7 +329,7 @@ async fn drive<'r, D: WriteDevice, B: Backups>(
         if let Effect::Done(o) = effect {
             break o;
         }
-        event = run.perform(effect).await;
+        event = run.perform(effect, &state).await;
         effects += 1;
         if stop_after == Some(effects) {
             return Err(Stopped { effects });
@@ -395,6 +397,7 @@ struct Run<'a, 'r, D, B> {
     target: Option<Layout>,
     /// The content the write must leave: an exact match.
     target_content: Option<ContentDigest>,
+    limits: Vec<Unverifiable>,
     payload: Option<WirePayload>,
     facts: WriteFacts,
     backup: Option<BackupId>,
@@ -404,7 +407,7 @@ struct Run<'a, 'r, D, B> {
     /// the backup can send again.
     book_before: Option<PinBook>,
     /// The newest reply that was the phone's last answer when it was judged.
-    newest: Option<RawReply>,
+    newest: Option<(RawReply, Arc<Grid>)>,
     /// A readback matched and the session took it.
     matched: bool,
     conflicts: Vec<Conflict>,
@@ -413,17 +416,11 @@ struct Run<'a, 'r, D, B> {
     warnings: Vec<Warning>,
 }
 
-/// Every judgement of a reply, as the step sees it. A `Match` is only a match once
-/// `readback_after_apply` took it: see [`Run::judge`].
+/// Every judgment of a reply, as the step sees it.
 fn seen(v: &Verdict) -> Seen {
     match v {
-        Verdict::Match {
-            tolerated,
-            unverified,
-            ..
-        } => Seen::Match {
+        Verdict::Match { tolerated, .. } => Seen::Match {
             tolerated: tolerated.clone(),
-            unverified: unverified.clone(),
         },
         Verdict::Unchanged => Seen::Unchanged,
         Verdict::Inconclusive { reason, .. } => Seen::Inconclusive(*reason),
@@ -510,7 +507,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         bounded(self.dev.looks(), self.p.cfg.deadline, op, call).await
     }
 
-    async fn perform(&mut self, effect: Effect) -> Event {
+    async fn perform(&mut self, effect: Effect, state: &ApplyState) -> Event {
         match effect {
             Effect::TakeLock => Event::Lock(match self.stores.locks.try_lock(self.udid()) {
                 Ok(Some(l)) => {
@@ -539,7 +536,10 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             }
             Effect::ReadBack { after } => {
                 tokio::time::sleep(after).await;
-                Event::ReadBack(self.read_back().await)
+                let ApplyState::ReadingBack { w, seen } = state else {
+                    unreachable!("only the readback state asks for a readback");
+                };
+                Event::ReadBack(self.read_back(w, seen).await)
             }
             Effect::ReleaseLock => {
                 self.lock = None;
@@ -651,7 +651,6 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                 Err(DecodeError::NotTheLastLook) => continue,
                 Err(e) => return Err(AbortReason::Unreadable(e)),
             };
-            self.newest = Some(reply.clone());
             let Some(held) = verdict.held().filter(|_| book.settled(session.layout())) else {
                 return Ok(Some(reply));
             };
@@ -759,7 +758,9 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         self.payload = Some(p);
         self.target = Some(target);
         self.target_content = Some(target_content);
-        Ok(Plan { pins, kind })
+        let limits = session.target_limits();
+        self.limits.clone_from(&limits);
+        Ok(Plan { pins, kind, limits })
     }
 
     /// An earlier apply of this phone has a journal that is not closed, or cannot be read.
@@ -806,6 +807,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                     target,
                     grid: grid.digest(),
                     pins_only: self.pins_only,
+                    limits: self.limits.clone(),
                 };
                 self.stores.journals.begin(udid, id, &record)
             }
@@ -878,61 +880,66 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         }
     }
 
-    /// Read and judge against the target.
-    async fn read_back(&mut self) -> Seen {
+    /// Read and judge against the approved target. Keep the draft and its keys until the
+    /// whole window proves the write landed.
+    async fn read_back(&mut self, write: &Write, prior: &[Seen]) -> Seen {
+        let Ok(grid) = self.call(Op::Metrics, self.dev.read_grid()).await else {
+            return Seen::Unreadable;
+        };
         let Ok(reply) = self.call(Op::IconState, self.dev.read_icon_state()).await else {
             return Seen::Unreadable;
         };
-        let Some(grid) = self.grid.clone() else {
+        let Some(before) = &self.before else {
             return Seen::Unreadable;
         };
-        self.judge(&reply, grid)
-    }
-
-    /// Judge a reply against the target. A `Match` hands its proof straight to
-    /// `readback_after_apply`, while the reply is still the phone's last answer, and counts only
-    /// when the session takes it: a proof another answer voided is no match, so the readback is
-    /// unreadable and polling goes on. Only a reply the session judged (it was the phone's last
-    /// answer) becomes the newest: a superseded one is no evidence, and never the session's base.
-    fn judge(&mut self, reply: &RawReply, grid: Arc<Grid>) -> Seen {
-        let Some(before) = self.before.clone() else {
-            return Seen::Unreadable;
-        };
-        let policy = self.p.policy;
-        let facts = self.facts.clone();
         let Some(session) = self.job.session() else {
             return Seen::Unreadable;
         };
-        let verdict = session.compare_readback(reply, grid.clone(), &before, &facts, &policy);
-        if verdict.is_ok() {
-            self.newest = Some(reply.clone());
-        }
-        match verdict {
-            Ok(Verdict::Mismatch(m)) => {
-                self.difference = m;
-                Seen::Mismatch
-            }
-            Ok(v) => match v.held() {
-                Some(held) => {
-                    if session.readback_after_apply(reply, grid, held).is_ok() {
-                        self.matched = true;
-                        seen(&v)
-                    } else {
-                        Seen::Unreadable
-                    }
+        let grid = Arc::new(grid);
+        let Ok(verdict) =
+            session.compare_readback(&reply, grid.clone(), before, &self.facts, &self.p.policy)
+        else {
+            return Seen::Unreadable;
+        };
+
+        let observed = seen(&verdict);
+        let len = self.p.cfg.readbacks.max(1);
+        if prior.len() + 1 == usize::from(len)
+            && let Some(held) = verdict.held()
+        {
+            let mut reads = prior.to_vec();
+            reads.push(observed.clone());
+            let window = SettleWindow {
+                kind: write.kind,
+                len,
+                pins_only: false,
+                pins: PinStatus::Unknown,
+                limits: &write.limits,
+            };
+            let (outcome, _) = judge(&window, &reads);
+            if matches!(outcome, Outcome::Verified { .. } | Outcome::Restored { .. }) {
+                if session
+                    .readback_after_apply(&reply, grid.clone(), held)
+                    .is_err()
+                {
+                    return Seen::Unreadable;
                 }
-                None => seen(&v),
-            },
-            Err(_) => Seen::Unreadable,
+                self.matched = true;
+            }
         }
+        self.newest = Some((reply, grid));
+        if let Verdict::Mismatch(m) = verdict {
+            self.difference = m;
+        }
+        observed
     }
 
-    /// The report. The user's session, unless it took a matched read, takes the newest one and
-    /// keeps its edits; the conflicts of that and of the look are both kept.
+    /// The report. After a window that did not verify, the user's session takes the newest
+    /// fresh reply and keeps its edits. The report keeps conflicts from this and from the look.
     fn finish(mut self, outcome: Outcome, effects: usize) -> Report {
         if let Job::Apply { session, .. } = &mut self.job
             && !self.matched
-            && let (Some(reply), Some(grid)) = (&self.newest, &self.grid)
+            && let Some((reply, grid)) = &self.newest
             && let Ok((_, c)) = session.reread_keeping_edits(reply, grid.clone())
         {
             self.conflicts.extend(c);
@@ -941,11 +948,11 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         let restore = match (&self.job, &self.backup, &self.newest) {
             _ if !changed => None,
             // A Restore that went wrong offers the same backup again, against the phone now.
-            (Job::Restore { offer, .. }, _, Some(now)) => Some(RestoreOffer {
+            (Job::Restore { offer, .. }, _, Some((now, _))) => Some(RestoreOffer {
                 seen: now.content_digest(),
                 ..offer.clone()
             }),
-            (Job::Apply { .. }, Some(backup), Some(now)) => {
+            (Job::Apply { .. }, Some(backup), Some((now, _))) => {
                 self.before.as_ref().map(|before| RestoreOffer {
                     udid: self.p.udid.clone(),
                     backup: backup.clone(),
@@ -1040,10 +1047,10 @@ pub enum RecoverError {
 /// write: a phone in neither state is a [`FailKind::RecoveryRequired`] for a human, and an apply
 /// cut short is not sent again (G11).
 ///
-/// The phone is read over the readback window of `cfg` (on its clock): the target's content
-/// exactly closes `Verified` (a Restore: `Restored`); the state before at every read closes
-/// `NotApplied`; a read that fails keeps the journal open. Every device call has `cfg`'s
-/// deadline. A torn last journal line is cut off before the end line goes on.
+/// Recovery reads the whole window in `cfg`. A successful window has the state before followed
+/// by only the target's exact content, or only the target throughout. A window with only the
+/// state before closes as `NotApplied`. A failed read keeps the journal open. Every device call
+/// has `cfg`'s deadline. The store cuts a torn last line before it appends the journal end.
 pub async fn recover<D: Device, B: Backups>(
     dev: &D,
     stores: &Stores<'_, B>,
@@ -1065,7 +1072,7 @@ pub async fn recover<D: Device, B: Backups>(
         let Some(p) = pending(&records) else {
             continue;
         };
-        let seen = observe(dev, udid, &p, cfg).await;
+        let seen = observe(dev, udid, cfg).await;
         let (outcome, close) = reconcile(&p, &seen, cfg);
         let closed = close
             && stores
@@ -1077,13 +1084,16 @@ pub async fn recover<D: Device, B: Backups>(
                 Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)),
                 Observed::Phone(reads),
                 WriteKind::Apply,
-            ) if closed => reads.last().map(|now| RestoreOffer {
-                udid: udid.clone(),
-                backup: p.backup.clone(),
-                backup_content: p.before,
-                seen: now.content,
-                pins: None,
-            }),
+            ) if closed => match reads.last() {
+                Some(Readback::Read(now)) => Some(RestoreOffer {
+                    udid: udid.clone(),
+                    backup: p.backup,
+                    backup_content: p.before,
+                    seen: now.content,
+                    pins: None,
+                }),
+                _ => None,
+            },
             _ => None,
         };
         out.push(Recovered {
@@ -1096,17 +1106,16 @@ pub async fn recover<D: Device, B: Backups>(
     Ok(out)
 }
 
-/// The phone's content and grid over the settle window. Each read takes the grid first and the
-/// icon state last, so the icon state is the last look, and counts only while it still is. Stops
-/// early on any read that is not the state before: only `NotApplied` needs the whole window.
-async fn observe<D: Device>(dev: &D, udid: &Udid, p: &Pending, cfg: &ApplyConfig) -> Observed {
+/// The phone's content and grid over the whole settle window. A failed or superseded read
+/// counts as unreadable. The next read still runs.
+async fn observe<D: Device>(dev: &D, udid: &Udid, cfg: &ApplyConfig) -> Observed {
     let looks = dev.looks();
     match bounded(looks, cfg.deadline, Op::Identify, dev.identify()).await {
         Ok(u) if u.same_device(udid) && dev.info().udid.same_device(udid) => {}
         Ok(_) => return Observed::OtherDevice,
         Err(_) => return Observed::Unreadable,
     }
-    let mut reads = Vec::new();
+    let mut reads = Vec::with_capacity(usize::from(cfg.readbacks.max(1)));
     for i in 0..cfg.readbacks.max(1) {
         tokio::time::sleep(if i == 0 {
             cfg.first_delay
@@ -1114,25 +1123,24 @@ async fn observe<D: Device>(dev: &D, udid: &Udid, p: &Pending, cfg: &ApplyConfig
             cfg.interval
         })
         .await;
-        let Ok(grid) = bounded(looks, cfg.deadline, Op::Metrics, dev.read_grid()).await else {
-            return Observed::Unreadable;
-        };
-        // A reply the phone superseded before it is used is no evidence (another client saw a
-        // newer state): the journal stays open.
-        let reply = match bounded(looks, cfg.deadline, Op::IconState, dev.read_icon_state()).await {
-            Ok(r) if error_envelope(&r).is_none() && looks.look_of(&r).is_some() => r,
-            _ => return Observed::Unreadable,
-        };
-        let now = PhoneRead {
-            content: reply.content_digest(),
-            grid: grid.digest(),
-        };
-        reads.push(now);
-        let either = now.grid == p.grid
-            && (now.content == p.before || (p.pins_only && now.content == p.target));
-        if !either {
-            break;
-        }
+        reads.push(observe_read(dev, cfg).await);
     }
     Observed::Phone(reads)
+}
+
+/// Read the grid first so the icon state is the last look.
+async fn observe_read<D: Device>(dev: &D, cfg: &ApplyConfig) -> Readback {
+    let looks = dev.looks();
+    let Ok(grid) = bounded(looks, cfg.deadline, Op::Metrics, dev.read_grid()).await else {
+        return Readback::Unreadable;
+    };
+    match bounded(looks, cfg.deadline, Op::IconState, dev.read_icon_state()).await {
+        Ok(reply) if error_envelope(&reply).is_none() && looks.look_of(&reply).is_some() => {
+            Readback::Read(PhoneRead {
+                content: reply.content_digest(),
+                grid: grid.digest(),
+            })
+        }
+        _ => Readback::Unreadable,
+    }
 }

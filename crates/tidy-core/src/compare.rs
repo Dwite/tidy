@@ -386,7 +386,7 @@ pub(crate) fn compare(
     }
 }
 
-fn unverified(expect: &Layout) -> Vec<Unverifiable> {
+pub(crate) fn unverified(expect: &Layout) -> Vec<Unverifiable> {
     let mut out = Vec::new();
     if non_empty(expect).any(|p| !p.pins().is_empty()) {
         out.push(Unverifiable::Pins);

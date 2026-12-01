@@ -29,7 +29,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::change::{Conflict, ConflictReason, refused, replay};
-use crate::compare::{Mismatch, ReadbackPolicy, Site, TargetHeld, Verdict, WriteFacts, compare};
+use crate::compare::{
+    Mismatch, ReadbackPolicy, Site, TargetHeld, Unverifiable, Verdict, WriteFacts, compare,
+};
 use crate::decode::{DecodeError, DecodeNote, Prev, decode, error_envelope};
 use crate::edit::{EditError, Place};
 use crate::history::History;
@@ -237,6 +239,13 @@ impl Session {
     /// draft's grid beside it ([`Grid::digest`]): a reply on another grid is no match.
     pub fn expected_content(&self, used: &WriteFacts) -> ContentDigest {
         content_digest(&target_tree(self.layout(), used))
+    }
+
+    /// What no read can check about the draft as a write target (spec §8.4): the list a
+    /// [`Verdict::Match`] of it carries. A plan and its journal intent keep it, so a success
+    /// lists it whether the readback or crash recovery found it.
+    pub fn target_limits(&self) -> Vec<Unverifiable> {
+        crate::compare::unverified(self.layout())
     }
 
     /// Take the read that [`Session::compare_readback`] matched against the current draft.

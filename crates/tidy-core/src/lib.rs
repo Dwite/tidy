@@ -39,6 +39,7 @@ pub mod place;
 pub mod raw;
 mod selfcheck;
 mod session;
+pub mod settle;
 mod target;
 #[cfg(test)]
 mod testkit;
@@ -80,8 +81,8 @@ pub use item::{
     WidgetBody, WidgetSize,
 };
 pub use journal::{
-    BackupId, BadBackupId, Ended, JournalError, Observed, Pending, PhoneRead, Record, WriteKind,
-    append_point, begins_journal, decode_journal, pending, reconcile,
+    BackupId, BadBackupId, Ended, JournalError, Observed, Pending, PhoneRead, Readback, Record,
+    WriteKind, append_point, begins_journal, decode_journal, pending, reconcile,
 };
 pub use layout::{
     DEVICE_MAX_PAGES, Grid, GridDigest, GridSource, Layout, LayoutError, MAX_PLACES, Page,
@@ -96,6 +97,7 @@ pub use pins::{PagePins, PinBook, PinBookError};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{ContentDigest, DecodeLimits, RawDict, RawError, RawMessage, RawReply};
 pub use session::Session;
+pub use settle::{SettleWindow, judge};
 pub use text::PrivateText;
 pub use untrusted::{Shown, shown};
 pub use validate::{

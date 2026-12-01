@@ -40,7 +40,7 @@ use plist::{Date, Dictionary, Value};
 use sim_kit::{Read, inventory, metrics_grid, plan, uuids};
 use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, BackupId, Cell, Event, Identity, Lock, Looked, Observed,
-    Outcome, PhoneRead, PinBook, PinChange, Plan, Record, Seen, Sent, Storage, WriteKind,
+    Outcome, PhoneRead, PinBook, PinChange, Plan, Readback, Record, Seen, Sent, Storage, WriteKind,
     decode_journal, pending, reconcile, step,
 };
 use tidy_core::{
@@ -156,6 +156,7 @@ const COVERED: &[&str] = &[
     "RawMetrics",
     "RawReply",
     "RawReply legacy",
+    "Readback",
     "Record",
     "Rejection",
     "ReplayRefused",
@@ -212,11 +213,21 @@ const SAFE: &[(&str, &str)] = &[
     ("PinChange", "fixed words"),
     ("PinMark", "fixed words"),
     ("PinStatus", "fixed words"),
-    ("Plan", "a PinChange and a WriteKind: fixed words"),
+    (
+        "Plan",
+        "a PinChange, a WriteKind and Unverifiable values: fixed words",
+    ),
     ("Recovery", "fixed words"),
+    (
+        "SettleWindow",
+        "fixed words, a number, and a slice of Unverifiable: fixed words",
+    ),
     ("Lock", "fixed words"),
     ("Sent", "fixed words"),
-    ("Write", "a PinChange, a Sent and a WriteKind: fixed words"),
+    (
+        "Write",
+        "a PinChange, a Sent, a WriteKind and Unverifiable values: fixed words",
+    ),
     ("WriteKind", "fixed words"),
     ("AddedApps", "fixed words"),
     ("AnonId", "a content hash and a count"),
@@ -1257,6 +1268,7 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
     let plan = Plan {
         pins: PinChange::WithLayout,
         kind: WriteKind::Apply,
+        limits: vec![tidy_core::Unverifiable::HiddenPages],
     };
     let changed = run(
         ApplyState::Looking,
@@ -1278,7 +1290,7 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
             Event::ReadBack(Seen::Unchanged),
             Event::ReadBack(Seen::Unchanged),
             Event::ReadBack(Seen::Unchanged),
-            Event::Journaled(Ok(())),
+            // A failed read in the window: the journal stays open, no end line.
             Event::Released,
             Event::Start,
         ],
@@ -1300,6 +1312,7 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
         target,
         grid: w.grid.digest(),
         pins_only: false,
+        limits: vec![tidy_core::Unverifiable::HiddenPages],
     };
     shown.add("Record", &intent);
     let line = intent.encode();
@@ -1320,7 +1333,10 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
         grid: w.grid.digest(),
     };
     shown.add("PhoneRead", &read);
-    let seen = Observed::Phone(vec![read]);
+    let window = vec![Readback::Read(read); usize::from(cfg.readbacks)];
+    shown.add("Readback", &window[0]);
+    shown.add("Readback", &Readback::Unreadable);
+    let seen = Observed::Phone(window);
     shown.add("Observed", &seen);
     let (closed, _) = reconcile(&open, &seen, &cfg);
     assert!(matches!(closed, Outcome::Verified { .. }), "{closed:?}");

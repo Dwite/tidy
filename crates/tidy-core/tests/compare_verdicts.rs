@@ -1657,3 +1657,30 @@ fn widget_cells_that_cannot_be_established_are_never_a_match() {
     );
     assert_widgets_moved(&v, 0, &["widget.w1"]);
 }
+
+/// Review round 3 (PR 14), finding 4: a success lists what no read can check about the target.
+/// The plan and the journal intent take it from `Session::target_limits`, so it must be the
+/// list a live `Match` carries.
+#[test]
+fn the_target_limits_are_what_a_match_lists() {
+    let b = spec(vec![
+        vec![app("a1"), stack("s1", &["e1", "e2"], Some("e2"))],
+        vec![app("a2")],
+    ]);
+    let e = spec(vec![
+        vec![stack("s1", &["e1", "e2"], Some("e2"))],
+        vec![app("a2"), app("a1")],
+    ]);
+    for target in [&e, &before()] {
+        let mut j = Judge::new(&target.reply());
+        let limits = j.session.target_limits();
+        let (_, unverified) = matched(&j.judge(
+            &target.reply(),
+            &b.reply(),
+            &none(),
+            &ReadbackPolicy::default(),
+        ));
+        assert_eq!(limits, unverified);
+        assert!(limits.contains(&Unverifiable::HiddenPages));
+    }
+}

@@ -21,9 +21,11 @@
 //! - G13: [`Looked::already`] means the read equals the target and the pin book says the pins
 //!   are on the phone too. A pin-only change whose send was uncertain ends with
 //!   [`PinStatus::Unknown`].
-//! - `NotApplied` needs a complete settle window: every readback of it is
-//!   [`Seen::Unchanged`]. A mismatch anywhere in the window is [`Recovery::Changed`]; a read
-//!   that failed anywhere in it leaves the journal open.
+//! - The settle window is read whole, also after a match, and judged by [`judge`], the rule
+//!   crash recovery uses too. `Verified` needs the state before, then only the target;
+//!   `NotApplied` needs every read to be the state before. A mismatch anywhere is
+//!   [`Recovery::Changed`]. Only a window whose every read succeeded closes the journal: a read
+//!   that failed anywhere leaves it open, even after a mismatch.
 //! - A phone that cannot be read after the send, or another phone that answers after it, leaves
 //!   the journal open: no end line, so new writes to the first phone stay blocked until recovery
 //!   reads it.
@@ -41,13 +43,14 @@ use crate::inventory::InventoryError;
 use crate::journal::{Ended, WriteKind};
 use crate::layout::ReadOnly;
 use crate::payload::PayloadError;
+use crate::settle::{SettleWindow, judge};
 use crate::validate::Rejection;
 
 /// Readback timing, the I/O deadline and the drift switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApplyConfig {
-    /// Readbacks after a send, at least 1 (P24). Recovery reads as often, over the same window,
-    /// before it calls a phone in the state before `NotApplied`.
+    /// Readbacks after a send, at least 1 (P24): the settle window, read whole. Recovery reads
+    /// as often, over the same window, before it closes a journal.
     pub readbacks: u8,
     /// Wait before the first readback.
     pub first_delay: Duration,
@@ -88,9 +91,10 @@ pub enum Sent {
 /// A readback, as the session judged it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
+    /// The target, within the listed tolerances. What no read can check is a property of the
+    /// target, not of a read: it comes from [`Plan::limits`].
     Match {
         tolerated: Vec<Tolerance>,
-        unverified: Vec<Unverifiable>,
     },
     Unchanged,
     Inconclusive(Unproven),
@@ -132,11 +136,15 @@ pub struct Looked {
 }
 
 /// A write that is ready to go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub pins: PinChange,
     /// A draft, or a backup a human approved.
     pub kind: WriteKind,
+    /// What no read can check about the target
+    /// ([`Session::target_limits`](crate::Session::target_limits)). The journal intent keeps
+    /// them too, so a recovered success lists the same.
+    pub limits: Vec<Unverifiable>,
 }
 
 /// What the write does to pins, by the pin book.
@@ -319,11 +327,12 @@ pub enum Outcome {
 }
 
 /// The write that went out, as far as the readback needs it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Write {
     pub pins: PinChange,
     pub send: Sent,
     pub kind: WriteKind,
+    pub limits: Vec<Unverifiable>,
 }
 
 /// Where an apply is. Each state holds only what is valid in it.
@@ -341,8 +350,8 @@ pub enum ApplyState {
         w: Write,
         tries: u8,
     },
-    /// `seen` holds every readback so far, oldest first: none of them a match. The next
-    /// readback is number `seen.len() + 1`.
+    /// `seen` holds every readback so far, oldest first. The next readback is number
+    /// `seen.len() + 1`; the window is judged once it holds `readbacks` reads.
     ReadingBack {
         w: Write,
         seen: Vec<Seen>,
@@ -418,6 +427,7 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
                     pins: p.pins,
                     send,
                     kind: p.kind,
+                    limits: p.limits,
                 },
                 tries: 1,
             },
@@ -448,13 +458,8 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
             },
         ),
         (S::Reopening { .. }, E::Reopened(Identity::Failed(_))) => left_open(),
-        (
-            S::ReadingBack { w, .. },
-            E::ReadBack(Seen::Match {
-                tolerated,
-                unverified,
-            }),
-        ) => verified(w, tolerated, unverified),
+        // The whole window, also after a match: a write can show late, and a phone can change
+        // again after it showed.
         (S::ReadingBack { w, mut seen }, E::ReadBack(read)) => {
             seen.push(read);
             if seen.len() < usize::from(tries_max) {
@@ -465,7 +470,7 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
                     },
                 )
             } else {
-                settled(&seen)
+                settled(&w, &seen, tries_max)
             }
         }
         (S::SettlingPins(o), E::PinsSaved(Ok(()))) => close(o),
@@ -481,39 +486,9 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
     }
 }
 
-/// The settle window ended with no match. `seen` is every readback of it.
-fn settled(seen: &[Seen]) -> (ApplyState, Effect) {
-    let inconclusive = seen.iter().rev().find_map(|s| match s {
-        Seen::Inconclusive(why) => Some(*why),
-        _ => None,
-    });
-    if seen.contains(&Seen::Mismatch) {
-        // The phone was in neither state. No rollback (G10): the app shows the difference, a
-        // human decides.
-        close(Outcome::Failed(FailKind::RecoveryRequired(
-            Recovery::Changed,
-        )))
-    } else if !seen
-        .iter()
-        .all(|s| matches!(s, Seen::Unchanged | Seen::Inconclusive(_)))
-    {
-        // A read failed: the window is not complete evidence. Recovery reads again.
-        left_open()
-    } else if let Some(why) = inconclusive {
-        // G9: within a tolerance that the state before meets too, or a widget moved.
-        close(Outcome::Failed(FailKind::Inconclusive(why)))
-    } else {
-        // Every read of the window is the state before.
-        close(Outcome::NotApplied)
-    }
-}
-
-/// A readback matched the target.
-fn verified(
-    w: Write,
-    tolerated: Vec<Tolerance>,
-    unverified: Vec<Unverifiable>,
-) -> (ApplyState, Effect) {
+/// The settle window is complete: `seen` is every readback of it. [`judge`] decides, as in
+/// recovery. Live, the send's result decides the pins of a success instead of `pins_only`.
+fn settled(w: &Write, seen: &[Seen], len: u8) -> (ApplyState, Effect) {
     // G13: the readback of a pin-only change proves nothing about pins; only a clean send does.
     let known = w.pins != PinChange::Only || w.send == Sent::Flushed;
     let pins = match w.pins {
@@ -521,24 +496,27 @@ fn verified(
         _ if known => PinStatus::Sent,
         _ => PinStatus::Unknown,
     };
-    let mark = if known {
-        PinMark::Known
-    } else {
-        PinMark::Unknown
+    let window = SettleWindow {
+        kind: w.kind,
+        len,
+        pins_only: false,
+        pins,
+        limits: &w.limits,
     };
-    let outcome = match w.kind {
-        WriteKind::Apply => Outcome::Verified {
-            tolerated,
-            unverified,
-            pins,
-        },
-        WriteKind::Restore => Outcome::Restored {
-            tolerated,
-            unverified,
-            pins,
-        },
-    };
-    (ApplyState::SettlingPins(outcome), Effect::MarkPins(mark))
+    match judge(&window, seen) {
+        // The write landed: the pin book hears what it sent, then the journal closes.
+        (o @ (Outcome::Verified { .. } | Outcome::Restored { .. }), _) => {
+            let mark = if known {
+                PinMark::Known
+            } else {
+                PinMark::Unknown
+            };
+            (ApplyState::SettlingPins(o), Effect::MarkPins(mark))
+        }
+        (o, true) => close(o),
+        // A read failed: the window is no complete evidence. Recovery reads again.
+        (o, false) => release(o),
+    }
 }
 
 /// The pin book could not take what a verified write sent: its pins are unknown.

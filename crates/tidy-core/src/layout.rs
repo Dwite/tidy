@@ -228,7 +228,7 @@ impl Grid {
 /// The apply journal keeps the digest of the grid the draft was laid out on. A readback on any
 /// other grid is a mismatch ([`Session::compare_readback`](crate::Session::compare_readback)),
 /// so recovery after a crash needs this grid too before it says a write landed or did not.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GridDigest(pub(crate) [u8; 32]);
 
 impl GridDigest {

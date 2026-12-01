@@ -215,7 +215,10 @@ async fn readbacks_wait_on_the_virtual_clock_until_the_write_shows() {
     let r = Bench::new().run(&p, &mut s).await;
     assert!(verified(&r.outcome), "{:?}", r.outcome);
     let c = ApplyConfig::default();
-    assert_eq!(start.elapsed(), c.first_delay + c.interval * 2);
+    assert_eq!(
+        start.elapsed(),
+        c.first_delay + c.interval * u32::from(c.readbacks - 1)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1345,10 +1348,8 @@ async fn review2_recovery_never_closes_on_a_superseded_read() {
         Box::new(|d: &mut SimDevice| rename_first_folder(d, "Seen elsewhere")),
     ));
     let rec = b.recover(&p).await;
-    assert_eq!(
-        rec[0].outcome,
-        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable))
-    );
+    // The later reads see the rename. The first, superseded read still blocks closing.
+    assert_eq!(rec[0].outcome, CHANGED);
     assert!(!rec[0].closed, "the journal stays open");
     assert_eq!(p.sends(), 1);
 }

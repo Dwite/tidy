@@ -36,6 +36,7 @@ fn intent() -> Record {
         target: ContentDigest::from_hex(&"02".repeat(32)).unwrap(),
         grid: GridDigest::from_hex(&"05".repeat(32)).unwrap(),
         pins_only: false,
+        limits: vec![tidy_core::Unverifiable::HiddenPages],
     }
 }
 
@@ -258,7 +259,7 @@ fn a_corrupt_or_foreign_pin_book_is_refused() {
     let text = PinBook::new(udid()).encode();
     f.save(&PinBook::new(udid())).unwrap();
     let path = phone_dir(&d.0).join("pins.ledger");
-    let corrupt = text.replace("tidy-pins-1", "tidy-pins-2");
+    let corrupt = text.replace("tidy-pins-2", "tidy-pins-3");
     std::fs::write(&path, &corrupt).unwrap();
     m.set_pins_text(&udid(), &corrupt);
     for p in [&f as &dyn PinLedger, &m] {
