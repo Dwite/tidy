@@ -18,14 +18,16 @@
 //! id on the phone. [`validate`](crate::validate()) runs the same [`Keep`] rules on each item,
 //! so a refusal names the item where it can.
 //!
-//! A pin the phone holds and the draft drops is outside the contract (PR 11 round 5, finding
-//! 2). Tidy cannot read pins (P18), so a draft carries only the pins it adds, and a write
-//! carries only the draft's. When the phone held an item pinned and the draft sends its page
-//! without pins, the sim's `ideal` profile keeps the pin the payload no longer carries (the
-//! item stays on its old cell), and the three iOS profiles drop it and close the gap. Rule 1
-//! compares the payload with the draft, and the readback shows the order only, not the cells,
-//! so neither can tell the two apart. Pinning every item on every write would close the gap, but it changes
-//! how the phone reflows after an app is deleted (untested), and the user chose normal reflow.
+//! Cells the phone keeps are outside the contract (PR 11 rounds 5 and 7, finding 1): on a
+//! profile that keeps gaps, a page sent without pins whose icons and order equal an old page
+//! keeps that page's old cells (pinned or not); the three iOS profiles compact it. This is the
+//! sim's rule (`tidy-sim` `apply.rs`, `build_page`), and the sim's `ideal` profile is the one
+//! that keeps gaps. Tidy cannot read pins or gaps (P18), so a draft carries only the pins it
+//! adds, and a write carries only the draft's. Rule 1 compares the payload with the draft, and
+//! the readback shows the order only, not the cells, so neither can tell the two outcomes
+//! apart. Pinning every item on every write would close the gap, but it changes how the phone
+//! reflows after an app is deleted (untested), and the user chose normal reflow. The editor and
+//! the apply UI must therefore not claim exact cells for such a page.
 //!
 //! One other change is outside the contract (P25): the phone may hold a web clip that no read shows,
 //! and put it on a page after the write, a lone widget's page included (the sim's
