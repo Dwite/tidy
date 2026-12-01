@@ -793,3 +793,38 @@ fn sound(
             now == n(&theirs, i) + n(&mine, i) - n(&was, i) && (now <= 1 || now <= n(&theirs, i))
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::KeyAlloc;
+    use crate::item::WidgetSize;
+    use crate::testkit::{dock, folder, icon, layout, page, unknown, web_clip, wid};
+
+    /// G17: the merge's own identity of an item holds the phone's id as private text, so its
+    /// `Debug` shows no id.
+    #[test]
+    fn an_identity_prints_no_id_of_the_phone() {
+        let mut keys = KeyAlloc::new();
+        let f = folder(&mut keys, &[&[4, 5]]);
+        let l = layout(
+            dock(&[1]),
+            vec![page(
+                &mut keys,
+                vec![
+                    icon(2),
+                    Tile::Icon(web_clip(3)),
+                    Tile::Icon(unknown(6)),
+                    wid(WidgetSize::Small, 7),
+                    Tile::Folder(f),
+                ],
+            )],
+        );
+        let idents: Vec<Ident> = entries(&l).iter().map(ident).collect();
+        assert!(idents.iter().any(|i| matches!(i, Ident::Shown(..))));
+        assert!(idents.iter().any(|i| matches!(i, Ident::Folder(_))));
+        for text in [format!("{idents:?}"), format!("{idents:#?}")] {
+            assert!(!text.contains("example"), "{text}");
+        }
+    }
+}

@@ -7,7 +7,12 @@
 //! where there is one, `{}`, and checks that no text holds the mark.
 //!
 //! The oracle is a substring search, so it does not depend on how a type redacts. A new public
-//! type goes in [`Shown::add`] or [`Shown::add_display`], one line each.
+//! type goes in [`Shown::add`] or [`Shown::add_display`], one line each, and its name in
+//! [`COVERED`]: the table must hold exactly the named entries, so a lost entry fails the test.
+//!
+//! A UDID is hex, so it cannot hold the mark. The values that hold one (a [`Udid`], a
+//! [`DeviceInfo`], a write's [`Source`]) are checked for the UDID and for every 4 characters of
+//! it but `0000`. A non-canonical binary date is checked for its bits, in hex and in decimal.
 //!
 //! The reveal paths (`describe`, `reveal`) must still give the text: the last checks prove the
 //! canaries reach the values the oracle looks at.
@@ -15,17 +20,20 @@
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
 
+use std::collections::BTreeSet;
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
-use plist::{Dictionary, Value};
+use plist::{Date, Dictionary, Value};
 use sim_kit::{Read, inventory, plan, uuids};
 use tidy_core::{
-    CanonKey, ChangeSet, Container, DecodeError, Detail, DeviceError, DisplayId, Grid, HelperList,
-    ItemId, Layout, Looks, Names, Place, RawInventory, RawMessage, RawMetrics, RawReply,
-    ReadbackPolicy, Rejection, Session, Tile, Verdict, Violation, WidgetBody, WireFlags,
-    WriteFacts, build_payload, canon, decode_inventory, diff, error_envelope, fingerprint, replay,
+    CanonKey, ChangeSet, Container, DecodeError, Detail, DeviceError, DeviceInfo, DisplayId,
+    FolderName, Grid, HelperList, ItemId, Layout, Looks, Names, Place, RawError, RawInventory,
+    RawMessage, RawMetrics, RawReply, ReadbackPolicy, Rejection, Session, Source, Tile, Transport,
+    Udid, Verdict, Violation, WidgetBody, WidgetKey, WireFlags, WriteContext, WriteFacts,
+    build_payload, canon, decode_inventory, diff, error_envelope, fingerprint, replay,
 };
 use tidy_sim::{App, Quirks, SbState, SimDevice};
 
@@ -44,32 +52,176 @@ const SCHEMA_KEYS: [&str; 6] = [
     "widgetIdentifier",
 ];
 
+/// A UDID of the fake pattern (O§13) whose every 4 characters but `0000` are rare in other text.
+const UDID: &str = "0000000c-0ffeec0ffeec0ffe";
+
+/// A binary date under 1 ns after 2001: not in canonical form.
+const NON_CANONICAL_SECS: f64 = 1e-12;
+
+/// Every entry of the table, by name. Each must be there, and nothing else.
+const COVERED: &[&str] = &[
+    "Canon",
+    "Change",
+    "ChangeSet",
+    "Conflict",
+    "DecodeError",
+    "DecodeError readback",
+    "DecodeNote list",
+    "DecodeNote list legacy",
+    "DeviceError DeviceSaid",
+    "DeviceError Transport",
+    "DeviceInfo",
+    "DockTile",
+    "EditError",
+    "Fingerprint",
+    "FolderName default",
+    "Icon to the library",
+    "InstalledApp",
+    "Inventory",
+    "InventoryError",
+    "Layout",
+    "Layout draft",
+    "Layout legacy",
+    "Mismatch",
+    "MetricsError",
+    "Names",
+    "Page",
+    "RawError message XML mismatched",
+    "RawError message XML tag",
+    "RawError message XML unclosed",
+    "RawError message binary garbage",
+    "RawError message non-canonical date",
+    "RawError message not UTF-8",
+    "RawError reply XML mismatched",
+    "RawError reply XML tag",
+    "RawError reply XML unclosed",
+    "RawError reply binary garbage",
+    "RawError reply non-canonical date",
+    "RawError reply not UTF-8",
+    "RawInventory",
+    "RawMetrics",
+    "RawReply",
+    "RawReply legacy",
+    "Rejection",
+    "Source",
+    "Tile",
+    "Udid",
+    "Validated",
+    "Verdict",
+    "Violation",
+    "Warning",
+    "WidgetKey stack",
+    "WirePayload",
+    "WriteContext",
+    "error_envelope",
+    "replay",
+    "replay conflicts",
+    "replay refused",
+];
+
+/// One formatted value: its table name, the format, the text, and the text it must not hold
+/// besides the mark and the schema keys.
+struct Row {
+    what: String,
+    format: &'static str,
+    text: String,
+    secrets: Vec<String>,
+}
+
 /// Everything the test formatted, by what it was.
 #[derive(Default)]
-struct Shown(Vec<(String, String)>);
+struct Shown(Vec<Row>);
 
 impl Shown {
     /// `{:?}` and `{:#?}` of `v`.
     fn add(&mut self, what: &str, v: &impl Debug) {
-        self.0.push((format!("{what} {{:?}}"), format!("{v:?}")));
-        self.0.push((format!("{what} {{:#?}}"), format!("{v:#?}")));
+        self.add_hiding(what, v, &[]);
     }
 
     /// `{:?}`, `{:#?}` and `{}` of `v`.
     fn add_display(&mut self, what: &str, v: &(impl Debug + Display)) {
-        self.add(what, v);
-        self.0.push((format!("{what} {{}}"), format!("{v}")));
+        self.add_display_hiding(what, v, &[]);
+    }
+
+    /// As [`Shown::add`], and no text holds any of `secrets`.
+    fn add_hiding(&mut self, what: &str, v: &impl Debug, secrets: &[String]) {
+        for (format, text) in [("{:?}", format!("{v:?}")), ("{:#?}", format!("{v:#?}"))] {
+            self.push(what, format, text, secrets);
+        }
+    }
+
+    /// As [`Shown::add_display`], and no text holds any of `secrets`.
+    fn add_display_hiding(&mut self, what: &str, v: &(impl Debug + Display), secrets: &[String]) {
+        self.add_hiding(what, v, secrets);
+        self.push(what, "{}", format!("{v}"), secrets);
+    }
+
+    fn push(&mut self, what: &str, format: &'static str, text: String, secrets: &[String]) {
+        self.0.push(Row {
+            what: what.to_owned(),
+            format,
+            text,
+            secrets: secrets.to_vec(),
+        });
     }
 
     fn assert_clean(&self) {
-        assert!(self.0.len() > 40, "the table lost its entries");
-        for (what, text) in &self.0 {
-            assert!(!text.contains(MARK), "{what} shows a canary: {text}");
+        let covered: BTreeSet<&str> = self.0.iter().map(|r| r.what.as_str()).collect();
+        let expected: BTreeSet<&str> = COVERED.iter().copied().collect();
+        assert_eq!(
+            covered, expected,
+            "the table must hold exactly the named entries"
+        );
+        for Row {
+            what,
+            format,
+            text,
+            secrets,
+        } in &self.0
+        {
+            assert!(
+                !text.contains(MARK),
+                "{what} {format} shows a canary: {text}"
+            );
             for k in SCHEMA_KEYS {
-                assert!(!text.contains(k), "{what} shows the key {k:?}: {text}");
+                assert!(
+                    !text.contains(k),
+                    "{what} {format} shows the key {k:?}: {text}"
+                );
+            }
+            for s in secrets {
+                assert!(
+                    !text.contains(s.as_str()),
+                    "{what} {format} shows {s:?}: {text}"
+                );
             }
         }
     }
+}
+
+/// The UDID and every 4 characters of it but `0000`, in either case.
+fn udid_secrets() -> Vec<String> {
+    let chars: Vec<char> = UDID.chars().collect();
+    let mut out = vec![UDID.to_owned(), UDID.to_ascii_uppercase()];
+    for w in chars.windows(4) {
+        let s: String = w.iter().collect();
+        if s != "0000" {
+            out.push(s.to_ascii_uppercase());
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The bits of [`NON_CANONICAL_SECS`] in hex and in decimal.
+fn date_secrets() -> Vec<String> {
+    let bits = NON_CANONICAL_SECS.to_bits();
+    vec![
+        format!("{bits:x}"),
+        format!("{bits:X}"),
+        bits.to_string(),
+        format!("{NON_CANONICAL_SECS:e}"),
+    ]
 }
 
 fn s(v: &str) -> Value {
@@ -109,15 +261,28 @@ const APP_THREE: &str = "qzk.app.three";
 const APP_FOUR: &str = "qzk.app.four";
 const FOLDER: &str = "qzkFolderName";
 const RENAMED: &str = "qzkRenamedFolder";
+const APP_FIVE: &str = "qzk.app.five";
 const LABEL: &str = "qzkLabelOfAppTwo";
+const DEFAULT_FOLDER: &str = "qzkDefaultFolderName";
+const STACK_UNIQUE: &str = "qzkStackUnique";
+
+/// Which phone state [`source_value`] gives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// The read the draft starts from.
+    Read,
+    /// The layout of the draft below, but with the old folder name: a phone that took the moves
+    /// and kept the name.
+    Written,
+    /// The read with apps one and two swapped: the user changed the phone after the read.
+    PhoneEdited,
+}
 
 /// A list-form reply in which every string is a canary: app ids, unknown keys and values at
-/// two depths, a folder name and an unknown folder key, a web clip's id, title and URL, a single
-/// widget's ids, a stack's element ids and selection, an opaque item's type and id.
-///
-/// `written` is the layout of the draft below, but with the old folder name: a phone that took
-/// the moves and kept the name.
-fn source_value(written: bool) -> Value {
+/// two depths, a folder name and an unknown folder key, a folder with only a default name, a
+/// web clip's id, title and URL, a single widget's ids, a stack's own ids, kind and container,
+/// its elements' ids and its selection, an opaque item's type and id.
+fn source_value(form: Form) -> Value {
     let mut one = app(APP_ONE);
     if let Value::Dictionary(d) = &mut one {
         d.insert("qzkItemKey".to_owned(), s("qzkItemValue"));
@@ -158,6 +323,7 @@ fn source_value(written: bool) -> Value {
     let element = |n: &str| {
         dict(&[
             ("uniqueIdentifier", s(&format!("qzkElemUnique{n}"))),
+            ("displayIdentifier", s(&format!("qzkElemDisplay{n}"))),
             ("bundleIdentifier", s(&format!("qzk.elem.extension.{n}"))),
             ("containerBundleIdentifier", s(&format!("qzk.elem.app.{n}"))),
             ("widgetIdentifier", s(&format!("qzkElemKind{n}"))),
@@ -166,6 +332,9 @@ fn source_value(written: bool) -> Value {
     let stack = dict(&[
         ("iconType", s("custom")),
         ("displayIdentifier", s("qzkStackDisplay")),
+        ("uniqueIdentifier", s(STACK_UNIQUE)),
+        ("widgetIdentifier", s("qzkStackKind")),
+        ("containerBundleIdentifier", s("qzk.stack.container")),
         ("gridSize", s("small")),
         ("userSelectedElementIdentifier", s("qzkElemUniqueB")),
         ("elements", Value::Array(vec![element("A"), element("B")])),
@@ -175,19 +344,29 @@ fn source_value(written: bool) -> Value {
         ("displayIdentifier", s("qzkOpaqueDisplay")),
         ("gridSize", s("medium")),
     ]);
-    let first = if written {
-        vec![folder, clip]
-    } else {
-        vec![one, app(APP_TWO), folder, clip]
+    // No `displayName`: the phone shows `defaultDisplayName`.
+    let default_folder = dict(&[
+        ("listType", s("folder")),
+        ("defaultDisplayName", s(DEFAULT_FOLDER)),
+        (
+            "iconLists",
+            Value::Array(vec![Value::Array(vec![app(APP_FIVE)])]),
+        ),
+    ]);
+    let first = match form {
+        Form::Read => vec![one, app(APP_TWO), folder, clip],
+        Form::Written => vec![folder, clip],
+        Form::PhoneEdited => vec![app(APP_TWO), one, folder, clip],
     };
     let mut pages = vec![Value::Array(vec![app(DOCK_APP)]), Value::Array(first)];
-    if written {
+    if form == Form::Written {
         pages.push(Value::Array(vec![app(APP_TWO)]));
     }
     pages.extend([
         Value::Array(vec![widget]),
         Value::Array(vec![stack]),
         Value::Array(vec![opaque]),
+        Value::Array(vec![default_folder]),
     ]);
     Value::Array(pages)
 }
@@ -225,7 +404,7 @@ fn legacy_value() -> Value {
 /// A sim phone whose installed apps have canary ids and labels. `missing` is left out.
 fn phone(missing: Option<&str>) -> SimDevice {
     let mut state = SbState::empty();
-    for id in [DOCK_APP, APP_ONE, APP_TWO, APP_THREE, APP_FOUR] {
+    for id in [DOCK_APP, APP_ONE, APP_TWO, APP_THREE, APP_FOUR, APP_FIVE] {
         if Some(id) != missing {
             state.install(App::user(id, &format!("qzkLabel-{id}")));
         }
@@ -248,6 +427,36 @@ fn folder_key(l: &Layout) -> tidy_core::FolderKey {
         .expect("a folder")
 }
 
+/// The folder name of the folder that has only a default name.
+fn default_folder_name(l: &Layout) -> FolderName {
+    l.pages()
+        .iter()
+        .flat_map(|p| p.tiles())
+        .find_map(|t| match t {
+            Tile::Folder(f) if matches!(f.name(), FolderName::Default { .. }) => {
+                Some(f.name().clone())
+            }
+            _ => None,
+        })
+        .expect("a folder with a default name")
+}
+
+/// The canonical key of the stack's body.
+fn stack_key(l: &Layout) -> WidgetKey {
+    canon(l)
+        .pages()
+        .iter()
+        .flatten()
+        .find_map(|k| match k {
+            CanonKey::Widget {
+                body: body @ WidgetKey::Stack { .. },
+                ..
+            } => Some(body.clone()),
+            _ => None,
+        })
+        .expect("a stack")
+}
+
 /// The source read, its session, the draft the session made, and the phone's answers.
 struct World {
     grid: Arc<Grid>,
@@ -263,7 +472,7 @@ struct World {
 /// app one to the App Library, and try to move an id that is not on the screen.
 fn decode_and_edit(shown: &mut Shown) -> World {
     let grid = Arc::new(Grid::default());
-    let source = reply(&source_value(false));
+    let source = reply(&source_value(Form::Read));
     shown.add("RawReply", &source);
     let looks = Looks::new();
     looks.saw(&source);
@@ -281,6 +490,8 @@ fn decode_and_edit(shown: &mut Shown) -> World {
         shown.add("DockTile", t);
     }
     shown.add("Canon", &canon(&base));
+    shown.add("FolderName default", &default_folder_name(&base));
+    shown.add("WidgetKey stack", &stack_key(&base));
     shown.add_display("Fingerprint", &fingerprint(&canon(&base)));
 
     let legacy_reply = reply(&legacy_value());
@@ -329,6 +540,17 @@ fn change_list(shown: &mut Shown, w: &World) -> (ChangeSet, Names) {
     shown.add("Names", &names);
     shown.add("replay", &replay(&w.base, &w.draft, &w.base));
     shown.add("replay refused", &replay(&w.base, &w.draft, &w.legacy));
+    let edited = reply(&source_value(Form::PhoneEdited));
+    let (fresh, _) = Session::read(&edited, w.grid.clone(), &Looks::new()).expect("decodes");
+    let merged = replay(&w.base, &w.draft, fresh.base()).expect("merges");
+    assert!(
+        !merged.conflicts.is_empty(),
+        "the phone changed the draft's page"
+    );
+    shown.add("replay conflicts", &merged);
+    for c in &merged.conflicts {
+        shown.add("Conflict", c);
+    }
     (changes, names)
 }
 
@@ -349,6 +571,29 @@ fn write_path(shown: &mut Shown, w: &World) -> Rejection {
     let flags = WireFlags::default();
     let validated = plan(&src, &inv, &w.draft, flags).expect("the draft is a valid write");
     shown.add("Validated", &validated);
+    let udid = Udid::parse(UDID).expect("a UDID");
+    shown.add_display_hiding("Udid", &udid, &udid_secrets());
+    shown.add_hiding(
+        "DeviceInfo",
+        &DeviceInfo {
+            udid: udid.clone(),
+            transport: Transport::Usb,
+        },
+        &udid_secrets(),
+    );
+    let source = Source::of(&udid, &src.session);
+    shown.add_hiding("Source", &source, &udid_secrets());
+    let grid = Grid::default();
+    shown.add_hiding(
+        "WriteContext",
+        &WriteContext {
+            source,
+            inventory: &inv,
+            grid: &grid,
+            flags: &flags,
+        },
+        &udid_secrets(),
+    );
     for warning in validated.warnings() {
         shown.add_display("Warning", warning);
     }
@@ -374,7 +619,7 @@ fn write_path(shown: &mut Shown, w: &World) -> Rejection {
 
 /// The phone took the moves and kept the old folder name: a mismatch.
 fn readback(shown: &mut Shown, w: &mut World) -> Verdict {
-    let back = reply(&source_value(true));
+    let back = reply(&source_value(Form::Written));
     w.looks.saw(&back);
     let verdict = w
         .session
@@ -440,6 +685,25 @@ fn error_paths(shown: &mut Shown, w: &mut World) -> DecodeError {
             shown.add_display(&format!("RawError reply {what}"), &e);
         }
     }
+    let mut date = binary(&Value::Date(Date::from(UNIX_EPOCH)));
+    assert_eq!(date[8], 0x33, "the root object is the date");
+    let mut patched = date.to_vec();
+    patched[9..17].copy_from_slice(&NON_CANONICAL_SECS.to_be_bytes());
+    date = Bytes::from(patched);
+    let refused = RawReply::parse(date.clone()).expect_err("not canonical");
+    assert_eq!(refused, RawError::NonCanonicalDate);
+    shown.add_display_hiding(
+        "RawError reply non-canonical date",
+        &refused,
+        &date_secrets(),
+    );
+    let refused = RawMessage::parse(date).expect_err("not canonical");
+    assert_eq!(refused, RawError::NonCanonicalDate);
+    shown.add_display_hiding(
+        "RawError message non-canonical date",
+        &refused,
+        &date_secrets(),
+    );
     let metrics = RawMetrics::new(reply(&dict(&[("qzkMetricKey", s("qzkMetricValue"))])));
     shown.add("RawMetrics", &metrics);
     shown.add_display(
@@ -497,6 +761,19 @@ fn no_debug_or_display_text_of_core_shows_text_of_the_phone() {
         )),
         "the mismatch holds the renamed folder"
     );
+    // The canaries of the optional fields reached the values the oracle read.
+    assert!(matches!(
+        default_folder_name(&w.base),
+        FolderName::Default { default_display_name: Some(n) } if n.reveal() == DEFAULT_FOLDER
+    ));
+    let WidgetKey::Stack { unique, elements } = stack_key(&w.base) else {
+        unreachable!()
+    };
+    assert_eq!(unique.expect("the stack's id").reveal(), STACK_UNIQUE);
+    for (e, n) in elements.iter().zip(["A", "B"]) {
+        let display = e.display.as_ref().expect("the element's display id");
+        assert_eq!(display.as_str(), format!("qzkElemDisplay{n}"));
+    }
     let Tile::Widget(widget) = &w.base.pages()[1].tiles()[0] else {
         panic!("a widget")
     };
