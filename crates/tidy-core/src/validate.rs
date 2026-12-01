@@ -11,8 +11,9 @@
 //! the rest (`Arc<Page>`), so a second [`Validator::validate`] of an edited layout checks only the
 //! pages that changed.
 //!
-//! Messages never carry raw app names or ids (G17). [`Violation`] prints ids through
-//! [`shown`], and its `Debug` is its `Display`.
+//! Messages never carry raw app names or ids (G17). [`Violation`] `Display` prints ids through
+//! [`shown`], for the user. Its `Debug` and [`Rejection`]'s show no id at all: the id types print
+//! their length only.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -109,8 +110,9 @@ impl fmt::Debug for WriteContext<'_> {
     }
 }
 
-/// A reason to refuse a write.
-#[derive(Clone, PartialEq, Eq)]
+/// A reason to refuse a write. `Display` names the item for the user; `Debug` (derived) shows
+/// no id, since every id type prints its length only.
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Violation {
     /// The source or the target is view-only (G3).
@@ -282,14 +284,8 @@ impl fmt::Display for Violation {
     }
 }
 
-impl fmt::Debug for Violation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-
-/// One or more violations. The write does not happen.
-#[derive(Clone, PartialEq, Eq)]
+/// One or more violations. The write does not happen. `Debug` shows no id (see [`Violation`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejection(Vec<Violation>);
 
 impl Rejection {
@@ -310,12 +306,6 @@ impl fmt::Display for Rejection {
             write!(f, " {v};")?;
         }
         Ok(())
-    }
-}
-
-impl fmt::Debug for Rejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
     }
 }
 
@@ -1336,6 +1326,94 @@ mod tests {
     use crate::inventory::{HelperList, decode_inventory};
     use crate::layout::Grid;
     use crate::session::Session;
+
+    /// G17: the `Debug` of every type that carries an app id shows none of it. `Display` of a
+    /// violation names the item for the user, escaped (see [`shown`]).
+    #[test]
+    fn debug_never_prints_a_bundle_id() {
+        use crate::change::Conflict;
+        use crate::compare::{Tolerance, WriteFacts};
+        use crate::decode::DecodeNote;
+        use crate::edit::EditError;
+        use crate::id::{BundleId, ItemId};
+        use crate::layout::LayoutError;
+        use crate::payload::KeepRule;
+        use crate::place::PlaceError;
+        use crate::selfcheck::Unkept;
+
+        const SECRET: &str = "com.example.secretapp";
+        let bundle = BundleId::parse(SECRET).unwrap();
+        let display = DisplayId::parse(SECRET).unwrap();
+        let item = ItemId::Display(display.clone());
+        let violations = vec![
+            Violation::WebItemRemoved(item.clone()),
+            Violation::HelperPlaced(display.clone()),
+            Violation::NotInstalled(display.clone()),
+            Violation::ItemCreated(item.clone()),
+            Violation::WidgetCreated(item.clone()),
+            Violation::PinNotPinnable(item.clone()),
+            Violation::DuplicateId(display.clone()),
+            Violation::NotKept {
+                item: item.clone(),
+                rule: KeepRule::DuplicateId,
+            },
+            Violation::OpaqueMoved(item.clone()),
+            Violation::LibraryIconMismatch(display.clone()),
+            Violation::OverWriteLimit(item.clone()),
+        ];
+        let mut shown = vec![
+            format!("{bundle:?}"),
+            format!("{display:?}"),
+            format!("{item:?}"),
+            format!("{:?}", Rejection(violations.clone())),
+            format!("{:?}", HelperList::new([bundle.clone()])),
+            format!(
+                "{:?}",
+                Unkept {
+                    rule: KeepRule::DuplicateId,
+                    id: Some(SECRET),
+                }
+            ),
+            format!("{:?}", LayoutError::DuplicateId(item.clone())),
+            format!("{}", LayoutError::DuplicateId(item.clone())),
+            format!("{:?}", EditError::NoSuchItem(item.clone())),
+            format!("{}", EditError::NoSuchItem(item.clone())),
+            format!("{:?}", PlaceError::PinNotOnPage(item.clone())),
+            format!("{:?}", DecodeNote::DuplicateId(display.clone())),
+            format!("{:?}", Tolerance::WebClipsAdded(vec![display.clone()])),
+            format!("{:?}", WriteFacts::new([bundle.clone()], [])),
+            format!(
+                "{:?}",
+                Warning::StackSelectionMayReset {
+                    stacks: vec![item.clone()]
+                }
+            ),
+            format!(
+                "{:?}",
+                Conflict {
+                    lost: crate::change::Lost::Change(crate::change::Change::Removed {
+                        item: item.clone(),
+                        kind: crate::change::ItemKind::App,
+                        from: crate::edit::Place {
+                            container: crate::edit::Container::Dock,
+                            index: 0,
+                        },
+                    }),
+                    reason: crate::change::ConflictReason::GridChanged,
+                }
+            ),
+        ];
+        shown.extend(violations.iter().map(|v| format!("{v:?}")));
+        for text in &shown {
+            assert!(!text.contains("secretapp"), "{text}");
+        }
+        // The user still sees which app a violation names.
+        assert!(
+            Violation::NotInstalled(display)
+                .to_string()
+                .contains(SECRET)
+        );
+    }
 
     fn xml(body: &str) -> Bytes {
         Bytes::from(format!(

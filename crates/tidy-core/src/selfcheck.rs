@@ -559,10 +559,20 @@ pub(crate) enum Site {
 }
 
 /// A broken [`Keep`] rule, and the id of the item that broke it when it has one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unkept<'v> {
     pub(crate) rule: KeepRule,
     pub(crate) id: Option<&'v str>,
+}
+
+/// The rule and the id's length: the id is an app's (G17).
+impl std::fmt::Debug for Unkept<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unkept")
+            .field("rule", &self.rule)
+            .field("id_len", &self.id.map(str::len))
+            .finish()
+    }
 }
 
 fn unkept<T>(rule: KeepRule, id: Option<&str>) -> Result<T, Unkept<'_>> {

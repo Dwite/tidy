@@ -14,8 +14,18 @@ pub struct EmptyId;
 macro_rules! str_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        ///
+        /// `Debug` shows the length only, so a log line, a panic message or the derived `Debug`
+        /// of any type that holds one never carries the id (G17). [`Display`](fmt::Display) and
+        /// `as_str` give the id.
+        #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name(Arc<str>);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!(stringify!($name), "(<{} bytes>)"), self.0.len())
+            }
+        }
 
         impl $name {
             /// Parse an id. Rejects the empty string.
