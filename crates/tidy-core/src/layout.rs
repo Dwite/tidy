@@ -104,15 +104,15 @@ impl PartialEq for TopForm {
 /// Nothing is cut to fit.
 pub const MAX_PLACES: usize = 256;
 
-/// Where the grid numbers came from.
+/// Where the grid numbers came from. There is no mix: a metrics reply gives every number or
+/// none ([`Grid::from_metrics`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridSource {
-    /// Spec §4 defaults. The phone's metrics were not read.
+    /// Spec §4 defaults. The phone's metrics were not read. For the sim and the demo only: a
+    /// write to a phone never uses them (see [`crate::metrics`]).
     Defaults,
-    /// `getHomeScreenIconMetrics` reply (spec §1.3).
+    /// `getHomeScreenIconMetrics` reply (spec §1.3), as [`Grid::from_metrics`] parsed it.
     Metrics(RawDict),
-    /// Some numbers from metrics, the rest from defaults.
-    Mixed,
 }
 
 /// Most pages a phone keeps (P15). iOS drops every page after the 15th of a write, so a write is
@@ -153,8 +153,9 @@ impl Grid {
         u16::from(self.cols) * u16::from(self.rows)
     }
 
-    /// Most pages a write may carry: `max_pages`, never more than [`DEVICE_MAX_PAGES`] (P15). A
-    /// grid read from metrics may report more; the phone still drops the pages after the 15th.
+    /// Most pages a write may carry: `max_pages`, never more than [`DEVICE_MAX_PAGES`] (P15).
+    /// [`Grid::from_metrics`] refuses a reply that reports more; a grid built by hand may still
+    /// say more, and the phone drops the pages after the 15th.
     pub fn page_cap(&self) -> u8 {
         self.max_pages.min(DEVICE_MAX_PAGES)
     }

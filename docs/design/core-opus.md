@@ -136,7 +136,7 @@ pub struct Grid {
     pub dock_slots: u8,                      // default 4
     pub folder_page_slots: u8,               // default 9, unverified (OQ10)
     pub max_pages: u8,                       // 15 (C9)
-    pub source: GridSource,                  // Defaults | Metrics(RawDict) | Mixed
+    pub source: GridSource,                  // Defaults (sim, demo) | Metrics(RawDict)
 }
 pub enum Shape { S1x1, W2x2, W4x2, W4x4 }    // footprint in cells
 ```
@@ -290,6 +290,8 @@ pub struct Rejection(Vec<Violation>);
 | `StackSelectionMayReset { stacks }` | P14 |
 | `PinsUnverifiable` | spec §8.4 |
 | `GridFromDefaults` | spec §4 |
+
+The fresh grid of a write to a phone comes from `Device::read_grid`: a fresh `getHomeScreenIconMetrics` read, parsed by `Grid::from_metrics` (module `metrics`). The parser takes only the shape it knows: five required integer keys (`homeScreenIconColumns`, `homeScreenIconRows`, `homeScreenIconDockMaxCount`, `homeScreenIconFolderColumns`, `homeScreenIconFolderRows`), two optional page keys and four optional size keys. It refuses a missing required key, a count that is not an integer, a value of zero or less, more than 32 cells or dock items, more than 15 pages, and any key it does not know, with a typed `MetricsError`. It never fills in a number. When the read or the parse fails, the write is refused (`DeviceError::Metrics`); it never falls back to `Grid::default()`. `GridSource::Defaults` and the `GridFromDefaults` warning are for the sim and the demo only. No real metrics reply has been seen (open question 9): the real-phone probe prints the key names a phone sends, so the key list grows with evidence.
 
 `Validated` is the only input `build_payload` takes. A UI-time validation uses the session inventory. The engine validates again at write time with a fresh inventory and grid (P4). The `PlanHash` must not change between the two, or the apply aborts with `PlanChanged`.
 

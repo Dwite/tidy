@@ -27,6 +27,7 @@ pub mod item;
 mod keys;
 pub mod layout;
 mod looks;
+pub mod metrics;
 pub mod nonempty;
 pub mod payload;
 pub mod place;
@@ -72,6 +73,7 @@ pub use layout::{
     ReadOnly,
 };
 pub use looks::Looks;
+pub use metrics::{METRICS_KEYS, MetricsError};
 pub use nonempty::NonEmptyVec;
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
 pub use payload::{KeepRule, SelfCheckError};

@@ -204,6 +204,44 @@ async fn metrics_must_be_a_dictionary() {
     assert!(s.read_metrics().await.is_ok());
 }
 
+/// A metrics reply tidy does not know is an error, never a default grid: a missing key, a count
+/// that is a real, an unknown key. The read itself happened (one request each).
+#[tokio::test]
+async fn read_grid_refuses_a_metrics_reply_it_does_not_know() {
+    let full = |extra: Vec<(&'static str, Value)>| {
+        let mut pairs: Vec<(&str, Value)> = vec![
+            ("homeScreenIconColumns", 4.into()),
+            ("homeScreenIconRows", 6.into()),
+            ("homeScreenIconDockMaxCount", 4.into()),
+            ("homeScreenIconFolderColumns", 3.into()),
+            ("homeScreenIconFolderRows", 3.into()),
+        ];
+        pairs.extend(extra);
+        dict(pairs)
+    };
+    let s = session(Scripted::serving(&binary(&full(vec![]))));
+    let g = s.read_grid().await.unwrap();
+    assert_eq!(
+        (g.cols, g.rows, g.dock_slots, g.folder_page_slots),
+        (4, 6, 4, 9)
+    );
+    assert!(matches!(g.source, tidy_core::GridSource::Metrics(_)));
+    for bad in [
+        dict(vec![("homeScreenIconColumns", 4.into())]),
+        full(vec![("homeScreenIconRows", Value::Real(6.0))]),
+        full(vec![("homeScreenIconLayoutV2", 1.into())]),
+        full(vec![("homeScreenIconMaxPages", 40.into())]),
+    ] {
+        let c = Scripted::serving(&binary(&bad));
+        let s = session(c.clone());
+        assert!(
+            matches!(s.read_grid().await, Err(DeviceError::Metrics(_))),
+            "{bad:?}"
+        );
+        assert_eq!(c.sent.lock().unwrap().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn icon_png_cases() {
     let id = BundleId::parse("fake.app").unwrap();

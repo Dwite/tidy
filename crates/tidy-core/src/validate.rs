@@ -91,7 +91,10 @@ pub struct WriteContext<'a> {
     pub source: Source<'a>,
     /// Fresh, with placeholders (P3, P4).
     pub inventory: &'a Inventory,
-    /// The phone's grid now. Metrics may differ from the one the session decoded with.
+    /// The phone's grid now. Metrics may differ from the one the session decoded with. For a
+    /// phone this is [`Device::read_grid`](crate::Device::read_grid) of a fresh read; when that
+    /// fails, there is no write. [`Grid::default`] is for the sim and the demo, and validation
+    /// then warns [`Warning::GridFromDefaults`].
     pub grid: &'a Grid,
     pub flags: &'a WireFlags,
 }
@@ -323,7 +326,8 @@ pub enum Warning {
     StackSelectionMayReset { stacks: Vec<ItemId> },
     /// A read cannot show pins, so tidy cannot check them (spec §8.4).
     PinsUnverifiable,
-    /// The grid numbers are defaults: the phone's metrics were not read (spec §4).
+    /// The grid numbers are defaults: the phone's metrics were not read (spec §4). Only the sim
+    /// and the demo validate so; a write to a phone takes its grid from the phone.
     GridFromDefaults,
 }
 
