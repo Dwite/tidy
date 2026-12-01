@@ -125,7 +125,9 @@ async fn read_and_back_up_one_phone() {
     let (reply, path) = read_and_backup(&phone, &store, SystemTime::now())
         .await
         .expect("read and back up");
-    let saved = std::fs::metadata(&path).expect("backup exists").len();
+    let saved = std::fs::metadata(path.as_path())
+        .expect("backup exists")
+        .len();
     assert_eq!(
         usize::try_from(saved).unwrap(),
         reply.bytes().len(),
@@ -547,10 +549,10 @@ impl<D: Device> Device for PrivateKeys<D> {
     async fn icon_png(
         &self,
         id: &tidy_core::BundleId,
-    ) -> Result<Option<bytes::Bytes>, tidy_core::DeviceError> {
+    ) -> Result<Option<tidy_core::PngBytes>, tidy_core::DeviceError> {
         self.inner.icon_png(id).await
     }
-    async fn wallpaper_png(&self) -> Result<Option<bytes::Bytes>, tidy_core::DeviceError> {
+    async fn wallpaper_png(&self) -> Result<Option<tidy_core::PngBytes>, tidy_core::DeviceError> {
         self.inner.wallpaper_png().await
     }
 }

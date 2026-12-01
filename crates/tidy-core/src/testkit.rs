@@ -12,6 +12,7 @@ use crate::item::{
 use crate::layout::{Grid, Layout, Page, PageLock, Pins};
 use crate::nonempty::NonEmptyVec;
 use crate::raw::RawDict;
+use crate::text::PrivateText;
 
 fn raw(pairs: &[(&str, &str)]) -> RawDict {
     let mut d = Dictionary::new();
@@ -103,7 +104,7 @@ pub fn wid(size: WidgetSize, n: u32) -> Tile {
 pub fn folder(keys: &mut KeyAlloc, pages: &[&[u32]]) -> Folder {
     Folder {
         key: keys.folder().unwrap(),
-        name: FolderName::Custom(Arc::from("Folder")),
+        name: FolderName::Custom(PrivateText::from("Folder")),
         pages: pages
             .iter()
             .map(|p| FolderPage(NonEmptyVec::new(p.iter().map(|n| app(*n)).collect()).unwrap()))

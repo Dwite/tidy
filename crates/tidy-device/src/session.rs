@@ -14,14 +14,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use plist::Value;
 use tidy_core::{
-    BundleId, Device, DeviceError, DeviceInfo, Looks, Op, RawError, RawInventory, RawMessage,
-    RawMetrics, RawReply, Udid, error_envelope_in,
+    BundleId, Device, DeviceError, DeviceInfo, Looks, Op, PngBytes, RawError, RawInventory,
+    RawMessage, RawMetrics, RawReply, Udid, error_envelope_in,
 };
 
 use crate::command::Command;
 use crate::frame::{read_frame, write_frame};
 use crate::inventory::Lookup;
-use crate::scrub::detail;
+use crate::scrub::scrub;
 use crate::wire::Connector;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -60,7 +60,7 @@ pub struct Session<C> {
 
 impl<C> fmt::Debug for Session<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `DeviceInfo` prints the UDID redacted. The connector is left out: it may hold transport detail.
+        // `DeviceInfo` prints only the length of the UDID. The connector is left out: it may hold transport detail.
         f.debug_struct("Session")
             .field("info", &self.info)
             .field("limits", &self.limits)
@@ -195,13 +195,13 @@ impl<C: Connector> Session<C> {
             _ => DeviceError::Protocol("reply is not a usable plist"),
         })?;
         if let Some(msg) = error_envelope_in(reply.value()) {
-            return Err(DeviceError::DeviceSaid(detail(&msg)));
+            return Err(DeviceError::DeviceSaid(msg.map(scrub)));
         }
         Ok(reply)
     }
 
     /// The `pngData` of an image reply. `None` when the reply is a dictionary without it.
-    fn png(reply: &RawReply) -> Result<Option<Bytes>, DeviceError> {
+    fn png(reply: &RawReply) -> Result<Option<PngBytes>, DeviceError> {
         let Value::Dictionary(d) = reply.value() else {
             return Err(DeviceError::Protocol("image reply is not a dictionary"));
         };
@@ -209,7 +209,7 @@ impl<C: Connector> Session<C> {
             None => Ok(None),
             Some(Value::Data(data)) if data.is_empty() => Ok(None),
             Some(Value::Data(data)) if data.starts_with(PNG_SIGNATURE) => {
-                Ok(Some(Bytes::copy_from_slice(data)))
+                Ok(Some(PngBytes::new(Bytes::copy_from_slice(data))))
             }
             Some(Value::Data(_)) => Err(DeviceError::Protocol("pngData is not a PNG")),
             Some(_) => Err(DeviceError::Protocol("pngData is not data")),
@@ -273,7 +273,7 @@ impl<C: Connector> Device for Session<C> {
         Ok(RawMetrics::new(reply))
     }
 
-    async fn icon_png(&self, id: &BundleId) -> Result<Option<Bytes>, DeviceError> {
+    async fn icon_png(&self, id: &BundleId) -> Result<Option<PngBytes>, DeviceError> {
         let l = &self.limits;
         let reply = self
             .exchange(
@@ -287,7 +287,7 @@ impl<C: Connector> Device for Session<C> {
         Self::png(&reply)
     }
 
-    async fn wallpaper_png(&self) -> Result<Option<Bytes>, DeviceError> {
+    async fn wallpaper_png(&self) -> Result<Option<PngBytes>, DeviceError> {
         let l = &self.limits;
         let reply = self
             .exchange(

@@ -6,6 +6,7 @@
 //! every limit.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
 
 use plist::Value;
@@ -13,7 +14,7 @@ use plist::Value;
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, FolderPage, Tile};
 use crate::place::{PlaceError, place_page};
-use crate::raw::{RawDict, Volatile, entries_hash, repr_digest, same_repr};
+use crate::raw::{RawDict, ValueDebug, Volatile, entries_hash, repr_digest, same_repr};
 
 /// The raw content of a container that holds something decode does not fully model (a bare
 /// string, a widget-like entry in a folder or the dock, an empty or malformed folder page).
@@ -23,12 +24,24 @@ use crate::raw::{RawDict, Volatile, entries_hash, repr_digest, same_repr};
 ///
 /// `==` is [`same_repr`] with every key counted: true only when the write path would send the
 /// same bytes. Decode reuses an earlier page only then.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Exact {
     /// [`entries_hash`] of every entry, in order. Canonical keys (G5) use it.
     pub(crate) hash: u128,
     /// Every entry, as the phone sent it.
     pub(crate) entries: Arc<[Value]>,
+}
+
+impl fmt::Debug for Exact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Exact")
+            .field("hash", &self.hash)
+            .field(
+                "entries",
+                &self.entries.iter().map(ValueDebug).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl Exact {
@@ -73,7 +86,7 @@ impl PartialEq for Exact {
 /// compared in this form, so a read in another form is a mismatch (O§6).
 ///
 /// `==` compares a verbatim reply with [`same_repr`], every key counted, as [`Exact`] does.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum TopForm {
     /// `[dock, page, ...]`, the form a phone sends. Also the form of a layout no read made.
     List,
@@ -82,6 +95,16 @@ pub(crate) enum TopForm {
     /// A top level decode does not model (G3). The layout is read-only, and its target is the
     /// whole reply as the phone sent it.
     Verbatim(Arc<Value>),
+}
+
+impl fmt::Debug for TopForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::List => f.write_str("List"),
+            Self::Dict { ignored } => f.debug_struct("Dict").field("ignored", ignored).finish(),
+            Self::Verbatim(v) => f.debug_tuple("Verbatim").field(&ValueDebug(v)).finish(),
+        }
+    }
 }
 
 impl PartialEq for TopForm {

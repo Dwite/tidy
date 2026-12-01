@@ -2,13 +2,12 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plist::Value;
 use tidy_core::{
-    BundleId, DecodeError, DecodeNote, DockTile, FolderName, IconKind, ItemId, NoteSite, PageLock,
-    ReadOnly, Shape, Tile, WidgetBody, WidgetSize,
+    BundleId, DecodeError, DecodeNote, Detail, DockTile, FolderName, IconKind, ItemId, NoteKey,
+    NoteSite, PageLock, PrivateText, ReadOnly, Shape, Tile, WidgetBody, WidgetSize,
 };
 
 use common::*;
@@ -148,15 +147,15 @@ fn single_widgets() {
     // P12: no uniqueIdentifier in the read, only the selection.
     match a.body() {
         WidgetBody::Single { unique, selected } => {
-            assert_eq!(unique.as_deref(), None);
-            assert_eq!(selected.as_deref(), Some("sel-1"));
+            assert_eq!(unique.as_ref().map(PrivateText::as_str), None);
+            assert_eq!(selected.as_ref().map(PrivateText::as_str), Some("sel-1"));
         }
         WidgetBody::Stack { .. } => panic!("single widget expected"),
     }
     match b.body() {
         WidgetBody::Single { unique, selected } => {
-            assert_eq!(unique.as_deref(), Some("uniq-2"));
-            assert_eq!(selected.as_deref(), None);
+            assert_eq!(unique.as_ref().map(PrivateText::as_str), Some("uniq-2"));
+            assert_eq!(selected.as_ref().map(PrivateText::as_str), None);
         }
         WidgetBody::Stack { .. } => panic!("single widget expected"),
     }
@@ -177,7 +176,7 @@ fn widget_stack_keeps_elements_and_selection() {
     assert_eq!(elements.len(), 2);
     assert_eq!(elements[1].get_str("uniqueIdentifier"), Some("elem-b"));
     // P13: the selection stays a selection. It is not turned into an id.
-    assert_eq!(selected.as_deref(), Some("elem-b"));
+    assert_eq!(selected.as_ref().map(PrivateText::as_str), Some("elem-b"));
     assert!(w.raw().get("uniqueIdentifier").is_none());
 }
 
@@ -189,7 +188,7 @@ fn folders_modern_legacy_and_default_name() {
     let t = page(&l, 0).tiles();
 
     let work = folder_of(&t[0]);
-    assert_eq!(work.name(), &FolderName::Custom(Arc::from("Work")));
+    assert_eq!(work.name(), &FolderName::Custom(PrivateText::from("Work")));
     assert_eq!(work.pages().len(), 2);
     assert_eq!(work.pages()[0].len(), 2);
     assert_eq!(work.pages()[1].len(), 1);
@@ -201,7 +200,10 @@ fn folders_modern_legacy_and_default_name() {
     );
 
     let old = folder_of(&t[1]);
-    assert_eq!(old.name(), &FolderName::Custom(Arc::from("Old Style")));
+    assert_eq!(
+        old.name(),
+        &FolderName::Custom(PrivateText::from("Old Style"))
+    );
     assert!(
         old.rest().get("iconType").is_none(),
         "iconType is dropped (P5)"
@@ -212,7 +214,7 @@ fn folders_modern_legacy_and_default_name() {
     assert_eq!(
         default.name(),
         &FolderName::Default {
-            default_display_name: Some(Arc::from("Utilities"))
+            default_display_name: Some(PrivateText::from("Utilities"))
         }
     );
     // P36: no displayName in the read. `rest` still carries defaultDisplayName for output.
@@ -272,9 +274,11 @@ fn legacy_dictionary_form_is_recognized() {
 fn unknown_top_level_key_makes_the_layout_view_only() {
     let (l, notes) = decode_fixture("unknown_top_level_key.xml");
     assert_eq!(l.read_only(), Some(&ReadOnly::UnknownTopLevel));
-    assert!(notes.contains(&DecodeNote::UnknownTopLevelKey(Arc::from(
-        "listUniqueIdentifiers"
-    ))));
+    assert!(
+        notes.contains(&DecodeNote::UnknownTopLevelKey(NoteKey::from(
+            "listUniqueIdentifiers"
+        )))
+    );
     // It is still viewable.
     assert_eq!(l.dock().len(), 1);
     assert_eq!(page(&l, 0).tiles().len(), 1);
@@ -284,9 +288,12 @@ fn unknown_top_level_key_makes_the_layout_view_only() {
 fn error_envelope_is_a_distinct_error() {
     let r = load("error_envelope.xml");
     let e = read_layout(&r).unwrap_err();
-    assert_eq!(e, DecodeError::DeviceSaid(Arc::from("SynthesizedFailure")));
     assert_eq!(
-        tidy_core::error_envelope(&r).as_deref(),
+        e,
+        DecodeError::DeviceSaid(Detail::new("SynthesizedFailure"))
+    );
+    assert_eq!(
+        tidy_core::error_envelope(&r).as_ref().map(Detail::reveal),
         Some("SynthesizedFailure")
     );
 }

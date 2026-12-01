@@ -41,6 +41,7 @@ mod session;
 mod target;
 #[cfg(test)]
 mod testkit;
+pub mod text;
 mod transform;
 pub mod untrusted;
 pub mod validate;
@@ -59,10 +60,10 @@ pub use compare::{
     AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, TargetHeld, Tolerance, Unproven,
     Unverifiable, Verdict, WriteFacts,
 };
-pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope, error_envelope_in};
+pub use decode::{DecodeError, DecodeNote, NoteKey, NoteSite, error_envelope, error_envelope_in};
 pub use device::{
-    BadUdid, Detail, Device, DeviceError, DeviceInfo, InventoryFault, Op, RawInventory, RawMetrics,
-    Transport, Udid,
+    BadUdid, Detail, Device, DeviceError, DeviceInfo, InventoryFault, Op, PngBytes, RawInventory,
+    RawMetrics, Transport, Udid,
 };
 pub use edit::{Container, ContainerKind, EditError, Place};
 pub use history::UNDO_DEPTH;
@@ -93,9 +94,10 @@ pub use pins::{PagePins, PinBook, PinBookError};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{ContentDigest, DecodeLimits, RawDict, RawError, RawMessage, RawReply};
 pub use session::Session;
+pub use text::PrivateText;
 pub use untrusted::{Shown, shown};
 pub use validate::{
-    Rejection, Source, Validated, Validator, Violation, Warning, WriteContext, validate,
+    Rejection, Revealed, Source, Validated, Validator, Violation, Warning, WriteContext, validate,
 };
 pub use wire::{
     DatePrecision, FrameError, IgnoredHidden, PlistFormat, StateForm, WebItemRemoval, WireFlags,

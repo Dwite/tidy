@@ -31,6 +31,7 @@ use crate::id::{Cell, FolderKey, ItemId, KeyAlloc, KeysExhausted, PageKey};
 use crate::item::{DockTile, Folder, FolderName, FolderPage, Icon, Tile};
 use crate::layout::{Grid, Layout, LayoutError, Page, Pins, ReadOnly, TopForm};
 use crate::nonempty::NonEmptyVec;
+use crate::text::PrivateText;
 
 /// Where a tile lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -572,7 +573,7 @@ impl Layout {
         let (top, i) = w.find_folder(key).ok_or(EditError::NoSuchFolder(key))?;
         w.check_unlocked(top_page(top))?;
         let f = w.folder_mut(top, i).ok_or(EditError::NoSuchFolder(key))?;
-        f.name = FolderName::Custom(Arc::from(name));
+        f.name = FolderName::Custom(PrivateText::from(name));
         w.finish()
     }
 
@@ -1287,7 +1288,7 @@ mod tests {
         let Tile::Folder(f) = &out.pages()[0].tiles()[1] else {
             panic!("folder expected");
         };
-        assert_eq!(f.name(), &FolderName::Custom(Arc::from("Games")));
+        assert_eq!(f.name(), &FolderName::Custom(PrivateText::from("Games")));
         assert_eq!(f.key_order(), ["displayName", "iconLists", "listType"]);
         let out = l.create_folder(&id(5), &id(2), "x", &mut k).unwrap();
         assert_eq!(show(&out), "dock[90 91] p[1 F2(2 5) 3] p[4]");
@@ -1372,7 +1373,7 @@ mod tests {
         let Tile::Folder(f) = &out.pages()[0].tiles()[1] else {
             panic!()
         };
-        assert_eq!(f.name(), &FolderName::Custom(Arc::from("Work")));
+        assert_eq!(f.name(), &FolderName::Custom(PrivateText::from("Work")));
         assert_eq!(f.key(), key);
         let mut k = KeyAlloc::new();
         let ghost = {

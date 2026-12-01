@@ -523,7 +523,9 @@ pub fn synth(seed: u64, pages: usize, folders: usize, widgets: usize) -> SbState
         let count = 2 + rng.below(6);
         let children: Vec<Icon> = (0..count).filter_map(|_| next_app(&s, &mut rng)).collect();
         if !children.is_empty() {
-            folder_icons.push(folder(&format!("Synth Folder {f}"), vec![children]));
+            let mut icon = folder(&format!("Synth Folder {f}"), vec![children]);
+            decorate(&mut icon.raw, &mut rng);
+            folder_icons.push(icon);
         }
     }
     for p in 0..pages {

@@ -41,10 +41,21 @@ use crate::store::{ApplyId, Journals, Locks, PinLedger, StoreError, WriteLock, c
 /// No store file is larger. A bigger one is not ours.
 const MAX_FILE: u64 = 1 << 20;
 
-/// All three stores under one directory. See the module docs.
-#[derive(Clone, Debug)]
+/// All three stores under one directory. See the module docs. `Debug` shows the length of the
+/// root only: a path may name the user, and a caller may put a UDID in it.
+#[derive(Clone)]
 pub struct FileStore {
     root: PathBuf,
+}
+
+impl std::fmt::Debug for FileStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "FileStore {{ root: <{} bytes> }}",
+            self.root.as_os_str().len()
+        )
+    }
 }
 
 impl FileStore {

@@ -517,8 +517,8 @@ pub trait Device: Send + Sync {
     fn read_metrics(&self) -> impl Future<Output = Result<RawMetrics, DeviceError>> + Send;
     fn send_icon_state(&self, p: &WireBytes, reply_wait: Duration)
         -> impl Future<Output = Result<SendResult, DeviceError>> + Send;   // closes its connection
-    fn icon_png(&self, id: &BundleId) -> impl Future<Output = Result<Option<Bytes>, DeviceError>> + Send;
-    fn wallpaper_png(&self) -> impl Future<Output = Result<Option<Bytes>, DeviceError>> + Send;  // optional, short timeout (C6)
+    fn icon_png(&self, id: &BundleId) -> impl Future<Output = Result<Option<PngBytes>, DeviceError>> + Send;
+    fn wallpaper_png(&self) -> impl Future<Output = Result<Option<PngBytes>, DeviceError>> + Send;  // optional, short timeout (C6)
     fn reopen(&self) -> impl Future<Output = Result<Udid, DeviceError>> + Send;
 }
 pub enum SendResult { NoReply, Replied(Bytes) }      // C5: bytes kept for research, never trusted

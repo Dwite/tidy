@@ -21,6 +21,7 @@
 //!
 //! A dictionary with a repeated key is an error. Keeping either value would hide the other one.
 
+use std::fmt;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,6 +29,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use plist::stream::{BinaryReader, Event, OwnedEvent, XmlReader};
 use plist::{Date, Dictionary, Value};
+
+use crate::device::Detail;
 
 /// Bounds on one reply (G2).
 ///
@@ -74,15 +77,19 @@ pub enum RawError {
     TooDeep { max: usize },
     #[error("plist has more than {max} nodes")]
     TooManyNodes { max: usize },
-    #[error("not a valid plist: {0}")]
-    Plist(Arc<str>),
+    /// The parser's error text can quote the input, so it is in the [`Detail`], which shows only
+    /// by [`Detail::reveal`].
+    #[error("not a valid plist")]
+    Plist(Detail),
     /// A reply must be a binary plist (`bplist00`). XML and ASCII plists are refused.
     #[error("reply is not a binary plist")]
     NotBinary,
     /// A binary date that is not the encoding `plist` writes for the date it reads as. Two such
     /// encodings (`0.0` and `-0.0`, or two values under 1 ns apart) would read as one date.
-    #[error("binary plist date {bits:#018x} is not in canonical form")]
-    NonCanonicalDate { bits: u64 },
+    ///
+    /// No field: the date's bytes are input bytes, and an error never prints input.
+    #[error("binary plist date is not in canonical form")]
+    NonCanonicalDate,
     /// A message is neither a binary plist nor UTF-8 text.
     #[error("message is neither a binary plist nor UTF-8 XML")]
     NotUtf8,
@@ -130,10 +137,21 @@ pub(crate) fn date_in_xml_range(d: Date) -> bool {
 ///
 /// Backups store `bytes`, never a re-encode of `value` (P33). Two replies are equal when their
 /// bytes are equal.
-#[derive(Clone, Debug)]
+///
+/// `Debug` shows the size and the shape, never a name or an id (G17).
+#[derive(Clone)]
 pub struct RawReply {
     bytes: Bytes,
     value: Value,
+}
+
+impl fmt::Debug for RawReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawReply")
+            .field("bytes", &self.bytes.len())
+            .field("value", &ValueDebug(&self.value))
+            .finish()
+    }
 }
 
 impl PartialEq for RawReply {
@@ -258,10 +276,21 @@ pub(crate) fn repr_digest(d: &RawDict) -> [u8; 32] {
 /// instructions anywhere, prefixes, other attributes, unknown entities, another DOCTYPE
 /// ([`RawError::XmlForm`]). The reader drops or ignores each of those, so two different texts
 /// would read as one value.
-#[derive(Clone, Debug)]
+///
+/// `Debug` shows the size and the shape, never a name or an id (G17).
+#[derive(Clone)]
 pub struct RawMessage {
     bytes: Bytes,
     value: Value,
+}
+
+impl fmt::Debug for RawMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawMessage")
+            .field("bytes", &self.bytes.len())
+            .field("value", &ValueDebug(&self.value))
+            .finish()
+    }
 }
 
 impl PartialEq for RawMessage {
@@ -442,9 +471,7 @@ fn check_binary_scalars(bytes: &[u8]) -> Result<(), RawError> {
             .ok_or_else(bad)?;
         let secs = f64::from_be_bytes(raw);
         if !canonical_date(secs) {
-            return Err(RawError::NonCanonicalDate {
-                bits: secs.to_bits(),
-            });
+            return Err(RawError::NonCanonicalDate);
         }
     }
     Ok(())
@@ -526,7 +553,7 @@ fn check_xml(bytes: &[u8]) -> Result<(), RawError> {
     loop {
         let event = reader
             .read_event()
-            .map_err(|e| RawError::Plist(Arc::from(e.to_string())))?;
+            .map_err(|e| RawError::Plist(Detail::new(e.to_string())))?;
         let at_start = std::mem::replace(&mut first, false);
         match event {
             X::Eof => return if done { Ok(()) } else { form("no closed root") },
@@ -599,7 +626,7 @@ fn xml_open(
     }
     let name = name.as_ref();
     for a in e.attributes().with_checks(true) {
-        let a = a.map_err(|e| RawError::Plist(Arc::from(e.to_string())))?;
+        let a = a.map_err(|e| RawError::Plist(Detail::new(e.to_string())))?;
         if !(name == "plist" && a.key.as_ref() == "version" && a.value == "1.0") {
             return Err(RawError::XmlForm("an attribute"));
         }
@@ -629,7 +656,7 @@ fn xml_open(
 fn xml_reference(r: &quick_xml::events::BytesRef<'_>) -> Result<char, RawError> {
     let ch = r
         .resolve_char_ref()
-        .map_err(|e| RawError::Plist(Arc::from(e.to_string())))?;
+        .map_err(|e| RawError::Plist(Detail::new(e.to_string())))?;
     match (ch, r.as_ref()) {
         (Some(c), _) => Ok(c),
         (None, "lt") => Ok('<'),
@@ -806,11 +833,11 @@ enum Frame {
 }
 
 fn plist_err(e: &plist::Error) -> RawError {
-    RawError::Plist(Arc::from(e.to_string()))
+    RawError::Plist(Detail::new(e.to_string()))
 }
 
 fn shape_err(msg: &str) -> RawError {
-    RawError::Plist(Arc::from(msg))
+    RawError::Plist(Detail::new(msg))
 }
 
 fn build_value(
@@ -912,8 +939,59 @@ fn build_value(
 /// `RawDict` derives its `==` from this, and decode reuses a previous read's `Arc` only when
 /// the new read is `==` to it. So `==` must be false whenever the write path would send
 /// different bytes.
-#[derive(Clone, Debug)]
+///
+/// `Debug` shows no text of the phone: a key shows its length, a value its kind and size, never
+/// the content (G17).
+#[derive(Clone)]
 pub struct RawDict(Arc<Dictionary>);
+
+/// A dictionary key for `Debug`: its length, never its text (G17). A key at any depth may name
+/// something private, whatever schema key it looks like: an installed app or a later iOS may put
+/// any key anywhere.
+pub(crate) struct KeyDebug<'a>(pub(crate) &'a str);
+
+impl fmt::Debug for KeyDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<key {} bytes>", self.0.len())
+    }
+}
+
+/// A plist value for `Debug`: a string shows its length, a dictionary its keys as [`KeyDebug`]
+/// does, and no content shows (G17).
+pub(crate) struct ValueDebug<'a>(pub(crate) &'a Value);
+
+impl fmt::Debug for ValueDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Value::String(s) => write!(f, "String(<{} bytes>)", s.len()),
+            Value::Data(d) => write!(f, "Data(<{} bytes>)", d.len()),
+            Value::Array(a) => f.debug_list().entries(a.iter().map(ValueDebug)).finish(),
+            Value::Dictionary(d) => DictDebug(d).fmt(f),
+            Value::Integer(_) => f.write_str("Integer"),
+            Value::Real(_) => f.write_str("Real"),
+            Value::Boolean(_) => f.write_str("Boolean"),
+            Value::Date(_) => f.write_str("Date"),
+            Value::Uid(_) => f.write_str("Uid"),
+            _ => f.write_str("Other"),
+        }
+    }
+}
+
+struct DictDebug<'a>(&'a Dictionary);
+
+impl fmt::Debug for DictDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(k, v)| (KeyDebug(k), ValueDebug(v))))
+            .finish()
+    }
+}
+
+impl fmt::Debug for RawDict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        DictDebug(&self.0).fmt(f)
+    }
+}
 
 impl PartialEq for RawDict {
     fn eq(&self, other: &Self) -> bool {
@@ -2036,9 +2114,7 @@ mod tests {
         );
         assert_eq!(
             RawMessage::parse(date_bits(-0.0)),
-            Err(RawError::NonCanonicalDate {
-                bits: (-0.0f64).to_bits()
-            })
+            Err(RawError::NonCanonicalDate)
         );
     }
 
@@ -2062,9 +2138,7 @@ mod tests {
         assert!(RawReply::parse(date_bits(0.0)).is_ok());
         assert_eq!(
             RawReply::parse(date_bits(-0.0)),
-            Err(RawError::NonCanonicalDate {
-                bits: (-0.0f64).to_bits()
-            })
+            Err(RawError::NonCanonicalDate)
         );
         // Under 1 ns apart: both would read as 2001-01-01T00:00:00Z.
         assert!(RawReply::parse(date_bits(1e-12)).is_err());
@@ -2114,8 +2188,7 @@ mod tests {
                 assert_eq!(written.to_bits(), plist_seconds(t).to_bits());
                 let parsed = RawReply::parse(Bytes::from(out.clone()));
                 if !date_round_trips(written, tick) {
-                    let bits = written.to_bits();
-                    assert_eq!(parsed, Err(RawError::NonCanonicalDate { bits }));
+                    assert_eq!(parsed, Err(RawError::NonCanonicalDate));
                     refused += 1;
                     continue;
                 }
@@ -2162,7 +2235,7 @@ mod tests {
             if tick == 1 {
                 assert!(parsed.is_ok());
             } else {
-                assert_eq!(parsed, Err(RawError::NonCanonicalDate { bits }));
+                assert_eq!(parsed, Err(RawError::NonCanonicalDate));
             }
         }
         // Whole seconds and steps of 1/128 s read back with either step.
