@@ -65,7 +65,7 @@ fn the_redaction_does_not_hide_what_the_checks_need() {
     // The accessors still give the text. Only Debug is redacted.
     let (layout, notes) = read_layout(&xml_reply(&body())).expect("decodes");
     let f = folders(&layout)[0];
-    assert!(matches!(f.name(), FolderName::Custom(n) if &**n == FOLDER));
+    assert!(matches!(f.name(), FolderName::Custom(n) if n.as_str() == FOLDER));
     assert_eq!(f.icons().next().unwrap().id(), &display(CHILD));
     let key = notes.iter().find_map(|n| match n {
         DecodeNote::UnknownTopLevelKey(k) => Some(k.as_str()),
@@ -76,7 +76,7 @@ fn the_redaction_does_not_hide_what_the_checks_need() {
 }
 
 #[test]
-fn debug_of_a_raw_dict_shows_schema_keys_and_the_size_of_values() {
+fn debug_of_a_raw_dict_shows_every_key_by_its_length() {
     let (layout, _) = read_layout(&xml_reply(&body())).expect("decodes");
     let icon = layout.pages()[0].tiles().iter().find_map(|t| match t {
         tidy_core::Tile::Icon(i) => Some(i),
@@ -84,7 +84,12 @@ fn debug_of_a_raw_dict_shows_schema_keys_and_the_size_of_values() {
     });
     let raw: &RawDict = icon.expect("an icon").raw();
     let shown = format!("{raw:?}");
-    assert!(shown.contains("displayIdentifier"), "{shown}");
+    // A schema key name is no exception: a generic dictionary knows no schema.
+    assert!(!shown.contains("displayIdentifier"), "{shown}");
+    assert!(
+        shown.contains(&format!("<key {} bytes>", "displayIdentifier".len())),
+        "{shown}"
+    );
     assert!(
         shown.contains(&format!("String(<{} bytes>)", APP.len())),
         "{shown}"

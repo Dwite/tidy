@@ -18,7 +18,8 @@ use bytes::Bytes;
 use plist::{Dictionary, Value};
 use tidy_core::{
     Cell, Change, Conflict, ConflictReason, Container, DockTile, FolderName, Grid, ItemId, Layout,
-    Lost, Names, Part, Place, RawReply, ReadOnly, ReplayRefused, Session, Tile, diff, replay,
+    Lost, Names, Part, Place, PrivateText, RawReply, ReadOnly, ReplayRefused, Session, Tile, diff,
+    replay,
 };
 
 use common::{display, folders};
@@ -245,7 +246,7 @@ fn finding_5_a_rename_does_not_go_to_a_folder_the_phone_made_again() {
     );
     assert_eq!(conflicts.len(), 1);
     let names: Vec<&FolderName> = folders(s.layout()).iter().map(|f| f.name()).collect();
-    assert_eq!(names, [&FolderName::Custom(Arc::from("Old"))]);
+    assert_eq!(names, [&FolderName::Custom(PrivateText::from("Old"))]);
 }
 
 /// Finding 6, folders. The draft makes folder "Draft"; a phone read made elsewhere shows a folder
@@ -453,7 +454,7 @@ fn round_4_finding_2_an_edit_on_a_page_the_phone_locked_is_a_conflict() {
     assert_ne!(conflicts, vec![]);
     assert_eq!(s.layout().pages()[0], s.base().pages()[0]);
     let names: Vec<&FolderName> = folders(s.layout()).iter().map(|f| f.name()).collect();
-    assert_eq!(names, [&FolderName::Custom(Arc::from("Work"))]);
+    assert_eq!(names, [&FolderName::Custom(PrivateText::from("Work"))]);
 }
 
 /// Round 4, finding 3. The draft takes app A to the App Library and puts back an icon with A's

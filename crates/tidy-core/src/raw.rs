@@ -30,6 +30,8 @@ use bytes::Bytes;
 use plist::stream::{BinaryReader, Event, OwnedEvent, XmlReader};
 use plist::{Date, Dictionary, Value};
 
+use crate::device::Detail;
+
 /// Bounds on one reply (G2).
 ///
 /// The 4-byte frame length cap belongs to the device crate, which enforces it before any
@@ -75,8 +77,10 @@ pub enum RawError {
     TooDeep { max: usize },
     #[error("plist has more than {max} nodes")]
     TooManyNodes { max: usize },
-    #[error("not a valid plist: {0}")]
-    Plist(Arc<str>),
+    /// The parser's error text can quote the input, so it is in the [`Detail`], which shows only
+    /// by [`Detail::reveal`].
+    #[error("not a valid plist")]
+    Plist(Detail),
     /// A reply must be a binary plist (`bplist00`). XML and ASCII plists are refused.
     #[error("reply is not a binary plist")]
     NotBinary,
@@ -488,7 +492,7 @@ fn check_xml(bytes: &[u8]) -> Result<(), RawError> {
     loop {
         let event = reader
             .read_event()
-            .map_err(|e| RawError::Plist(Arc::from(e.to_string())))?;
+            .map_err(|e| RawError::Plist(Detail::new(e.to_string())))?;
         let at_start = std::mem::replace(&mut first, false);
         match event {
             X::Eof => return if done { Ok(()) } else { form("no closed root") },
@@ -561,7 +565,7 @@ fn xml_open(
     }
     let name = name.as_ref();
     for a in e.attributes().with_checks(true) {
-        let a = a.map_err(|e| RawError::Plist(Arc::from(e.to_string())))?;
+        let a = a.map_err(|e| RawError::Plist(Detail::new(e.to_string())))?;
         if !(name == "plist" && a.key.as_ref() == "version" && a.value == "1.0") {
             return Err(RawError::XmlForm("an attribute"));
         }
@@ -591,7 +595,7 @@ fn xml_open(
 fn xml_reference(r: &quick_xml::events::BytesRef<'_>) -> Result<char, RawError> {
     let ch = r
         .resolve_char_ref()
-        .map_err(|e| RawError::Plist(Arc::from(e.to_string())))?;
+        .map_err(|e| RawError::Plist(Detail::new(e.to_string())))?;
     match (ch, r.as_ref()) {
         (Some(c), _) => Ok(c),
         (None, "lt") => Ok('<'),
@@ -768,11 +772,11 @@ enum Frame {
 }
 
 fn plist_err(e: &plist::Error) -> RawError {
-    RawError::Plist(Arc::from(e.to_string()))
+    RawError::Plist(Detail::new(e.to_string()))
 }
 
 fn shape_err(msg: &str) -> RawError {
-    RawError::Plist(Arc::from(msg))
+    RawError::Plist(Detail::new(msg))
 }
 
 fn build_value(
@@ -875,40 +879,19 @@ fn build_value(
 /// the new read is `==` to it. So `==` must be false whenever the write path would send
 /// different bytes.
 ///
-/// `Debug` shows no text of the phone: a key shows only when the icon-state schema names it, and
-/// a value shows its kind and size, never its content (G17).
+/// `Debug` shows no text of the phone: a key shows its length, a value its kind and size, never
+/// the content (G17).
 #[derive(Clone)]
 pub struct RawDict(Arc<Dictionary>);
 
-/// Keys that are part of the icon-state schema, not data of the phone. Any other key is shown by
-/// its length: an installed app or a later iOS may name one after something private.
-const SCHEMA_KEYS: [&str; 15] = [
-    "bundleIdentifier",
-    "containerBundleIdentifier",
-    "defaultDisplayName",
-    "displayIdentifier",
-    "displayName",
-    "elementType",
-    "gridSize",
-    "iconLists",
-    "iconModDate",
-    "iconType",
-    "listType",
-    "uniqueIdentifier",
-    "userSelectedElementIdentifier",
-    "webClipURL",
-    "widgetIdentifier",
-];
-
+/// A dictionary key for `Debug`: its length, never its text (G17). A key at any depth may name
+/// something private, whatever schema key it looks like: an installed app or a later iOS may put
+/// any key anywhere.
 pub(crate) struct KeyDebug<'a>(pub(crate) &'a str);
 
 impl fmt::Debug for KeyDebug<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if SCHEMA_KEYS.contains(&self.0) {
-            f.write_str(self.0)
-        } else {
-            write!(f, "<key {} bytes>", self.0.len())
-        }
+        write!(f, "<key {} bytes>", self.0.len())
     }
 }
 

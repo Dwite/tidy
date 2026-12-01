@@ -184,7 +184,7 @@ fn folder_dict(f: &Folder, side: Side) -> Dictionary {
     let mut d = f.rest().as_dictionary().clone();
     d.insert("listType".to_owned(), Value::from("folder"));
     if let tidy_core::FolderName::Custom(name) = f.name() {
-        d.insert("displayName".to_owned(), Value::from(name.to_string()));
+        d.insert("displayName".to_owned(), Value::from(name.as_str()));
     }
     let pages = f
         .pages()
@@ -210,7 +210,10 @@ fn sent_widget(w: &tidy_core::Widget) -> Dictionary {
     } = w.body()
         && !d.contains_key(rewrites::UNIQUE)
     {
-        d.insert(rewrites::UNIQUE.to_owned(), Value::String(s.to_string()));
+        d.insert(
+            rewrites::UNIQUE.to_owned(),
+            Value::String(s.as_str().to_owned()),
+        );
     }
     d
 }
@@ -515,7 +518,7 @@ fn icon_key(t: &Tile) -> tidy_sim::IconKey {
     match t {
         Tile::Folder(f) => {
             let name = match f.name() {
-                tidy_core::FolderName::Custom(n) => n.to_string(),
+                tidy_core::FolderName::Custom(n) => n.as_str().to_owned(),
                 tidy_core::FolderName::Default { .. } => String::new(),
             };
             let members: Vec<String> = f

@@ -21,7 +21,6 @@ struct Entry {
     raw: Option<RawDict>,
 }
 
-#[derive(Debug)]
 struct FolderInfo {
     name: FolderName,
     /// Ids per folder page, in order.
@@ -38,7 +37,7 @@ impl FolderInfo {
 }
 
 /// Everything `diff` needs to know about one layout, from one pass over its pages.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Index {
     /// Items in reading order: dock, then pages, a folder before its icons.
     order: Vec<ItemId>,

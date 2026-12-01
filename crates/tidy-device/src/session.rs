@@ -195,7 +195,7 @@ impl<C: Connector> Session<C> {
             _ => DeviceError::Protocol("reply is not a usable plist"),
         })?;
         if let Some(msg) = error_envelope_in(reply.value()) {
-            return Err(DeviceError::DeviceSaid(detail(&msg)));
+            return Err(DeviceError::DeviceSaid(detail(msg.reveal())));
         }
         Ok(reply)
     }

@@ -640,7 +640,7 @@ impl Encoder<'_> {
     fn folder(&mut self, f: &Folder, depth: usize) -> Result<Value, PayloadError> {
         let rest = f.rest().as_dictionary();
         let custom = match f.name() {
-            FolderName::Custom(s) => Some(&**s),
+            FolderName::Custom(s) => Some(s.as_str()),
             FolderName::Default { .. } => None,
         };
         // A name of the model replaces a `displayName` the read had (a Boolean, say): the name
@@ -685,7 +685,7 @@ impl Encoder<'_> {
 /// self-check refuses it (K5).
 pub(crate) fn wire_folder(f: &Folder, lists: Value) -> Dictionary {
     let custom = match f.name() {
-        FolderName::Custom(s) => Some(Value::String(s.to_string())),
+        FolderName::Custom(s) => Some(Value::String(s.as_str().to_owned())),
         FolderName::Default { .. } => None,
     };
     let mut out = Dictionary::new();
@@ -744,7 +744,7 @@ fn added_unique(w: &Widget) -> Option<&str> {
         WidgetBody::Single {
             unique: None,
             selected: Some(s),
-        } if !w.raw().as_dictionary().contains_key("uniqueIdentifier") => Some(s),
+        } if !w.raw().as_dictionary().contains_key("uniqueIdentifier") => Some(s.as_str()),
         _ => None,
     }
 }

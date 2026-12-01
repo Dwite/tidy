@@ -571,5 +571,5 @@ fn r4_f7_an_installed_app_prints_shapes_only() {
     for word in ["secret", "Secret", "example"] {
         assert!(!text.contains(word), "{text}");
     }
-    assert!(text.contains("bundle_len: 18"), "{text}");
+    assert!(text.contains("BundleId(<18 bytes>)"), "{text}");
 }

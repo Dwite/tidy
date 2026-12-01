@@ -113,8 +113,9 @@ impl fmt::Debug for WriteContext<'_> {
     }
 }
 
-/// A reason to refuse a write. `Display` names the item for the user; `Debug` (derived) shows
-/// no id, since every id type prints its length only.
+/// A reason to refuse a write. `Display` and `Debug` (derived) show no id: `Display` puts `<id>`
+/// in its place, and every id type prints its kind and length only (G17). [`Violation::reveal`]
+/// names the item, for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Violation {
@@ -197,48 +198,94 @@ pub enum Violation {
     OverWriteLimit(ItemId),
 }
 
-fn item_text(id: &ItemId, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Whether a message names the ids it is about.
+#[derive(Clone, Copy)]
+enum Ids {
+    /// Fixed text in place of an id: `Display` (G17).
+    Hidden,
+    /// The id quoted and escaped ([`shown`]): only by `reveal`, for the user.
+    Revealed,
+}
+
+fn id_text(id: &DisplayId, ids: Ids, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match ids {
+        Ids::Hidden => f.write_str("<id>"),
+        Ids::Revealed => write!(f, "{}", shown(id.reveal())),
+    }
+}
+
+fn item_text(id: &ItemId, ids: Ids, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match id {
-        ItemId::Display(d) => write!(f, "{}", shown(d.as_str())),
+        ItemId::Display(d) => id_text(d, ids, f),
         ItemId::Folder(k) => write!(f, "folder #{}", k.get()),
         ItemId::Anon(_) => f.write_str("an item with no id"),
     }
 }
 
+/// `Display` is fixed text and numbers: an id shows as `<id>` (G17). [`Violation::reveal`] names
+/// the ids, for the user.
 impl fmt::Display for Violation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(Ids::Hidden, f)
+    }
+}
+
+/// A [`Violation`] or a [`Rejection`] with its ids named. Made by `reveal`.
+#[derive(Clone, Copy)]
+pub struct Revealed<'a, T>(&'a T);
+
+impl fmt::Display for Revealed<'_, Violation> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write(Ids::Revealed, f)
+    }
+}
+
+impl fmt::Display for Revealed<'_, Rejection> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write(Ids::Revealed, f)
+    }
+}
+
+impl Violation {
+    /// The message with each id quoted and escaped, for the user who asked for the write. Not
+    /// for a log.
+    pub fn reveal(&self) -> Revealed<'_, Self> {
+        Revealed(self)
+    }
+
+    fn write(&self, ids: Ids, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReadOnly(why) => write!(f, "the layout is view-only ({why:?})"),
             Self::SourceUnusable => f.write_str("the source read does not match its layout"),
             Self::PageLocked(k) => write!(f, "locked page #{} would change (P37)", k.get()),
             Self::WebItemRemoved(id) => {
                 f.write_str("web item ")?;
-                item_text(id, f)?;
+                item_text(id, ids, f)?;
                 f.write_str(" would leave the screen (P10)")
             }
             Self::HelperPlaced(id) => {
-                write!(
-                    f,
-                    "hidden helper {} cannot be put on a page (P11)",
-                    shown(id.as_str())
-                )
+                f.write_str("hidden helper ")?;
+                id_text(id, ids, f)?;
+                f.write_str(" cannot be put on a page (P11)")
             }
             Self::NotInstalled(id) => {
-                write!(f, "app {} is not installed (P4)", shown(id.as_str()))
+                f.write_str("app ")?;
+                id_text(id, ids, f)?;
+                f.write_str(" is not installed (P4)")
             }
             Self::ItemCreated(id) => {
                 f.write_str("new item ")?;
-                item_text(id, f)?;
+                item_text(id, ids, f)?;
                 f.write_str(" is not an app from the App Library")
             }
             Self::WidgetCreated(id) => {
                 f.write_str("widget ")?;
-                item_text(id, f)?;
+                item_text(id, ids, f)?;
                 f.write_str(" would be created (P6)")
             }
             Self::PinNotPinnable(id) => {
                 f.write_str("cannot pin ")?;
-                item_text(id, f)
+                item_text(id, ids, f)
             }
             Self::ListFormUnsafe => {
                 f.write_str("the list form would put apps back on the screen (P1)")
@@ -266,7 +313,8 @@ impl fmt::Display for Violation {
                 k.get()
             ),
             Self::DuplicateId(id) => {
-                write!(f, "{} would be on the screen twice", shown(id.as_str()))
+                id_text(id, ids, f)?;
+                f.write_str(" would be on the screen twice")
             }
             Self::LockedPageUnsendable(k) => write!(
                 f,
@@ -275,11 +323,11 @@ impl fmt::Display for Violation {
             ),
             Self::OpaqueMoved(id) => {
                 f.write_str("unmodeled item ")?;
-                item_text(id, f)?;
+                item_text(id, ids, f)?;
                 f.write_str(" must stay where it is")
             }
             Self::OverWriteLimit(id) => {
-                item_text(id, f)?;
+                item_text(id, ids, f)?;
                 f.write_str(" is over the write limit")
             }
             Self::HiddenAppsUnlisted(n) => write!(
@@ -288,14 +336,14 @@ impl fmt::Display for Violation {
             ),
             Self::NotKept { item, rule } => {
                 f.write_str("item ")?;
-                item_text(item, f)?;
+                item_text(item, ids, f)?;
                 write!(f, " would not be kept as sent: {rule}")
             }
-            Self::LibraryIconMismatch(id) => write!(
-                f,
-                "app {} is not in its App Library form (P9)",
-                shown(id.as_str())
-            ),
+            Self::LibraryIconMismatch(id) => {
+                f.write_str("app ")?;
+                id_text(id, ids, f)?;
+                f.write_str(" is not in its App Library form (P9)")
+            }
         }
     }
 }
@@ -315,11 +363,26 @@ impl Rejection {
     }
 }
 
+/// Fixed text and numbers, as [`Violation`]'s `Display`. [`Rejection::reveal`] names the ids.
 impl fmt::Display for Rejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(Ids::Hidden, f)
+    }
+}
+
+impl Rejection {
+    /// The message with each id quoted and escaped, for the user who asked for the write. Not
+    /// for a log.
+    pub fn reveal(&self) -> Revealed<'_, Self> {
+        Revealed(self)
+    }
+
+    fn write(&self, ids: Ids, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "write refused, {} problem(s):", self.0.len())?;
         for v in &self.0 {
-            write!(f, " {v};")?;
+            f.write_str(" ")?;
+            v.write(ids, f)?;
+            f.write_str(";")?;
         }
         Ok(())
     }
@@ -1005,7 +1068,9 @@ impl<'a> Validator<'a> {
     /// any size.
     fn wire_folder(&self, fo: &Folder) -> Option<Dictionary> {
         if let FolderName::Custom(name) = fo.name() {
-            Budget::new(&WriteLimits::default()).text(name).ok()?;
+            Budget::new(&WriteLimits::default())
+                .text(name.as_str())
+                .ok()?;
         }
         let precision = self.cx.flags.date_precision;
         let lists = fo
@@ -1352,8 +1417,8 @@ mod tests {
     use crate::layout::Grid;
     use crate::session::Session;
 
-    /// G17: the `Debug` of every type that carries an app id shows none of it. `Display` of a
-    /// violation names the item for the user, escaped (see [`shown`]).
+    /// G17: the `Debug` of every type that carries an app id shows none of it, nor does the
+    /// `Display` of a violation. `reveal` names the item for the user, escaped (see [`shown`]).
     #[test]
     fn debug_never_prints_a_bundle_id() {
         use crate::change::Conflict;
@@ -1432,12 +1497,13 @@ mod tests {
         for text in &shown {
             assert!(!text.contains("secretapp"), "{text}");
         }
-        // The user still sees which app a violation names.
-        assert!(
-            Violation::NotInstalled(display)
-                .to_string()
-                .contains(SECRET)
-        );
+        // `Display` names no app; `reveal` names it for the user.
+        let v = Violation::NotInstalled(display);
+        assert!(!v.to_string().contains(SECRET), "{v}");
+        assert!(v.reveal().to_string().contains(SECRET));
+        let r = Rejection(vec![v]);
+        assert!(!r.to_string().contains(SECRET), "{r}");
+        assert!(r.reveal().to_string().contains(SECRET));
     }
 
     fn xml(body: &str) -> Bytes {

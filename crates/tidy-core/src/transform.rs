@@ -60,7 +60,7 @@ const WIDGET_IDS: [&str; 2] = ["uniqueIdentifier", "userSelectedElementIdentifie
 const STACK_SELECTION: [&str; 1] = ["userSelectedElementIdentifier"];
 
 /// A root in a form decode models, split into what the transforms touch.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Split {
     /// `None` in the list form. In the dictionary form, the dictionary without `buttonBar` and
     /// `iconLists`. Compared exactly.
@@ -132,7 +132,7 @@ pub(crate) fn same_list(a: &[Value], b: &[Value]) -> bool {
 
 /// How many times each string occurs in a tree: every string value and every dictionary key, at
 /// any depth, apart from the volatile field and all it holds ([`visible`]).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Census<'a>(HashMap<&'a str, usize>);
 
 impl<'a> Census<'a> {
@@ -164,8 +164,6 @@ impl<'a> Census<'a> {
     }
 }
 
-/// What a read became under the transforms.
-#[derive(Debug)]
 pub(crate) enum Outcome {
     /// Equal to the target, after the listed transforms. None of them is `WidgetsReflowed`.
     Equal(Vec<Tolerance>),

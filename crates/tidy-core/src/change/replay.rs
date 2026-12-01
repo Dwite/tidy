@@ -58,6 +58,7 @@ use crate::id::{FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, Icon, Tile, anon_hash};
 use crate::layout::{Exact, Grid, Layout, Page, ReadOnly};
 use crate::raw::{RawDict, same_key_order};
+use crate::text::PrivateText;
 
 /// A part of a layout that the merge takes whole from one side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -646,7 +647,7 @@ impl View<'_> {
 /// kind and the content of its dictionary. A folder is its key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Ident {
-    Shown(ItemKind, Arc<str>),
+    Shown(ItemKind, PrivateText),
     Content(ItemKind, u128),
     Folder(FolderKey),
 }
@@ -663,7 +664,7 @@ fn ident(e: &Entry<'_>) -> Ident {
         _ => raw.get_str("displayIdentifier"),
     };
     match shown {
-        Some(s) => Ident::Shown(e.kind, Arc::from(s)),
+        Some(s) => Ident::Shown(e.kind, PrivateText::from(s)),
         None => Ident::Content(e.kind, anon_hash(raw)),
     }
 }

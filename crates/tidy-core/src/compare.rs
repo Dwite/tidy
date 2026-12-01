@@ -58,6 +58,7 @@ use crate::item::{Tile, WidgetBody};
 use crate::layout::{Grid, Layout, Page};
 use crate::raw::{RawReply, same_content};
 use crate::target::target_tree;
+use crate::text::PrivateText;
 use crate::transform::{Census, Cx, Outcome, Split, same_list};
 
 /// What the write sent that the comparator needs. PR 6's `WirePayload` supplies both sets.
@@ -432,7 +433,7 @@ fn ids(c: &Canon) -> HashSet<ItemId> {
     out
 }
 
-fn folder_names(c: &Canon) -> HashSet<Arc<str>> {
+fn folder_names(c: &Canon) -> HashSet<PrivateText> {
     let mut out = HashSet::new();
     for k in c.dock().iter().chain(c.pages().iter().flatten()) {
         if let CanonKey::Folder { name, .. } = k {
@@ -516,7 +517,7 @@ struct HintCx<'a, 'c> {
     expect_ids: HashSet<ItemId>,
     before_ids: HashSet<ItemId>,
     read_ids: HashSet<ItemId>,
-    read_folders: HashSet<Arc<str>>,
+    read_folders: HashSet<PrivateText>,
     target_census: &'a Census<'c>,
     before_census: &'a Census<'c>,
     last_read_page: Option<usize>,

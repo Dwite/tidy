@@ -13,6 +13,7 @@ use plist::Value;
 use crate::id::{AnonId, BundleId, DisplayId, FolderKey, ItemId};
 use crate::nonempty::NonEmptyVec;
 use crate::raw::{KeyDebug, RawDict};
+use crate::text::PrivateText;
 
 /// Footprint of a multi-cell item, in cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,13 +144,13 @@ pub enum WidgetBody {
     /// A single widget. `unique` is usually absent in a read (P12).
     /// `selected` is `userSelectedElementIdentifier` (P26).
     Single {
-        unique: Option<Arc<str>>,
-        selected: Option<Arc<str>>,
+        unique: Option<PrivateText>,
+        selected: Option<PrivateText>,
     },
     /// A Smart Stack. `selected` is the visible element, not an id alias (P13, P14).
     Stack {
         elements: Arc<[RawDict]>,
-        selected: Option<Arc<str>>,
+        selected: Option<PrivateText>,
     },
 }
 
@@ -209,30 +210,16 @@ impl Opaque {
     }
 }
 
-/// A folder name (P36). `Debug` shows the length of a name, never the name (G17).
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// A folder name (P36). The name is [`PrivateText`], so `Debug` shows its length only (G17).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FolderName {
     /// No `displayName` key. `default_display_name` is a copy of `defaultDisplayName` for
     /// display. The folder's `rest` dictionary stays the source of truth for output.
     Default {
-        default_display_name: Option<Arc<str>>,
+        default_display_name: Option<PrivateText>,
     },
     /// `displayName` present, possibly the empty string.
-    Custom(Arc<str>),
-}
-
-impl fmt::Debug for FolderName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Default {
-                default_display_name,
-            } => match default_display_name {
-                Some(n) => write!(f, "Default(<{} bytes>)", n.len()),
-                None => f.write_str("Default(None)"),
-            },
-            Self::Custom(n) => write!(f, "Custom(<{} bytes>)", n.len()),
-        }
-    }
+    Custom(PrivateText),
 }
 
 #[derive(Clone, PartialEq)]
@@ -306,7 +293,7 @@ impl Folder {
         let (rest, key_order) = Self::created_parts();
         Self {
             key,
-            name: FolderName::Custom(Arc::from(name)),
+            name: FolderName::Custom(PrivateText::from(name)),
             pages: page.into_iter().collect(),
             rest,
             key_order,
@@ -458,8 +445,8 @@ fn is_str(raw: &RawDict, key: &str, want: &str) -> bool {
     matches!(raw.get(key), Some(Value::String(s)) if s == want)
 }
 
-fn arc_str(raw: &RawDict, key: &str) -> Option<Arc<str>> {
-    raw.get_str(key).map(Arc::from)
+fn text(raw: &RawDict, key: &str) -> Option<PrivateText> {
+    raw.get_str(key).map(PrivateText::from)
 }
 
 /// The `elements` of a widget item.
@@ -511,11 +498,11 @@ pub(crate) fn classify(raw: &RawDict) -> Class {
             let body = match elements(raw) {
                 Elements::Stack(elements) => WidgetBody::Stack {
                     elements,
-                    selected: arc_str(raw, "userSelectedElementIdentifier"),
+                    selected: text(raw, "userSelectedElementIdentifier"),
                 },
                 Elements::Absent => WidgetBody::Single {
-                    unique: arc_str(raw, "uniqueIdentifier"),
-                    selected: arc_str(raw, "userSelectedElementIdentifier"),
+                    unique: text(raw, "uniqueIdentifier"),
+                    selected: text(raw, "userSelectedElementIdentifier"),
                 },
                 Elements::Malformed => return None,
             };

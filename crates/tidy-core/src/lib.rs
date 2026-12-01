@@ -37,6 +37,7 @@ mod session;
 mod target;
 #[cfg(test)]
 mod testkit;
+pub mod text;
 mod transform;
 pub mod untrusted;
 pub mod validate;
@@ -80,9 +81,10 @@ pub use payload::{KeepRule, SelfCheckError};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{DecodeLimits, RawDict, RawError, RawMessage, RawReply};
 pub use session::Session;
+pub use text::PrivateText;
 pub use untrusted::{Shown, shown};
 pub use validate::{
-    Rejection, Source, Validated, Validator, Violation, Warning, WriteContext, validate,
+    Rejection, Revealed, Source, Validated, Validator, Violation, Warning, WriteContext, validate,
 };
 pub use wire::{
     DatePrecision, FrameError, IgnoredHidden, PlistFormat, StateForm, WebItemRemoval, WireFlags,

@@ -564,7 +564,7 @@ fn p12_tidy_avoids_a_widget_without_unique_identifier() {
         .unwrap();
     assert!(matches!(
         selected,
-        tidy_core::WidgetBody::Single { selected: Some(s), .. } if *s == *uid
+        tidy_core::WidgetBody::Single { selected: Some(s), .. } if s.as_str() == &*uid
     ));
 }
 

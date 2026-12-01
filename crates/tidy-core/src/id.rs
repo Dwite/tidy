@@ -1,8 +1,24 @@
 //! Branded identifiers (O§2.1). Only the ones PR 1 needs.
 //!
 //! Fields are private. Constructors validate, so a value of these types is always well formed.
+//!
+//! [`BundleId`] and [`DisplayId`] are private text ([`crate::text`]). What holds, and what the
+//! `canary` test checks on every public operation of core:
+//!
+//! - `Debug` (`{:?}`, `{:#?}`) and `Display` of an id print its kind and its length in bytes,
+//!   such as `DisplayId(<17 bytes>)`, never the id. So does every type that holds one, at any
+//!   depth, through a derived or a hand-written `Debug`: [`ItemId`], the layout types, the
+//!   canonical keys, the change list, the verdicts, the violations and the errors.
+//! - The other text of the phone is private text too, or a [`Detail`](crate::Detail) in an
+//!   error, and prints the same way; a raw dictionary prints every key by its length and every
+//!   value by its kind and size.
+//! - The id leaves only by name: `as_str` for program logic (compare, hash, encode) and
+//!   `reveal` for text a person asked to see ([`ChangeSet::describe`](crate::ChangeSet::describe),
+//!   [`Violation::reveal`](crate::Violation::reveal)).
+//!
+//! The ids without text ([`FolderKey`], [`PageKey`], [`AnonId`], [`Cell`]) are session numbers
+//! or hashes and print as they are.
 
-use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -13,18 +29,9 @@ pub struct EmptyId;
 
 macro_rules! str_id {
     ($(#[$meta:meta])* $name:ident) => {
-        $(#[$meta])*
-        ///
-        /// `Debug` shows the length only, so a log line, a panic message or the derived `Debug`
-        /// of any type that holds one never carries the id (G17). [`Display`](fmt::Display) and
-        /// `as_str` give the id.
-        #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $name(Arc<str>);
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, concat!(stringify!($name), "(<{} bytes>)"), self.0.len())
-            }
+        crate::text::private_text! {
+            $(#[$meta])*
+            $name
         }
 
         impl $name {
@@ -35,22 +42,6 @@ macro_rules! str_id {
                 } else {
                     Ok(Self(Arc::from(s)))
                 }
-            }
-
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-
-        impl AsRef<str> for $name {
-            fn as_ref(&self) -> &str {
-                &self.0
             }
         }
     };

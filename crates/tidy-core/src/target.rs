@@ -94,7 +94,7 @@ fn folder_value(f: &Folder) -> Value {
             .collect(),
     );
     let name = match f.name() {
-        FolderName::Custom(n) => Some(Value::String(n.to_string())),
+        FolderName::Custom(n) => Some(Value::String(n.as_str().to_owned())),
         FolderName::Default { .. } => None,
     };
     let mut own: Vec<(&str, Value)> = vec![("iconLists", lists), ("listType", "folder".into())];

@@ -10,11 +10,11 @@
 //! keeps. The layout of a locked page is for viewing only.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::Arc;
 
 use plist::{Dictionary, Value};
 
+use crate::device::Detail;
 use crate::id::{AnonId, DisplayId, FolderKey, ItemId, KeyAlloc, KeysExhausted, PageKey};
 use crate::item::{
     Class, DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Tile, Widget,
@@ -28,15 +28,17 @@ use crate::layout::{
 use crate::nonempty::NonEmptyVec;
 use crate::place::place_page;
 use crate::raw::{RawDict, RawReply};
+use crate::text::PrivateText;
 
 /// Decode failed. The reply is not an icon state.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DecodeError {
     /// SpringBoard answered with an error envelope (G4). The device crate maps this to
-    /// `DeviceError::DeviceSaid`.
-    #[error("SpringBoard replied with an error: {0}")]
-    DeviceSaid(Arc<str>),
+    /// `DeviceError::DeviceSaid`. The message is fixed text: the error text of the phone is in
+    /// the [`Detail`], which shows only by [`Detail::reveal`].
+    #[error("SpringBoard replied with an error")]
+    DeviceSaid(Detail),
     /// The reply has a page or folder that needs a new key, and the session has none left.
     #[error(transparent)]
     KeysExhausted(#[from] KeysExhausted),
@@ -90,25 +92,14 @@ pub enum NoteSite {
     Page(usize),
 }
 
-/// A dictionary key the phone sent. `Debug` shows its length, never the text (G17).
-#[derive(Clone, PartialEq, Eq)]
-pub struct NoteKey(Arc<str>);
-
-impl NoteKey {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+crate::text::private_text! {
+    /// A dictionary key the phone sent.
+    NoteKey
 }
 
 impl From<&str> for NoteKey {
     fn from(k: &str) -> Self {
         Self(Arc::from(k))
-    }
-}
-
-impl fmt::Debug for NoteKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NoteKey(<{} bytes>)", self.0.len())
     }
 }
 
@@ -161,12 +152,12 @@ const KNOWN_TOP_LEVEL: [&str; 3] = ["buttonBar", "iconLists", "ignored"];
 ///
 /// An envelope is a dictionary with an `error` or `Error` key and no state. Spec §1.3.
 /// The device crate calls this on the raw reply, before any decode.
-pub fn error_envelope(reply: &RawReply) -> Option<Arc<str>> {
+pub fn error_envelope(reply: &RawReply) -> Option<Detail> {
     error_envelope_in(reply.value())
 }
 
 /// [`error_envelope`] of any parsed value: a reply or a protocol message (`RawMessage`).
-pub fn error_envelope_in(value: &Value) -> Option<Arc<str>> {
+pub fn error_envelope_in(value: &Value) -> Option<Detail> {
     let Value::Dictionary(d) = value else {
         return None;
     };
@@ -174,10 +165,10 @@ pub fn error_envelope_in(value: &Value) -> Option<Arc<str>> {
     if d.contains_key("buttonBar") && d.contains_key("iconLists") {
         return None;
     }
-    Some(match msg {
-        Value::String(s) => Arc::from(s.chars().take(200).collect::<String>()),
-        _ => Arc::from("<non-string error value>"),
-    })
+    Some(Detail::new(match msg {
+        Value::String(s) => s.chars().take(200).collect::<String>(),
+        _ => "<non-string error value>".to_owned(),
+    }))
 }
 
 /// What the top level gave us, before any item is read.
@@ -354,9 +345,9 @@ impl Cx<'_> {
             _ => None,
         };
         let name = match &custom {
-            Some(s) => FolderName::Custom(s.clone()),
+            Some(s) => FolderName::Custom(PrivateText::from(s.clone())),
             None => FolderName::Default {
-                default_display_name: raw.get_str("defaultDisplayName").map(Arc::from),
+                default_display_name: raw.get_str("defaultDisplayName").map(PrivateText::from),
             },
         };
         // Only the legacy marker goes: the encoder writes `listType` in its place (P5). Any other
@@ -939,7 +930,7 @@ mod tests {
             &mut KeyAlloc::new(),
         )
         .unwrap_err();
-        assert_eq!(e, DecodeError::DeviceSaid(Arc::from("InvalidService")));
+        assert_eq!(e, DecodeError::DeviceSaid(Detail::new("InvalidService")));
         let r = reply("<dict><key>Error</key><integer>5</integer></dict>");
         assert!(matches!(
             decode(
@@ -976,6 +967,6 @@ mod tests {
         let r = reply(&format!(
             "<dict><key>error</key><string>{long}</string></dict>"
         ));
-        assert_eq!(error_envelope(&r).unwrap().len(), 200);
+        assert_eq!(error_envelope(&r).unwrap().reveal().len(), 200);
     }
 }
