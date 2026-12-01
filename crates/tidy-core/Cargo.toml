@@ -17,12 +17,17 @@ unicode-segmentation.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+stats_alloc.workspace = true
 criterion.workspace = true
 # A fake SpringBoard that makes real readbacks for `compare` tests. It imports nothing from core.
 tidy-sim = { path = "../tidy-sim" }
 
 [[bench]]
 name = "layout"
+harness = false
+
+[[bench]]
+name = "payload"
 harness = false
 
 [[bench]]

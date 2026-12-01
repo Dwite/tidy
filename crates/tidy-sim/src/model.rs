@@ -247,6 +247,18 @@ pub enum IconKind {
     Folder(Vec<Vec<Icon>>),
 }
 
+/// What the sim matches an icon by when it lays out a page: a pin, a kept cell, an old page.
+///
+/// An item and a folder are different kinds, so no string makes one match the other. A folder has
+/// no id on the device (P35): its key is the content-derived id the sim makes for it, and an id
+/// that comes from the wire (a `fixedLocations` key) names an item only. Without the kind, an app
+/// whose id spells a folder's key took the folder's pin.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IconKey {
+    Item(String),
+    Folder(String),
+}
+
 /// One icon as SpringBoard stores it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Icon {
@@ -272,6 +284,15 @@ impl Icon {
 
     pub fn is_folder(&self) -> bool {
         matches!(self.kind, IconKind::Folder(_))
+    }
+
+    /// The key a page layout matches this icon by (see [`IconKey`]).
+    pub fn key(&self) -> IconKey {
+        if self.is_folder() {
+            IconKey::Folder(self.id.clone())
+        } else {
+            IconKey::Item(self.id.clone())
+        }
     }
 
     /// App-like ids that count as "on screen" for `ignored` purposes: apps and offloaded icons.
@@ -319,6 +340,11 @@ impl Page {
     /// Item ids in screen order.
     pub fn ids(&self) -> Vec<&str> {
         self.slots.iter().map(|s| s.icon.id.as_str()).collect()
+    }
+
+    /// Icon keys in screen order.
+    pub fn keys(&self) -> Vec<IconKey> {
+        self.slots.iter().map(|s| s.icon.key()).collect()
     }
 
     pub fn cells(&self) -> Vec<u8> {

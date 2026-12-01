@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use plist::stream::{BinaryReader, Event, OwnedEvent, XmlReader};
-use plist::{Dictionary, Value};
+use plist::{Date, Dictionary, Value};
 
 /// Bounds on one reply (G2).
 ///
@@ -38,9 +38,13 @@ use plist::{Dictionary, Value};
 /// `max_depth` and `max_nodes` bound the value we build. They do not bound memory that the
 /// `plist` binary reader allocates for its own offset table before it emits the first event.
 /// That allocation is bounded only by the input size.
+///
+/// `max_bytes` also bounds the value: the string, key and data bytes of every node, counted
+/// each time the parse emits it. A binary plist can point many times at one object, so a small
+/// input can expand to a large value. Every reference counts at its full size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeLimits {
-    /// Largest accepted input, in bytes.
+    /// Largest accepted input, in bytes, and largest expanded value (see above).
     pub max_bytes: usize,
     /// Deepest nesting of arrays and dictionaries. The root container is depth 1.
     pub max_depth: usize,
@@ -99,6 +103,27 @@ pub enum RawError {
     /// A binary 4-byte real that is a NaN. Widened to 8 bytes, two different NaNs read as one.
     #[error("binary plist holds a 4-byte NaN")]
     FloatNan,
+    /// The value the input expands to (shared references counted at full size) is over the limit.
+    #[error("plist expands to more than {max} bytes")]
+    ExpandsTooLarge { max: usize },
+    /// A date outside years 0000 to 9999. An XML plist cannot hold it.
+    #[error("plist has a date outside years 0000 to 9999")]
+    DateOutOfRange,
+}
+
+/// 0000-01-01T00:00:00Z, in seconds before the Unix epoch.
+pub(crate) const FIRST_XML_SECOND: u64 = 62_167_219_200;
+/// 9999-12-31T23:59:59Z, in seconds after the Unix epoch.
+pub(crate) const LAST_XML_SECOND: u64 = 253_402_300_799;
+
+/// Whether an XML plist can hold `d`: years 0000 to 9999, as RFC 3339 writes them. `plist`
+/// panics when it formats a date outside that range, so every date is checked before it is
+/// formatted or sent.
+pub(crate) fn date_in_xml_range(d: Date) -> bool {
+    match SystemTime::from(d).duration_since(UNIX_EPOCH) {
+        Ok(after) => after < Duration::from_secs(LAST_XML_SECOND + 1),
+        Err(e) => e.duration() <= Duration::from_secs(FIRST_XML_SECOND),
+    }
 }
 
 /// One reply: the bytes as the phone sent them, and their parse.
@@ -225,9 +250,87 @@ fn check_len(bytes: &[u8], limits: &DecodeLimits) -> Result<(), RawError> {
 }
 
 fn parse_binary(bytes: &[u8], limits: &DecodeLimits) -> Result<Value, RawError> {
+    binary_dates_in_range(bytes)?;
     let value = build_value(BinaryReader::new(Cursor::new(bytes)), limits)?;
     check_binary_scalars(bytes)?;
     Ok(value)
+}
+
+/// The objects a binary plist's offset table lists, each as the bytes from its marker on.
+/// `Err` when the trailer or the table does not fit the bytes.
+fn binary_objects(bytes: &[u8]) -> Result<impl Iterator<Item = &[u8]>, RawError> {
+    let bad = || shape_err("binary plist trailer is malformed");
+    let trailer = bytes
+        .len()
+        .checked_sub(32)
+        .and_then(|at| bytes.get(at..))
+        .ok_or_else(bad)?;
+    let be = |b: &[u8]| b.iter().fold(0u64, |n, &x| (n << 8) | u64::from(x));
+    let offset_size = usize::from(trailer[6]);
+    let objects = usize::try_from(be(&trailer[8..16])).map_err(|_| bad())?;
+    let table = usize::try_from(be(&trailer[24..32])).map_err(|_| bad())?;
+    if !(1..=8).contains(&offset_size) {
+        return Err(bad());
+    }
+    let table_end = objects
+        .checked_mul(offset_size)
+        .and_then(|n| n.checked_add(table))
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(bad)?;
+    Ok(bytes[table..table_end]
+        .chunks_exact(offset_size)
+        .map(move |entry| {
+            usize::try_from(be(entry))
+                .ok()
+                .and_then(|at| bytes.get(at..))
+                .unwrap_or_default()
+        }))
+}
+
+/// Every binary date is in years 0000 to 9999 and fits a `SystemTime` here (Windows starts at
+/// 1601). Run before the reader: `plist` fails such a date with an untyped error. A table that
+/// does not fit the bytes is left to the reader, which refuses it.
+fn binary_dates_in_range(bytes: &[u8]) -> Result<(), RawError> {
+    let Ok(objects) = binary_objects(bytes) else {
+        return Ok(());
+    };
+    for object in objects {
+        if let Some((0x33, rest)) = object.split_first()
+            && let Some(raw) = rest.first_chunk::<8>()
+            && !f64_in_range(f64::from_be_bytes(*raw) + PLIST_EPOCH.as_secs_f64())
+        {
+            return Err(RawError::DateOutOfRange);
+        }
+    }
+    Ok(())
+}
+
+/// [`FIRST_XML_SECOND`] and one past [`LAST_XML_SECOND`], as `f64`, after the Unix epoch.
+const FIRST_F64: f64 = -62_167_219_200.0;
+const END_F64: f64 = 253_402_300_800.0;
+
+/// A date `before` seconds before the Unix epoch, plus a second for a fraction, fits a
+/// `SystemTime` (Windows starts at 1601).
+fn holds_before_epoch(before: Duration) -> bool {
+    before
+        .checked_add(Duration::from_secs(1))
+        .and_then(|d| UNIX_EPOCH.checked_sub(d))
+        .is_some()
+}
+
+/// `unix` seconds after the Unix epoch is in years 0000 to 9999 and fits a `SystemTime` here.
+fn f64_in_range(unix: f64) -> bool {
+    // NaN is in no range.
+    (FIRST_F64..END_F64).contains(&unix)
+        && (unix >= 0.0 || Duration::try_from_secs_f64(-unix).is_ok_and(holds_before_epoch))
+}
+
+/// [`f64_in_range`] for whole seconds.
+fn int_in_range(unix: i64) -> bool {
+    let first = i64::try_from(FIRST_XML_SECOND).map_or(i64::MIN, |s| -s);
+    let last = i64::try_from(LAST_XML_SECOND).unwrap_or(i64::MAX);
+    (first..=last).contains(&unix)
+        && (unix >= 0 || holds_before_epoch(Duration::from_secs(unix.unsigned_abs())))
 }
 
 /// 2001-01-01T00:00:00Z, the epoch of binary plist dates, in Unix seconds.
@@ -253,28 +356,10 @@ pub(crate) fn plist_seconds(t: SystemTime) -> f64 {
 /// object the offset table lists is checked, also one no reference reaches.
 fn check_binary_scalars(bytes: &[u8]) -> Result<(), RawError> {
     let bad = || shape_err("binary plist trailer is malformed");
-    let trailer = bytes
-        .len()
-        .checked_sub(32)
-        .and_then(|at| bytes.get(at..))
-        .ok_or_else(bad)?;
-    let be = |b: &[u8]| b.iter().fold(0u64, |n, &x| (n << 8) | u64::from(x));
-    let offset_size = usize::from(trailer[6]);
-    let objects = usize::try_from(be(&trailer[8..16])).map_err(|_| bad())?;
-    let table = usize::try_from(be(&trailer[24..32])).map_err(|_| bad())?;
-    if !(1..=8).contains(&offset_size) {
-        return Err(bad());
-    }
-    let table_end = objects
-        .checked_mul(offset_size)
-        .and_then(|n| n.checked_add(table))
-        .filter(|&end| end <= bytes.len())
-        .ok_or_else(bad)?;
-    for entry in bytes[table..table_end].chunks_exact(offset_size) {
-        let at = usize::try_from(be(entry)).map_err(|_| bad())?;
-        if bytes.get(at) == Some(&0x22) {
-            let raw: [u8; 4] = bytes
-                .get(at + 1..at + 5)
+    for object in binary_objects(bytes)? {
+        if object.first() == Some(&0x22) {
+            let raw: [u8; 4] = object
+                .get(1..5)
                 .and_then(|b| b.try_into().ok())
                 .ok_or_else(bad)?;
             if f32::from_be_bytes(raw).is_nan() {
@@ -282,11 +367,11 @@ fn check_binary_scalars(bytes: &[u8]) -> Result<(), RawError> {
             }
             continue;
         }
-        if bytes.get(at) != Some(&0x33) {
+        if object.first() != Some(&0x33) {
             continue;
         }
-        let raw: [u8; 8] = bytes
-            .get(at + 1..at + 9)
+        let raw: [u8; 8] = object
+            .get(1..9)
             .and_then(|b| b.try_into().ok())
             .ok_or_else(bad)?;
         let secs = f64::from_be_bytes(raw);
@@ -518,7 +603,13 @@ fn check_xml_scalar(kind: XmlScalar, text: &str) -> Result<(), RawError> {
             }
         }
         XmlScalar::Date => {
-            if !strict_xml_date(text) || !xml_date_kept(text) {
+            // In range before `xml_date_kept` reads it: `plist` panics on a date whose offset
+            // moves it past year 9999 in UTC.
+            let unix = xml_date_seconds(text).ok_or(RawError::XmlDate)?;
+            if !int_in_range(unix) {
+                return Err(RawError::DateOutOfRange);
+            }
+            if !xml_date_kept(text) {
                 return Err(RawError::XmlDate);
             }
         }
@@ -544,45 +635,63 @@ fn xml_date_kept(s: &str) -> bool {
     kept == written
 }
 
-/// `YYYY-MM-DDTHH:MM:SS[.f{1,9}](Z|±HH:MM)`, hours under 24, minutes and seconds under 60.
-fn strict_xml_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    let num = |from: usize, to: usize| -> Option<u32> {
+/// The whole seconds after the Unix epoch (negative before it) of a date in the strict form
+/// `YYYY-MM-DDTHH:MM:SS[.f{1,9}](Z|±HH:MM)`: months 1 to 12, days 1 to 31, hours under 24,
+/// minutes and seconds under 60. A fraction is cut, which [`int_in_range`] allows for. `None`
+/// for any other text.
+fn xml_date_seconds(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    let num = |from: usize, to: usize| -> Option<i64> {
         let part = b.get(from..to)?;
         part.iter()
             .all(u8::is_ascii_digit)
-            .then(|| part.iter().fold(0, |n, &d| n * 10 + u32::from(d - b'0')))
+            .then(|| part.iter().fold(0, |n, &d| n * 10 + i64::from(d - b'0')))
     };
     let at = |i: usize, c: u8| b.get(i) == Some(&c);
-    let head = num(0, 4).is_some()
-        && at(4, b'-')
-        && num(5, 7).is_some()
-        && at(7, b'-')
-        && num(8, 10).is_some()
-        && at(10, b'T')
-        && num(11, 13).is_some_and(|h| h < 24)
-        && at(13, b':')
-        && num(14, 16).is_some_and(|m| m < 60)
-        && at(16, b':')
-        && num(17, 19).is_some_and(|s| s < 60);
-    if !head {
-        return false;
+    let seps = at(4, b'-') && at(7, b'-') && at(10, b'T') && at(13, b':') && at(16, b':');
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    let fields = (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour < 24
+        && minute < 60
+        && second < 60;
+    if !seps || !fields {
+        return None;
     }
-    let mut i = 19;
-    if at(i, b'.') {
-        let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let mut end = 19;
+    if at(end, b'.') {
+        let digits = b[end + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
         if !(1..=9).contains(&digits) {
-            return false;
+            return None;
         }
-        i += 1 + digits;
+        end += 1 + digits;
     }
-    match b.get(i..) {
-        Some(b"Z") => true,
+    let offset = match b.get(end..) {
+        Some(b"Z") => 0,
         Some(&[sign, _, _, b':', _, _]) if sign == b'+' || sign == b'-' => {
-            num(i + 1, i + 3).is_some_and(|h| h < 24) && num(i + 4, i + 6).is_some_and(|m| m < 60)
+            let (oh, om) = (num(end + 1, end + 3)?, num(end + 4, end + 6)?);
+            if oh >= 24 || om >= 60 {
+                return None;
+            }
+            (oh * 3600 + om * 60) * if sign == b'-' { -1 } else { 1 }
         }
-        _ => false,
-    }
+        _ => return None,
+    };
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date (H. Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// One frame of the heap stack used while building a value.
@@ -609,6 +718,7 @@ fn build_value(
     let mut stack: Vec<Frame> = Vec::new();
     let mut root: Option<Value> = None;
     let mut nodes = 0usize;
+    let mut expanded = 0usize;
 
     for event in events {
         let event = event.map_err(|e| plist_err(&e))?;
@@ -616,6 +726,17 @@ fn build_value(
         if nodes > limits.max_nodes {
             return Err(RawError::TooManyNodes {
                 max: limits.max_nodes,
+            });
+        }
+        // A shared object is emitted once per reference, so this counts it at full size each time.
+        expanded = expanded.saturating_add(match &event {
+            Event::Data(d) => d.len(),
+            Event::String(s) => s.len(),
+            _ => 1,
+        });
+        if expanded > limits.max_bytes {
+            return Err(RawError::ExpandsTooLarge {
+                max: limits.max_bytes,
             });
         }
         let value = match event {
@@ -645,7 +766,8 @@ fn build_value(
             },
             Event::Boolean(b) => Value::Boolean(b),
             Event::Data(d) => Value::Data(d.into_owned()),
-            Event::Date(d) => Value::Date(d),
+            Event::Date(d) if date_in_xml_range(d) => Value::Date(d),
+            Event::Date(_) => return Err(RawError::DateOutOfRange),
             Event::Integer(i) => Value::Integer(i),
             Event::Real(r) => Value::Real(r),
             Event::String(s) => Value::String(s.into_owned()),
@@ -1047,6 +1169,59 @@ mod tests {
 
     fn xml(body: &str) -> Bytes {
         xml_body_to_binary(body)
+    }
+
+    #[test]
+    fn xml_date_seconds_reads_the_strict_form() {
+        let at = xml_date_seconds;
+        assert_eq!(at("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(at("2001-01-01T00:00:00Z"), Some(978_307_200));
+        assert_eq!(at("2026-09-01T10:00:01.375Z"), Some(1_788_256_801));
+        assert_eq!(at("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(at("0000-01-01T00:00:00Z"), Some(-62_167_219_200));
+        assert_eq!(at("9999-12-31T23:59:59Z"), Some(253_402_300_799));
+        for bad in [
+            "",
+            "2026-09-01",
+            "2026-09-01T10:00:01",
+            "2026-13-01T10:00:01Z",
+            "2026-09-00T10:00:01Z",
+            "2026-09-01T10:00:01.Z",
+            "2026-09-01T10:00:01.1234567891Z",
+            " 2026-09-01T10:00:01Z",
+            "2026-09-01T10:00:01+0100",
+            "2026-09-01t10:00:01Z",
+            "2026-09-01T10:00:60Z",
+        ] {
+            assert_eq!(at(bad), None, "{bad}");
+        }
+    }
+
+    /// Round 2 of PR 11: an offset that moves a date past year 9999 (or before year 0000) in
+    /// UTC panicked inside `plist`. A typed error now, before `plist` reads the date.
+    #[test]
+    fn an_xml_offset_across_the_range_is_a_typed_error() {
+        for (d, ok) in [
+            ("9999-12-31T22:30:00-01:00", true),
+            ("9999-12-31T23:30:00-01:00", false),
+            ("0000-01-01T01:30:00+01:00", true),
+            ("0000-01-01T00:30:00+01:00", false),
+        ] {
+            // Windows cannot hold year 0, so there the early dates are out of range too.
+            if d.starts_with("0000")
+                && UNIX_EPOCH
+                    .checked_sub(Duration::from_secs(FIRST_XML_SECOND + 1))
+                    .is_none()
+            {
+                continue;
+            }
+            let got = RawMessage::parse(xml_text(&format!("<date>{d}</date>")));
+            if ok {
+                assert!(got.is_ok(), "{d}: {got:?}");
+            } else {
+                assert_eq!(got.unwrap_err(), RawError::DateOutOfRange, "{d}");
+            }
+        }
     }
 
     #[test]

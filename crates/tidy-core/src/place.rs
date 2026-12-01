@@ -232,6 +232,114 @@ fn first_fit(
     Ok(placed.iter().flatten().copied().collect())
 }
 
+/// What placement needs to know of one item of a page list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Footing {
+    /// `None` when the item cannot be sized (P37).
+    pub(crate) shape: Option<Shape>,
+    /// A widget, a stack or any other widget-like item (P25 moves them).
+    pub(crate) widget: bool,
+    /// The cell the item is pinned to, if any.
+    pub(crate) pin: Option<Cell>,
+}
+
+/// How the unpinned items of a list find their cells. Pinned items take their cells first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// The lowest free cell, from the top of the page: a later small item can fill a hole an
+    /// earlier widget left ([`place_page`], the comparator's rule).
+    FirstFit,
+    /// The first free cell at or after the cell of the item before it; a pin moves that point
+    /// forward. The rule of the fake SpringBoard (`tidy-sim` `place`), which a read's screen
+    /// order fits.
+    InOrder,
+}
+
+/// The cell of each item of a list under `rule`. `None` when a pin leaves the grid or overlaps
+/// another, or an item finds no free cell.
+pub(crate) fn cells_by(
+    fp: &Footprints,
+    shapes: &[Shape],
+    pins: &[Option<Cell>],
+    rule: Rule,
+) -> Option<Vec<Cell>> {
+    let total = fp.cells();
+    let mut occupied = 0u32;
+    let mut placed: Vec<Option<Cell>> = vec![None; shapes.len()];
+    for (i, pin) in pins.iter().enumerate() {
+        if let Some(cell) = *pin {
+            let m = fp.mask(shapes[i], cell)?;
+            if occupied & m != 0 {
+                return None;
+            }
+            occupied |= m;
+            placed[i] = Some(cell);
+        }
+    }
+    let mut cursor = 0u8;
+    for (i, shape) in shapes.iter().enumerate() {
+        if let Some(c) = placed[i] {
+            cursor = cursor.max(c.get());
+            continue;
+        }
+        let from = if rule == Rule::InOrder { cursor } else { 0 };
+        let (c, m) = (from..total).find_map(|c| {
+            let m = fp.mask(*shape, Cell::new(c)?)?;
+            (occupied & m == 0).then_some((c, m))
+        })?;
+        occupied |= m;
+        cursor = c;
+        placed[i] = Cell::new(c);
+    }
+    placed.into_iter().collect()
+}
+
+/// The placement-provability predicate (`selfcheck::Keep` rule K8): the items of one page list,
+/// in the order they go out, land where tidy expects and read back in the same order. It holds
+/// when
+///
+/// 1. every item has a known footprint;
+/// 2. the list fits the grid under both rules tidy knows, [`Rule::FirstFit`] and
+///    [`Rule::InOrder`], and the two give the same cells: which one the phone uses is `[inf]`
+///    (P16), so a page they disagree on is unproven;
+/// 3. those cells rise in list order, so a read lists the items in the order sent (P19);
+/// 4. a page with a widget-like item holds nothing else. SpringBoard may move the widgets of a
+///    page it lays out again (P25), and no device evidence says when or how, so a page with a
+///    widget and any other item is unproven: a lone item is the only list no reorder changes.
+///
+/// # P25, the future relaxation
+///
+/// What is known of P25 comes from IS (`state.py:393-429`) and the fake SpringBoard
+/// (`tidy-sim` `apply::reflow`): a page with 20 or more cells in use is laid out again with its
+/// widgets first, in reverse order, then the other items. Under that rule a page with fewer
+/// than 20 cells in use, or with one widget that is already first, keeps its order, and round 3
+/// accepted both. Neither the 20-cell trigger nor "a leading widget stays put" has been seen on
+/// a phone, so rule 4 refuses them until a device test shows them. With that evidence, rule 4
+/// can become: on a page with 20 or more cells in use, at most one widget-like item, and it is
+/// first. A real phone without widgets never meets rule 4.
+pub(crate) fn placement_provable(grid: &Grid, items: &[Footing]) -> bool {
+    let Some(shapes) = items
+        .iter()
+        .map(|f| f.shape)
+        .collect::<Option<Vec<Shape>>>()
+    else {
+        return false;
+    };
+    let fp = table_for(grid);
+    if fp.cells() == 0 {
+        return false;
+    }
+    let pins: Vec<Option<Cell>> = items.iter().map(|f| f.pin).collect();
+    let (Some(first), Some(in_order)) = (
+        cells_by(&fp, &shapes, &pins, Rule::FirstFit),
+        cells_by(&fp, &shapes, &pins, Rule::InOrder),
+    ) else {
+        return false;
+    };
+    let may_reflow = items.len() > 1 && items.iter().any(|f| f.widget);
+    first == in_order && first.windows(2).all(|w| w[0] < w[1]) && !may_reflow
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

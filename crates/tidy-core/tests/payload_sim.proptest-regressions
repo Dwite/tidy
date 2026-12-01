@@ -1,0 +1,19 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 099ff0205e90841a80107cf4f3736f87150a6c3a878721d7a871d8de1f0ca2b9 # shrinks to (p, seed, pages, folders, widgets, _s) = (0, 71952975538385608, 1, 0, 0, []), pins = [(1, 0)]
+cc 27499623099b9caaf2a86ba416e58510bbfac9c8b23d932e565f8371b75ff4ca # shrinks to (p, seed, pages, folders, widgets, _s) = (0, 0, 1, 0, 0, [])
+cc 03cf0725cea7f18390fc8ef843b7bcd41830814cbfc2a9b29bee8d4bd73d1d78 # shrinks to ((0, 8091835353289099509, 5, 3, 1, [(249, 0, 0, 0)]), Twist { bare: None, legacy: false, future: None, drop_page: Some(30297), drop_opaque: false, dup: Some((12408, 833)), no_id: None, empty_subpage: None, icon_type: None, unique: None, drift: None, app_type: None }, false)
+cc 9b2499abe8c535eeeb7e79ee5f2293f518c8dc2f07491129b6bf7c6755bd12ed # shrinks to (p, seed, pages, folders, widgets, steps) = (0, 3793925863331912509, 1, 0, 1, [])
+cc c8327672f11d3204642f61bf69630c59a8c750f987b3ec44881b7eb78ecf401d # shrinks to (p, seed, pages, folders, widgets, steps) = (0, 9814517688535220918, 1, 0, 0, [])
+cc 9d293e424c19fb11591117bb3874c18c898fef03c46af88db7bfaf0ddf6b6a61 # shrinks to case = (0, 122117513784749780, 1, 2, 0, [])
+cc 3af5d0b39699f9bbb775c72b6ca8fe32c8c13f68bcae344df41b6e572f8ac403 # shrinks to case = (0, 1926974701201588707, 1, 2, 2, [])
+cc 8af8a249f4c506c7c0630a710e90d145bb6e22406657fef5f92f8139c85c3dc7 # shrinks to case = (0, 1965219263578515359, 1, 2, 1, [])
+cc ed328055385b305387b9781bf1623a035b9692f292f91c35d28c264472699056 # shrinks to case = (2, 743752628103958970, 3, 0, 0, [])
+cc 6db65fbf5e0506ae8f4da64689249ed4b7575cc2492fb59db4fdb565746d265c # shrinks to case = (2, 16369739091938389896, 2, 0, 2, [])
+cc 37625f98db9bbc17cd38e256ee5a89f411b564b2f1d7296fab44e0c4c7200486 # shrinks to case = (2, 500046503561317576, 3, 0, 1, [(0, 0, 0, 0)])
+cc 5907d553073d6a0ccc3b708444c42cf3a6ad924862c45bb6c78950bc478b9510 # shrinks to ((0, 4212789666190322864, 1, 0, 0, []), Twist { bare: None, legacy: false, future: None, drop_page: None, drop_opaque: false, dup: None, no_id: None, empty_subpage: None, icon_type: None, unique: None, drift: None, app_type: None, id_less_widget: None, crowd: None, unreported_clip: true }, false)
+cc 2ea8d95faa871d5eb47ee68853914355de964fa54ad56e7465bf245882f1c77c # shrinks to ((0, 2333791036211337840, 1, 0, 0, [(8, 35, 0, 0)]), Twist { bare: None, legacy: false, future: None, drop_page: None, drop_opaque: false, dup: None, no_id: None, empty_subpage: None, icon_type: None, unique: None, drift: None, app_type: None, id_less_widget: None, crowd: None, unreported_clip: true }, false)

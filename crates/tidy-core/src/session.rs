@@ -28,8 +28,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::Bytes;
-
 use crate::change::{Conflict, ConflictReason, refused, replay};
 use crate::compare::{Mismatch, ReadbackPolicy, Site, TargetHeld, Verdict, WriteFacts, compare};
 use crate::decode::{DecodeError, DecodeNote, Prev, decode, error_envelope};
@@ -41,10 +39,11 @@ use crate::layout::{Grid, Layout};
 use crate::looks::{Looks, digest};
 use crate::raw::RawReply;
 
-/// The reply and grid a base was decoded from, and the notes of that decode.
+/// The reply and grid a base was decoded from, and the notes of that decode. A write sends
+/// locked pages back out of the reply (G3), so it is only ever set with the base.
 #[derive(Debug)]
 struct Source {
-    bytes: Bytes,
+    reply: RawReply,
     grid: Arc<Grid>,
     notes: Vec<DecodeNote>,
 }
@@ -52,7 +51,7 @@ struct Source {
 impl Source {
     fn new(reply: &RawReply, grid: Arc<Grid>, notes: &[DecodeNote]) -> Self {
         Self {
-            bytes: reply.bytes().clone(),
+            reply: reply.clone(),
             grid,
             notes: notes.to_vec(),
         }
@@ -166,7 +165,7 @@ impl Session {
         grid: Arc<Grid>,
     ) -> Result<(Vec<DecodeNote>, Vec<Conflict>), DecodeError> {
         self.observe();
-        if *reply.bytes() == self.source.bytes && *grid == *self.source.grid {
+        if reply.bytes() == self.source.reply.bytes() && *grid == *self.source.grid {
             return Ok((self.source.notes.clone(), Vec::new()));
         }
         let old = self.base.clone();
@@ -297,6 +296,11 @@ impl Session {
     /// The last layout read from the phone.
     pub fn base(&self) -> &Layout {
         &self.base
+    }
+
+    /// The reply [`Session::base`] was decoded from.
+    pub fn base_reply(&self) -> &RawReply {
+        &self.source.reply
     }
 
     pub fn can_undo(&self) -> bool {

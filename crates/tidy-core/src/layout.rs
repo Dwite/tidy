@@ -115,6 +115,10 @@ pub enum GridSource {
     Mixed,
 }
 
+/// Most pages a phone keeps (P15). iOS drops every page after the 15th of a write, so a write is
+/// capped here whatever a grid says: [`Grid::page_cap`].
+pub const DEVICE_MAX_PAGES: u8 = 15;
+
 /// Grid limits of one phone. Plain data in PR 1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Grid {
@@ -123,6 +127,8 @@ pub struct Grid {
     pub dock_slots: u8,
     /// Icons per folder page. Unverified, OQ10.
     pub folder_page_slots: u8,
+    /// Pages the grid reports. A write is held to [`Grid::page_cap`], never more than
+    /// [`DEVICE_MAX_PAGES`].
     pub max_pages: u8,
     pub source: GridSource,
 }
@@ -135,7 +141,7 @@ impl Default for Grid {
             rows: 6,
             dock_slots: 4,
             folder_page_slots: 9,
-            max_pages: 15,
+            max_pages: DEVICE_MAX_PAGES,
             source: GridSource::Defaults,
         }
     }
@@ -145,6 +151,12 @@ impl Grid {
     /// Cells on one page.
     pub fn cells(&self) -> u16 {
         u16::from(self.cols) * u16::from(self.rows)
+    }
+
+    /// Most pages a write may carry: `max_pages`, never more than [`DEVICE_MAX_PAGES`] (P15). A
+    /// grid read from metrics may report more; the phone still drops the pages after the 15th.
+    pub fn page_cap(&self) -> u8 {
+        self.max_pages.min(DEVICE_MAX_PAGES)
     }
 }
 
