@@ -128,12 +128,20 @@ fn sorted(mut v: Vec<P>) -> Vec<String> {
 /// What the sim must have read back for `expected`, modulo the documented tolerances:
 ///
 /// - dates are whole seconds, folder and widget key order is the sim's;
-/// - a pinned page keeps its items, and the sim put each pinned item at its cell (P19);
+/// - a pinned page keeps its items (P19);
+/// - the sim put every item, pinned or not, on the cell the draft gives it, except on a page
+///   the draft sends without pins while the phone held a pin or gap on it, on a profile that keeps
+///   them (`ideal`; see [`held_cells`]);
 /// - round 3: no reorder is tolerated, `WidgetsReflowed` (P25) included: K8 refuses a page the
 ///   sim would reorder, so an accepted page reads back in the order sent;
 /// - a stack's chosen element is not compared (P14).
-fn same_layout(expected: &Layout, actual: &Layout, dev: &SimDevice) -> Result<(), String> {
-    same_layout_with(expected, actual, dev, &|i| {
+fn same_layout(
+    expected: &Layout,
+    actual: &Layout,
+    dev: &SimDevice,
+    held: &BTreeSet<String>,
+) -> Result<(), String> {
+    same_layout_with(expected, actual, dev, held, &|i| {
         Err(format!(
             "page {i} is locked; this check has no source for it"
         ))
@@ -145,6 +153,7 @@ fn same_layout_with(
     expected: &Layout,
     actual: &Layout,
     dev: &SimDevice,
+    held: &BTreeSet<String>,
     locked: &dyn Fn(usize) -> Result<(), String>,
 ) -> Result<(), String> {
     let (ed, ad): (Vec<P>, Vec<P>) = (
@@ -172,32 +181,90 @@ fn same_layout_with(
             if sorted(ep) != sorted(ap) {
                 return Err(format!("pinned page {i} has other items"));
             }
-            pinned_cells(e, &dev.state().pages[i])?;
         } else if ep != ap {
             return Err(format!("page {i} differs:\n want {ep:#?}\n got  {ap:#?}"));
+        }
+        // A read shows the order only (P18), so the sim's own cells are checked.
+        let kept = e.pins().is_empty() && e.tiles().iter().any(|t| held.contains(&core_key(t)));
+        if !kept {
+            same_cells(e, &dev.state().pages[i]).map_err(|m| format!("page {i}: {m}"))?;
         }
     }
     Ok(())
 }
 
-fn pinned_cells(want: &tidy_core::Page, sim: &tidy_sim::Page) -> Result<(), String> {
-    for (id, cell) in want.pins().iter() {
-        let ItemId::Display(d) = id else {
-            return Err("a pin without a display id".to_owned());
-        };
-        let at = sim
-            .slots
-            .iter()
-            .find(|s| s.icon.id == d.as_str())
-            .map(|s| s.cell);
-        if at != Some(cell.get()) {
-            return Err(format!(
-                "pin for {d} wanted cell {}, sim has {at:?}",
-                cell.get()
-            ));
-        }
+/// The items of every page whose cells the phone holds before a write (a pin, or a gap), on a
+/// profile that keeps them when a write sends the page without pins (`ideal`). Empty on the iOS
+/// profiles, which close the gaps (P18).
+///
+/// The documented limit in `selfcheck` (round-5 finding 2): tidy cannot read pins, and writes
+/// carry only the draft's own. On `ideal` an unchanged page sent without pins keeps the cells
+/// the phone held, so every item after a held pin keeps its old cell too: the exclusion is the
+/// whole page, not only the pinned item, and its order is still checked. A gap with no pin is
+/// a sim fixture's (`widgets_alone` moves a widget off a packed page); the phone leaves a gap
+/// only behind a pin.
+fn held_cells(dev: &SimDevice) -> BTreeSet<String> {
+    if dev.quirks().gaps_close_without_pins {
+        return BTreeSet::new();
     }
-    Ok(())
+    let cols = dev.state().grid.cols();
+    dev.state()
+        .pages
+        .iter()
+        .filter(|p| !p.pins.is_empty() || p.has_gap(cols))
+        .flat_map(|p| p.slots.iter().map(|s| sim_key(&s.icon)))
+        .collect()
+}
+
+/// What a tile of a core page and a slot of a sim page are matched by: the wire id of an item,
+/// the member ids of a folder (P35: a folder has no id).
+fn core_key(t: &Tile) -> String {
+    match t {
+        Tile::Folder(f) => {
+            let members: Vec<String> = f
+                .icons()
+                .map(|i| wire_id(i.id(), i.raw().as_dictionary()))
+                .collect();
+            format!("folder:{}", members.join(","))
+        }
+        Tile::Icon(i) => wire_id(i.id(), i.raw().as_dictionary()),
+        Tile::Widget(w) => wire_id(w.id(), w.raw().as_dictionary()),
+        Tile::Opaque(o) => wire_id(o.id(), o.raw().as_dictionary()),
+    }
+}
+
+fn sim_key(icon: &tidy_sim::Icon) -> String {
+    match &icon.kind {
+        tidy_sim::IconKind::Folder(pages) => {
+            let members: Vec<&str> = pages.iter().flatten().map(|c| c.id.as_str()).collect();
+            format!("folder:{}", members.join(","))
+        }
+        _ => icon.id.clone(),
+    }
+}
+
+/// Every tile of `want` is on the cell `place_page` gives it, in the sim's state.
+fn same_cells(want: &tidy_core::Page, sim: &tidy_sim::Page) -> Result<(), String> {
+    let cells = place_page(&tidy_core::Grid::default(), want.tiles(), want.pins())
+        .map_err(|e| format!("the draft does not place: {e:?}"))?;
+    let mut want: Vec<(String, u8)> = want
+        .tiles()
+        .iter()
+        .zip(cells)
+        .map(|(t, c)| (core_key(t), c.get()))
+        .collect();
+    let mut got: Vec<(String, u8)> = sim
+        .slots
+        .iter()
+        .map(|s| (sim_key(&s.icon), s.cell))
+        .collect();
+    want.sort();
+    got.sort();
+    if want == got {
+        Ok(())
+    } else {
+        Err(format!("cells differ:\n want {want:?}\n got  {got:?}"))
+    }
 }
 
 // ---- edits ------------------------------------------------------------------------------------
@@ -444,6 +511,7 @@ fn agree(case: &Case, flags: WireFlags, allow: Allow, prune: bool) -> Result<(),
     }
     prop_assert!(built.is_ok(), "{:?}", built.err());
     let built = built.unwrap();
+    let held = held_cells(&dev);
     let notes = send(&mut dev, &built);
     let bad: Vec<_> = notes.iter().filter(|n| is_failure(n)).collect();
     prop_assert!(
@@ -452,7 +520,7 @@ fn agree(case: &Case, flags: WireFlags, allow: Allow, prune: bool) -> Result<(),
         shapes(&target)
     );
     let back = read(&mut dev);
-    let same = same_layout(&target, back.layout(), &dev);
+    let same = same_layout(&target, back.layout(), &dev, &held);
     prop_assert!(same.is_ok(), "{}", same.unwrap_err());
     Ok(())
 }
@@ -1284,6 +1352,7 @@ fn refuse_or_land(
         return Ok(false);
     };
     let unreported = !dev.state().unreported_web.is_empty();
+    let held = held_cells(&dev);
     let notes = send(&mut dev, &built);
     let stray = notes
         .iter()
@@ -1328,7 +1397,7 @@ fn refuse_or_land(
             Err(format!("locked page {i}: want {want:?}, got {got:?}"))
         }
     };
-    let same = same_layout_with(&target, back.layout(), &dev, &locked);
+    let same = same_layout_with(&target, back.layout(), &dev, &held, &locked);
     prop_assert!(same.is_ok(), "{}\n{:?}", same.unwrap_err(), t);
     Ok(true)
 }
@@ -1364,6 +1433,10 @@ fn readback(
 /// empty page, unknown `iconType` values, malformed `uniqueIdentifier` values; the phone drops
 /// or adds an app or reports an unknown `ApplicationType`; targets include layouts `validate`
 /// refuses.
+///
+/// "The target" includes the sim's own cell of every item, not only the order a read shows
+/// (P18), with one limit: on the `ideal` profile a page the draft sends without pins, where the
+/// phone held a pin or gap, is checked for order only (see [`held_cells`], round-5 finding 2).
 ///
 /// The one exclusion is P25: a web clip the phone held unreported and put on a page after the
 /// write. It is skipped only when the sim's unreported-clip store was not empty, and then the

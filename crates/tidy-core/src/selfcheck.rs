@@ -18,7 +18,16 @@
 //! id on the phone. [`validate`](crate::validate()) runs the same [`Keep`] rules on each item,
 //! so a refusal names the item where it can.
 //!
-//! One change is outside the contract (P25): the phone may hold a web clip that no read shows,
+//! A pin the phone holds and the draft drops is outside the contract (PR 11 round 5, finding
+//! 2). Tidy cannot read pins (P18), so a draft carries only the pins it adds, and a write
+//! carries only the draft's. When the phone held an item pinned and the draft sends its page
+//! without pins, the sim's `ideal` profile keeps the pin the payload no longer carries (the
+//! item stays on its old cell), and the three iOS profiles drop it and close the gap. Rule 1
+//! compares the payload with the draft, and the readback shows the order only, not the cells,
+//! so neither can tell the two apart. Pinning every item on every write would close the gap, but it changes
+//! how the phone reflows after an app is deleted (untested), and the user chose normal reflow.
+//!
+//! One other change is outside the contract (P25): the phone may hold a web clip that no read shows,
 //! and put it on a page after the write, a lone widget's page included (the sim's
 //! `stray_web_clips`). Neither the source read nor the inventory can reveal it, so no check
 //! before the write can see it. The readback reports it: the comparator names it as

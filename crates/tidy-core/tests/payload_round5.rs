@@ -1,6 +1,7 @@
 //! Regression tests for the fifth review of the write path (PR 11). Each fails on a8304c3: a
 //! payload the self-check accepted read back changed on a sim profile, or the write path
-//! allocated past the write limit before it refused. All ids are fake.
+//! allocated past the write limit before it refused. Finding 2 is a documented limit instead:
+//! its test pins the sim's behaviour per profile. All ids are fake.
 
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
@@ -10,10 +11,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use plist::{Dictionary, Value};
-use sim_kit::{Read, inventory, plan};
+use sim_kit::{Read, inventory, plan, read, send, uuids};
 use tidy_core::item::WIDGET_KEYS_REWRITTEN;
-use tidy_core::{Grid, KeepRule, RawReply, Session, Violation, WireFlags};
-use tidy_sim::{App, Quirks, SbState, SetOutcome, SimDevice};
+use tidy_core::{
+    Cell, DisplayId, Grid, ItemId, KeepRule, RawReply, Session, Violation, WireFlags, build_payload,
+};
+use tidy_sim::fixture::gapped_page;
+use tidy_sim::{App, Icon, Quirks, SbState, SetOutcome, SimDevice};
 
 fn s(v: &str) -> Value {
     Value::String(v.to_owned())
@@ -241,4 +245,70 @@ fn r5_f1_the_sim_rewrites_only_the_keys_core_lists() {
     // Each listed key is one the sim does rewrite: the table is not wider than the evidence.
     let listed: BTreeSet<String> = WIDGET_KEYS_REWRITTEN.map(str::to_owned).into();
     assert_eq!(seen_rewrite, listed);
+}
+
+// ---- 2: a pin the phone holds and the draft drops (documented limit) ---------------------------
+
+/// Finding 2, kept as a documented limit (user decision 2026-12-01: writes carry only the
+/// draft's pins). The phone holds `x.b` pinned at cell 8; a read shows neither the pin nor the
+/// gap (P18). The draft pins it at 8, then unpins it: the target is two apps, unpinned. The
+/// page goes out without pins. The iOS profiles close the gap (`[0, 1]`); the `ideal` profile
+/// keeps the pin the payload no longer carries (`[0, 8]`). The readback order is the target on
+/// every profile, so the readback cannot tell. See the self-check module docs.
+///
+/// This pins the sim's behaviour per profile: a change in it fails here.
+#[test]
+fn r5_f2_a_dropped_pin_lands_per_profile_as_documented() {
+    for (name, quirks) in Quirks::profiles() {
+        let mut state = SbState::empty();
+        for id in ["x.a", "x.b"] {
+            state.install(App::user(id, "Fake"));
+        }
+        let page = gapped_page(
+            &mut state,
+            vec![Icon::app("x.a"), Icon::app("x.b")],
+            &[0, 8],
+        );
+        state.pages = vec![page];
+        let mut dev = SimDevice::new(state, quirks);
+        let src = read(&mut dev);
+        let inv = inventory(&dev);
+        let mut session = Session::read(&src.reply, Arc::new(Grid::default()))
+            .unwrap()
+            .0;
+        let b = ItemId::Display(DisplayId::parse("x.b").unwrap());
+        session.pin(&b, Cell::new(8).unwrap()).unwrap();
+        session.unpin(&b).unwrap();
+        let v = plan(&src, &inv, session.layout(), WireFlags::default()).unwrap();
+        let built = build_payload(&v, &inv, &mut uuids()).unwrap();
+        let wire = built.state().as_dictionary().unwrap();
+        assert!(!wire.contains_key("listMetadata"), "{name}");
+        send(&mut dev, &built);
+        let cells: Vec<(String, u8)> = dev.state().pages[0]
+            .slots
+            .iter()
+            .map(|s| (s.icon.id.clone(), s.cell))
+            .collect();
+        let b_at = if name == "ideal" { 8 } else { 1 };
+        assert_eq!(
+            cells,
+            [("x.a".to_owned(), 0), ("x.b".to_owned(), b_at)],
+            "{name}"
+        );
+        let back = read(&mut dev);
+        let order: Vec<ItemId> = back.layout().pages()[0]
+            .tiles()
+            .iter()
+            .map(tidy_core::Tile::id)
+            .collect();
+        assert_eq!(
+            order,
+            session.layout().pages()[0]
+                .tiles()
+                .iter()
+                .map(tidy_core::Tile::id)
+                .collect::<Vec<_>>(),
+            "{name}"
+        );
+    }
 }

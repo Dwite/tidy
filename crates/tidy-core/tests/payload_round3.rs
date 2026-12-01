@@ -347,6 +347,12 @@ fn r3_f1_a_real_phone_round_trip_is_accepted() {
         // The web apps' owner is a separate app, not on the screen: it stays in `ignored`.
         assert!(ignored.contains(&BROWSER));
         assert_eq!(ignored.len(), 435 - 126 - if web_listed { 3 } else { 0 });
+        // The read carries no pin and the draft adds none: the payload goes out unpinned, and
+        // the phone reflows as it does for any write (round 5, finding 2).
+        let state = built.state().as_dictionary().unwrap();
+        assert!(built.page_uuids().is_empty(), "web listed {web_listed}");
+        assert!(!state.contains_key("listUniqueIdentifiers"));
+        assert!(!state.contains_key("listMetadata"));
     }
 }
 
