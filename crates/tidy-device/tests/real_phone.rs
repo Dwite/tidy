@@ -125,7 +125,9 @@ async fn read_and_back_up_one_phone() {
     let (reply, path) = read_and_backup(&phone, &store, SystemTime::now())
         .await
         .expect("read and back up");
-    let saved = std::fs::metadata(&path).expect("backup exists").len();
+    let saved = std::fs::metadata(path.as_path())
+        .expect("backup exists")
+        .len();
     assert_eq!(
         usize::try_from(saved).unwrap(),
         reply.bytes().len(),

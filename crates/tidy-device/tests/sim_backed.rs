@@ -142,7 +142,10 @@ async fn read_and_backup_saves_the_exact_reply() {
     let _ = std::fs::remove_dir_all(&root);
     let store = BackupStore::new(&root);
     let (reply, path) = read_and_backup(&s, &store, UNIX_EPOCH).await.unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), c.sim().get_icon_state());
+    assert_eq!(
+        std::fs::read(path.as_path()).unwrap(),
+        c.sim().get_icon_state()
+    );
     assert_eq!(store.load(&path).unwrap(), reply);
     assert_eq!(store.list(&info().udid).unwrap(), vec![path]);
     std::fs::remove_dir_all(&root).unwrap();
