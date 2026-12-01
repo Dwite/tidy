@@ -37,7 +37,8 @@ use crate::id::{Cell, FolderKey, ItemId, KeyAlloc};
 use crate::item::Icon;
 use crate::layout::{Grid, Layout};
 use crate::looks::{Looks, digest};
-use crate::raw::RawReply;
+use crate::raw::{ContentDigest, RawReply, content_digest};
+use crate::target::target_tree;
 
 /// The reply and grid a base was decoded from, and the notes of that decode. A write sends
 /// locked pages back out of the reply (G3), so it is only ever set with the base.
@@ -227,6 +228,14 @@ impl Session {
         }
         let held = TargetHeld::new(bytes, grid, self.id, self.revision, look);
         Ok(compare(reply, self.layout(), before, used, *p, &held))
+    }
+
+    /// The [`ContentDigest`] of the tree a write of the draft must leave on the phone: a reply
+    /// with this digest is an exact [`Verdict::Match`] of [`Session::compare_readback`] with
+    /// these `used` facts, no tolerance. The apply journal keeps it, so recovery after a crash
+    /// can tell the target from a phone that only shares its canonical form.
+    pub fn expected_content(&self, used: &WriteFacts) -> ContentDigest {
+        content_digest(&target_tree(self.layout(), used))
     }
 
     /// Take the read that [`Session::compare_readback`] matched against the current draft.

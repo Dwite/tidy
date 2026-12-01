@@ -117,9 +117,14 @@ impl PinBook {
         })
     }
 
-    /// Before a write of `l`: every page of `l` that has pins, or an entry, now holds `l`'s pins
-    /// with an unknown state. Pages the write does not send keep their entries.
+    /// Before a write of `l`. A write sends the whole layout, so it can change the cells of
+    /// every page the phone holds, and a page it removes may come back later with the same
+    /// signature. So every entry is now unknown, and every page of `l` that has pins or an
+    /// entry holds `l`'s pins, unknown. An unknown entry is never reattached and never settled.
     pub fn mark_pending(&mut self, l: &Layout) {
+        for e in self.entries.values_mut() {
+            e.known = false;
+        }
         for p in non_empty(l) {
             let sig = page_fingerprint(l.grid(), p);
             let pins = page_pins(p);
@@ -129,13 +134,19 @@ impl PinBook {
         }
     }
 
-    /// A write of `l` landed: the phone's pages are `l`'s, so the book is `l`'s pins, `known` or
-    /// not (G13). Entries of pages the phone no longer has are dropped.
+    /// A write of `l` landed: the phone's pages are `l`'s, and entries of pages it no longer
+    /// has are dropped.
+    ///
+    /// - `known`: the book holds `l`'s pins, known.
+    /// - not `known` (G13): every page of `l` gets an unknown entry, also a page with no pins.
+    ///   An unpin whose send was uncertain may not have landed, so its page is not settled, and
+    ///   the next apply of it writes again instead of calling it already applied.
     pub fn settle(&mut self, l: &Layout, known: bool) {
         self.entries = non_empty(l)
             .filter_map(|p| {
                 let pins = page_pins(p);
-                (!pins.is_empty()).then(|| (page_fingerprint(l.grid(), p), Entry { pins, known }))
+                (!known || !pins.is_empty())
+                    .then(|| (page_fingerprint(l.grid(), p), Entry { pins, known }))
             })
             .collect();
     }

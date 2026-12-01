@@ -429,6 +429,8 @@ Rules:
 
 ## 7. Apply state machine
 
+> **Decision 2026-12-01 (user, binding): no automatic rollback in v1.** The `RollingBack` state and the rollback rows of the table below are superseded. When a write leaves the phone in neither the state before nor the target, the apply ends in `Failed { kind: RecoveryRequired }`, the app shows the difference, and it offers a Restore. A Restore is a separate apply of the backup that a human approves. It runs the whole machine with its own fresh precheck (lock, identity, inventory, a new read), and it refuses when the phone changed since the human saw the difference. Nothing is sent automatically after a write, for any mismatch or pitfall hint: tidy cannot tell its own SpringBoard side effect from a user edit made during the write. Recovery after a crash judges by raw content: the journal keeps the content digest of the state before and of the exact target, `Verified` and `Restored` need the target's content exactly, and `NotApplied` needs the state before over a whole settle window. Grafts G10 and G11 in [core.md](core.md) state the rule.
+
 Pure `step` in `tidy-core::apply`, async runner in `tidy-engine`. Same pattern as `rune::machine`: each state carries only what is valid in it, `step` returns effects instead of doing them.
 
 ```rust
@@ -480,9 +482,9 @@ Transitions (happy path first):
 | ReadingBack{n} | `ReadBack(Ok(l))` Match | Verified | `Journal`, `ReleaseLock` |
 | ReadingBack{n<N} | Unchanged / Mismatch / Err | ReadingBack{n+1} | `ReadAfter(cfg.interval)` (P24, default 6 x 3 s) |
 | ReadingBack{N} | last = Unchanged | NotApplied | |
-| ReadingBack{N} | last = Mismatch or Err | RollingBack | build payload from backup with FRESH inventory, `Send` |
-| RollingBack | readback == backup canon | Restored{verified: true} | rollback never recurses |
-| RollingBack | exhausted | Failed(RollbackMismatch / RollbackUnreadable) | report the backup id |
+| ReadingBack{N} | last = Mismatch | Failed(RecoveryRequired(Changed)) | journal end, show the difference, offer a Restore. No send (decision 2026-12-01) |
+| ReadingBack{N} | last = Err | Failed(RecoveryRequired(Unreadable)) | no end line: the journal stays pending, recovery reads the phone |
+| Restore (own apply, human-approved) | readback == backup | Restored{tolerated, unverified} | fresh lock, identity, inventory and read first; refused if the phone changed since the human saw it |
 
 Crash and retry (idempotency):
 
@@ -490,7 +492,7 @@ Crash and retry (idempotency):
 - Lock: OS advisory lock (`fd-lock`) on `devices/<udid>/write.lock`, held for the whole run. The OS releases it when the process dies, so staleness is never a guess (P27).
 - On start, the engine scans for journals without a terminal record and reconciles by reading the phone, never by trusting the journal:
   - last record before `Sending`: nothing left the host. Mark `Aborted(Interrupted)`.
-  - `Sending` or later: read the phone. `== target`: `Verified`. `== before`: `NotApplied`. Else: show "interrupted write; phone matches neither". Offer Restore through the normal approval path. No silent automatic write after a crash.
+  - `Sending` or later: read the phone over the readback window, by raw content (the journal keeps the content digests). Last read `== target` exactly: `Verified` (a Restore: `Restored`). Every read `== before`: `NotApplied`. A read fails: the journal stays pending. Else: show "interrupted write; phone matches neither". Offer Restore through the normal approval path. No silent automatic write after a crash.
 - Re-running an approved plan whose target is already on the phone ends in `AlreadyApplied` with no write.
 - Each `setIconState` uses a connection that is closed after the reply wait (P21, P22). Every read opens a new connection.
 
