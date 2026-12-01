@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tidy_core::{Device, DeviceError, RawError, RawReply, Udid, error_envelope};
+use tidy_core::{BackupId, Backups, Device, DeviceError, RawError, RawReply, Udid, error_envelope};
 
 use crate::private::write_private_new;
 
@@ -122,6 +122,28 @@ impl BackupStore {
             Bytes::from(std::fs::read(path)?),
             &limits,
         )?)
+    }
+}
+
+/// The engine's backup port. A [`BackupId`] is the file name in the phone's directory; only names
+/// this store writes load.
+impl Backups for BackupStore {
+    type Error = BackupError;
+
+    fn save(&self, udid: &Udid, reply: &RawReply, at: SystemTime) -> Result<BackupId, BackupError> {
+        let path = self.save_icon_state(udid, reply, at)?;
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| BackupId::parse(n).ok())
+            .ok_or_else(|| io::Error::other("a backup name is not an id").into())
+    }
+
+    fn load(&self, udid: &Udid, id: &BackupId) -> Result<RawReply, BackupError> {
+        let name = id.as_str();
+        if !(name.starts_with(PREFIX) && name.ends_with(SUFFIX)) {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        }
+        BackupStore::load(self, &self.dir(udid).join(name))
     }
 }
 
@@ -255,6 +277,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(s.list(&udid()).unwrap(), vec![early, late]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_port_saves_and_loads_by_file_name_only() {
+        let (s, root) = store("backup-port");
+        let r = reply("<array><string>x</string></array>");
+        let id = Backups::save(&s, &udid(), &r, UNIX_EPOCH + Duration::from_secs(3)).unwrap();
+        assert_eq!(id.as_str(), "icon-state-000000000003000.plist");
+        assert_eq!(Backups::load(&s, &udid(), &id).unwrap(), r);
+        let other = BackupId::parse("pins.ledger").unwrap();
+        assert!(Backups::load(&s, &udid(), &other).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

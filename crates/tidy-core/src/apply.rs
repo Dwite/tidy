@@ -26,7 +26,9 @@
 use std::time::Duration;
 
 use crate::compare::{Tolerance, Unproven, Unverifiable};
+use crate::decode::DecodeError;
 use crate::device::DeviceError;
+use crate::inventory::InventoryError;
 use crate::journal::Ended;
 use crate::payload::PayloadError;
 use crate::validate::Rejection;
@@ -246,6 +248,10 @@ pub enum AbortReason {
     Rejected(Rejection),
     Payload(PayloadError),
     Device(DeviceError),
+    /// The inventory did not decode (G7: no write without a complete inventory).
+    Inventory(InventoryError),
+    /// The icon state read before the write did not decode.
+    Unreadable(DecodeError),
     Storage(Storage),
     /// The send's connection never opened.
     NotSent,

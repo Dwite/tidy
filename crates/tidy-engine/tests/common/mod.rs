@@ -1,0 +1,459 @@
+//! A phone for the engine tests: the fake SpringBoard of `tidy-sim` behind the `Device` and
+//! `WriteDevice` ports, with fault scripts and hooks that play another writer or a SpringBoard
+//! side effect. Synthetic data only (P40).
+//!
+//! The sim imports nothing from core. This file connects them: the sim's bytes go to core's
+//! decoders, and every answer is recorded in the phone's `Looks`, as a real device does.
+#![allow(dead_code, clippy::unused_async_trait_impl)]
+
+pub mod env;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use tidy_core::{
+    ApplyConfig, BundleId, Detail, Device, DeviceError, DeviceInfo, HelperList, ItemId, Layout,
+    Looks, Op, PageUuid, RawInventory, RawMessage, RawMetrics, RawReply, ReadbackPolicy, Session,
+    Tile, Transport, Udid, WireFlags,
+};
+use tidy_engine::{
+    ApplyId, ApplyRequest, Host, MemBackups, MemStore, Report, SendError, Stopped, Stores,
+    WriteDevice,
+};
+use tidy_sim::{Faults, LookupOptions, Quirks, SbState, SimDevice, SimSession, Slot};
+
+/// Something that changes the phone at a hook point.
+pub type Change = Box<dyn FnMut(&mut SimDevice) + Send>;
+
+/// Hooks a test sets on the phone. Each fires once.
+#[derive(Default)]
+pub struct Hooks {
+    /// Right after the n-th send (from 1) applied.
+    pub after_send: Vec<(usize, Change)>,
+    /// Right before the n-th icon-state read (from 1).
+    pub before_read: Vec<(usize, Change)>,
+    /// The next n sends never connect: nothing leaves.
+    pub not_sent: u8,
+    /// These send calls (from 1, counting every call) never connect.
+    pub not_sent_at: Vec<usize>,
+    /// The next metrics reads fail.
+    pub metrics_fail: u8,
+    /// The next identify calls fail.
+    pub identify_fail: u8,
+    /// The next inventory reads fail.
+    pub inventory_fail: u8,
+    /// These sends (from 1) apply on the phone, then report an unknown outcome, as a link
+    /// that dropped after the bytes left.
+    pub uncertain: Vec<usize>,
+    /// These sends (from 1) are lost: the phone keeps its state, and the outcome is unknown.
+    pub lost: Vec<usize>,
+}
+
+pub struct SimPhone {
+    sim: Mutex<SimSession<Faults>>,
+    info: DeviceInfo,
+    looks: Looks,
+    hooks: Mutex<Hooks>,
+    reads: AtomicU64,
+    sends: AtomicU64,
+}
+
+fn transport(e: impl std::fmt::Display) -> DeviceError {
+    DeviceError::Transport(Detail::new(e.to_string()))
+}
+
+impl SimPhone {
+    pub fn new(state: SbState, quirks: Quirks) -> Self {
+        Self::with_faults(state, quirks, Faults::none())
+    }
+
+    pub fn with_faults(state: SbState, quirks: Quirks, faults: Faults) -> Self {
+        let dev = SimDevice::new(state, quirks);
+        let udid = Udid::parse(dev.udid()).expect("the sim UDID parses");
+        Self {
+            sim: Mutex::new(SimSession::new(dev, faults)),
+            info: DeviceInfo {
+                udid,
+                transport: Transport::Usb,
+            },
+            looks: Looks::new(),
+            hooks: Mutex::new(Hooks::default()),
+            reads: AtomicU64::new(0),
+            sends: AtomicU64::new(0),
+        }
+    }
+
+    pub fn sim(&self) -> MutexGuard<'_, SimSession<Faults>> {
+        self.sim.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn hooks(&self) -> MutexGuard<'_, Hooks> {
+        self.hooks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn udid(&self) -> Udid {
+        self.info.udid.clone()
+    }
+
+    /// Icon-state reads asked of this phone.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    /// `setIconState` commands that reached the phone (the sim's own log).
+    pub fn sends(&self) -> usize {
+        self.sim().sends()
+    }
+
+    /// The phone as the sim holds it: dock ids and page ids, in order. Independent of core.
+    pub fn shape(&self) -> Shape {
+        shape(self.sim().device().state())
+    }
+
+    fn fire(list: &mut Vec<(usize, Change)>, n: usize, dev: &mut SimDevice) {
+        let mut i = 0;
+        while i < list.len() {
+            if list[i].0 == n {
+                let (_, mut f) = list.remove(i);
+                f(dev);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn read<T>(
+        &self,
+        run: impl FnOnce(&mut SimSession<Faults>, tidy_sim::ConnId) -> Result<T, tidy_sim::SessionError>,
+    ) -> Result<T, DeviceError> {
+        let mut sim = self.sim();
+        let conn = sim.connect().map_err(transport)?;
+        let got = run(&mut sim, conn);
+        sim.close(conn);
+        got.map_err(transport)
+    }
+}
+
+/// The phone's dock and pages as id lists: what the sim holds, read with the sim's model only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub dock: Vec<String>,
+    pub pages: Vec<Vec<String>>,
+}
+
+pub fn shape(s: &SbState) -> Shape {
+    Shape {
+        dock: s.dock.iter().map(|i| i.id.clone()).collect(),
+        pages: s.page_ids().into_iter().filter(|p| !p.is_empty()).collect(),
+    }
+}
+
+impl Device for SimPhone {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn looks(&self) -> &Looks {
+        &self.looks
+    }
+
+    async fn identify(&self) -> Result<Udid, DeviceError> {
+        self.looks.saw_other();
+        {
+            let mut h = self.hooks();
+            if h.identify_fail > 0 {
+                h.identify_fail -= 1;
+                return Err(DeviceError::Timeout(Op::Identify));
+            }
+        }
+        let u = self.sim().identify().map_err(transport)?;
+        Udid::parse(&u).map_err(|_| DeviceError::Protocol("bad udid"))
+    }
+
+    async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
+        let n = usize::try_from(self.reads.fetch_add(1, Ordering::SeqCst) + 1).unwrap();
+        {
+            let mut h = self.hooks();
+            let mut sim = self.sim();
+            Self::fire(&mut h.before_read, n, sim.device_mut());
+        }
+        let got = self.read(SimSession::get_icon_state);
+        match got.and_then(|b| {
+            RawReply::parse(Bytes::from(b)).map_err(|_| DeviceError::Protocol("not a plist"))
+        }) {
+            Ok(r) => {
+                self.looks.saw(&r);
+                Ok(r)
+            }
+            Err(e) => {
+                self.looks.saw_other();
+                Err(e)
+            }
+        }
+    }
+
+    async fn read_inventory(&self) -> Result<RawInventory, DeviceError> {
+        self.looks.saw_other();
+        {
+            let mut h = self.hooks();
+            if h.inventory_fail > 0 {
+                h.inventory_fail -= 1;
+                return Err(DeviceError::Timeout(Op::Inventory));
+            }
+        }
+        let bytes = self.read(|s, c| s.lookup(c, &LookupOptions::for_write()))?;
+        let m = RawMessage::parse(Bytes::from(bytes))
+            .map_err(|_| DeviceError::Protocol("not a plist"))?;
+        RawInventory::new(m.clone(), &m).map_err(DeviceError::Inventory)
+    }
+
+    async fn read_metrics(&self) -> Result<RawMetrics, DeviceError> {
+        self.looks.saw_other();
+        {
+            let mut h = self.hooks();
+            if h.metrics_fail > 0 {
+                h.metrics_fail -= 1;
+                return Err(DeviceError::Timeout(Op::Metrics));
+            }
+        }
+        let bytes = self.read(SimSession::metrics)?;
+        let r = RawReply::parse(Bytes::from(bytes))
+            .map_err(|_| DeviceError::Protocol("not a plist"))?;
+        Ok(RawMetrics::new(r))
+    }
+
+    async fn icon_png(&self, _id: &BundleId) -> Result<Option<Bytes>, DeviceError> {
+        Ok(None)
+    }
+
+    async fn wallpaper_png(&self) -> Result<Option<Bytes>, DeviceError> {
+        Ok(None)
+    }
+}
+
+impl WriteDevice for SimPhone {
+    async fn send_icon_state(
+        &self,
+        framed: &Bytes,
+        _reply_wait: Duration,
+    ) -> Result<Option<Bytes>, SendError> {
+        let n = usize::try_from(self.sends.fetch_add(1, Ordering::SeqCst) + 1).unwrap();
+        {
+            let mut h = self.hooks();
+            if h.not_sent > 0 || h.not_sent_at.contains(&n) {
+                h.not_sent = h.not_sent.saturating_sub(1);
+                return Err(SendError::NotSent(DeviceError::Gone));
+            }
+        }
+        let mut sim = self.sim();
+        let conn = sim
+            .connect()
+            .map_err(|e| SendError::NotSent(transport(e)))?;
+        self.looks.saw_other();
+        let lost = self.hooks().lost.contains(&n);
+        let kept = lost.then(|| sim.device().state().clone());
+        let sent = sim.set_icon_state(conn, framed);
+        if let Some(state) = kept {
+            *sim.device_mut().state_mut() = state;
+        }
+        let uncertain = {
+            let mut h = self.hooks();
+            Self::fire(&mut h.after_send, n, sim.device_mut());
+            lost || h.uncertain.contains(&n)
+        };
+        if let Err(e) = sent {
+            return Err(SendError::Uncertain(transport(e)));
+        }
+        if uncertain {
+            sim.close(conn);
+            return Err(SendError::Uncertain(DeviceError::Gone));
+        }
+        let reply = sim.wait_reply(conn, 3);
+        sim.close(conn);
+        match reply {
+            Ok(r) => Ok(r.map(Bytes::from)),
+            Err(e) => Err(SendError::Uncertain(transport(e))),
+        }
+    }
+
+    async fn reopen(&self) -> Result<Udid, DeviceError> {
+        self.looks.saw_other();
+        let u = self.sim().reopen().map_err(transport)?;
+        Udid::parse(&u).map_err(|_| DeviceError::Protocol("bad udid"))
+    }
+}
+
+// ---- fixtures ---------------------------------------------------------------------------------
+
+/// `state` with each widget-like item on a page of its own, after the page it was on. Validation
+/// refuses a page with a widget beside any other item (K8).
+pub fn widgets_alone(mut state: SbState) -> SbState {
+    let mut pages = Vec::new();
+    for mut page in std::mem::take(&mut state.pages) {
+        let (widgets, rest): (Vec<Slot>, Vec<Slot>) =
+            page.slots.into_iter().partition(|s| s.icon.is_widget());
+        page.slots = rest;
+        page.pins
+            .retain(|id, _| page.slots.iter().any(|s| &s.icon.id == id));
+        if !page.slots.is_empty() {
+            pages.push(page);
+        }
+        for w in widgets {
+            pages.push(tidy_sim::fixture::packed_page(&mut state, vec![w.icon]));
+        }
+    }
+    state.pages = pages;
+    state
+}
+
+/// The Demo phone, widgets alone, on `quirks`.
+pub fn phone(quirks: Quirks) -> SimPhone {
+    SimPhone::new(widgets_alone(tidy_sim::fixture::demo()), quirks)
+}
+
+pub fn profiles() -> Vec<(&'static str, Quirks)> {
+    vec![
+        ("ios26_6", Quirks::ios26_6()),
+        ("ios27_0", Quirks::ios27_0()),
+        ("ios27_2", Quirks::ios27_2()),
+        ("ideal", Quirks::ideal()),
+    ]
+}
+
+/// A session on the phone's state now, with the phone's grid from its metrics.
+pub async fn session(p: &SimPhone) -> Session {
+    let grid = p.read_grid().await.expect("the sim's metrics parse");
+    let reply = p.read_icon_state().await.expect("the sim answers");
+    Session::read(&reply, Arc::new(grid), p.looks())
+        .expect("the sim's state decodes")
+        .0
+}
+
+/// Ids of the plain app icons on a page, with the page's position.
+pub fn movable(l: &Layout) -> Vec<(usize, ItemId)> {
+    let mut out = Vec::new();
+    for (i, p) in l.pages().iter().enumerate() {
+        for t in p.tiles() {
+            if let Tile::Icon(icon) = t
+                && matches!(icon.id(), ItemId::Display(_))
+                && matches!(icon.kind(), tidy_core::IconKind::App { .. })
+            {
+                out.push((i, icon.id().clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Move the `n`-th movable icon to page `to` at `index` (clamped). `false` when the edit fails.
+pub fn edit_move(s: &mut Session, n: usize, to: usize, index: usize) -> bool {
+    let all = movable(s.layout());
+    if all.is_empty() {
+        return false;
+    }
+    let (_, id) = all[n % all.len()].clone();
+    let pages = s.layout().pages();
+    let page = &pages[to % pages.len()];
+    let key = page.key();
+    let index = index % (page.tiles().len() + 1);
+    s.move_item(
+        &id,
+        tidy_core::Place {
+            container: tidy_core::Container::Page(key),
+            index,
+        },
+    )
+    .is_ok()
+}
+
+/// Everything an apply needs that is not the phone.
+#[derive(Clone, Default)]
+pub struct Bench {
+    pub store: MemStore,
+    pub backups: MemBackups,
+}
+
+static NEXT_APPLY: AtomicU64 = AtomicU64::new(1);
+
+pub fn apply_id() -> ApplyId {
+    ApplyId::parse(&format!(
+        "apply-{}",
+        NEXT_APPLY.fetch_add(1, Ordering::Relaxed)
+    ))
+    .unwrap()
+}
+
+pub fn config() -> ApplyConfig {
+    ApplyConfig::default()
+}
+
+impl Bench {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stores(&self) -> Stores<'_, MemBackups> {
+        Stores {
+            backups: &self.backups,
+            locks: &self.store,
+            journals: &self.store,
+            pins: &self.store,
+        }
+    }
+
+    /// Apply the session's draft as approved, with `cfg`, stopping after `stop_after` effects.
+    pub async fn run_with(
+        &self,
+        p: &SimPhone,
+        s: &mut Session,
+        cfg: ApplyConfig,
+        stop_after: Option<usize>,
+    ) -> Result<Report, Stopped> {
+        let approved = s.layout().clone();
+        let mut ids = uuids();
+        let now = || UNIX_EPOCH + Duration::from_hours(500_000);
+        tidy_engine::apply(
+            p,
+            &self.stores(),
+            ApplyRequest {
+                id: apply_id(),
+                udid: p.udid(),
+                session: s,
+                approved,
+                flags: WireFlags::default(),
+                policy: ReadbackPolicy::default(),
+                helpers: HelperList::default(),
+                config: cfg,
+                reply_wait: Duration::from_secs(3),
+            },
+            Host {
+                page_ids: &mut ids,
+                now: &now,
+                stop_after,
+            },
+        )
+        .await
+    }
+
+    pub async fn run(&self, p: &SimPhone, s: &mut Session) -> Report {
+        self.run_with(p, s, config(), None)
+            .await
+            .expect("no stop was asked")
+    }
+}
+
+/// A page id source: counts up, uppercase, fake.
+pub fn uuids() -> impl FnMut() -> PageUuid + Send {
+    let mut n = 0u64;
+    move || {
+        n += 1;
+        PageUuid::parse(&format!("0000AAAA-0000-4000-8000-{n:012X}")).expect("a valid UUID")
+    }
+}
+
+/// The time backups are named by in the tests.
+pub fn now() -> SystemTime {
+    UNIX_EPOCH
+}

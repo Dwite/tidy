@@ -5,11 +5,19 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "tidy engine: the stores an apply needs (write lock, journal, pin ledger). The runner comes next."
+description = "tidy engine: the apply runner and the stores it needs (backups, write lock, journal, pin ledger)."
 
 [dependencies]
 tidy-core = { path = "../tidy-core" }
+bytes.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+plist.workspace = true
+proptest.workspace = true
+tidy-sim = { path = "../tidy-sim", features = ["faults"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 
 [lints]
 workspace = true
