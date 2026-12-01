@@ -9,10 +9,8 @@
 
 use std::borrow::Cow;
 
-use plist::Value;
-
 use crate::id::{Cell, ItemId};
-use crate::item::{Shape, Tile, raw_footing};
+use crate::item::{Shape, Tile};
 use crate::layout::{Grid, Pins};
 
 /// Most cells one page can have. A page fits in a `u32` mask.
@@ -279,32 +277,6 @@ pub(crate) fn cells_by(
         placed[i] = Cell::new(c);
     }
     placed.into_iter().collect()
-}
-
-/// The footprint of each item of a page list as it goes out: a dictionary by [`raw_footing`], a
-/// bare string as the app SpringBoard takes it for. `None` for an item that cannot be sized.
-pub(crate) fn list_shape(v: &Value) -> (Option<Shape>, bool) {
-    match v {
-        Value::Dictionary(d) => raw_footing(d),
-        Value::String(_) => (Some(Shape::S1x1), false),
-        _ => (None, false),
-    }
-}
-
-/// The cells of a page list as it goes out, with no pins, under [`Rule::FirstFit`]. `None` when
-/// an item cannot be sized or the list does not fit. A list that passes K8 lands on these cells
-/// under either rule.
-pub(crate) fn list_cells(grid: &Grid, items: &[Value]) -> Option<Vec<Cell>> {
-    let shapes = items
-        .iter()
-        .map(|v| list_shape(v).0)
-        .collect::<Option<Vec<Shape>>>()?;
-    cells_by(
-        &table_for(grid),
-        &shapes,
-        &vec![None; shapes.len()],
-        Rule::FirstFit,
-    )
 }
 
 /// The placement-provability predicate (`selfcheck::Keep` rule K8): the items of one page list,

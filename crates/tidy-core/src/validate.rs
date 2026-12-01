@@ -133,11 +133,10 @@ pub enum Violation {
     /// A pin on something that is not a pinnable tile with an id of its own (spec §6, OQ15).
     PinNotPinnable(ItemId),
     /// The list form cannot say which apps stay off the screen, and it cannot carry pins (P1).
-    /// Every write pins every item (P18), so the list form is always refused.
     ListFormUnsafe,
-    /// Pins are switched off. Every write pins every item (P18), so no write is possible.
+    /// Pins are switched off.
     PinsDisabled,
-    /// Pins only work on a 4 x 6 grid (spec §6), and every write pins every item (P18).
+    /// Pins only work on a 4 x 6 grid (spec §6).
     PinGridUnsupported,
     TooManyPages {
         found: usize,
@@ -766,8 +765,8 @@ impl<'a> Validator<'a> {
         Self::check_duplicates(&agg, &mut out);
         self.check_opaque_kept(target, &all, &mut out);
         let removed_web = self.check_web_items(&agg, &mut out);
-        self.check_pins(&mut out);
-        self.check_list_form(&mut out);
+        self.check_pins(&agg, &mut out);
+        self.check_list_form(&agg, &removed_web, &mut out);
         self.check_hidden(&agg, &mut out);
         if !out.is_empty() {
             return Err(Rejection(out));
@@ -1151,9 +1150,10 @@ impl<'a> Validator<'a> {
         allowed
     }
 
-    /// Every write pins every item with an id of its own (`build_payload` step 5, P18), so
-    /// every write needs pins switched on and a 4 x 6 grid (spec §6).
-    fn check_pins(&self, out: &mut Vec<Violation>) {
+    fn check_pins(&self, agg: &Aggregate, out: &mut Vec<Violation>) {
+        if !agg.pinned {
+            return;
+        }
         if !self.cx.flags.pins_enabled {
             out.push(Violation::PinsDisabled);
         }
@@ -1163,10 +1163,25 @@ impl<'a> Validator<'a> {
         }
     }
 
-    /// The list form carries no `ignored` and no pins. Every write pins (P18), so the list form
-    /// is always refused.
-    fn check_list_form(&self, out: &mut Vec<Violation>) {
-        if self.cx.flags.state_form == StateForm::List {
+    /// The list form carries no `ignored`: it is safe only when no installed app is off the
+    /// screen, no web item is allowed to leave, and no pin needs `listMetadata`.
+    fn check_list_form(
+        &self,
+        agg: &Aggregate,
+        removed_web: &[DisplayId],
+        out: &mut Vec<Violation>,
+    ) {
+        if self.cx.flags.state_form != StateForm::List {
+            return;
+        }
+        let on_screen = agg.on_screen();
+        let include_hidden = self.cx.flags.ignored_hidden == IgnoredHidden::Include;
+        let off_screen = self
+            .cx
+            .inventory
+            .home_eligible(include_hidden)
+            .any(|a| !on_screen.contains(a.bundle.as_str()));
+        if off_screen || agg.pinned || !removed_web.is_empty() {
             out.push(Violation::ListFormUnsafe);
         }
     }

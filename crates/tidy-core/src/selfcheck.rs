@@ -18,10 +18,6 @@
 //! id on the phone. [`validate`](crate::validate()) runs the same [`Keep`] rules on each item,
 //! so a refusal names the item where it can.
 //!
-//! Rule 1 covers every item's cell, not only pinned ones: a read shows neither pins nor gaps
-//! (P18), so every item with an id of its own goes out pinned at its cell, on every page, and
-//! the phone cannot keep it where it held it before.
-//!
 //! One change is outside the contract (P25): the phone may hold a web clip that no read shows,
 //! and put it on a page after the write, a lone widget's page included (the sim's
 //! `stray_web_clips`). Neither the source read nor the inventory can reveal it, so no check
@@ -45,7 +41,7 @@ use crate::inventory::{InstalledApp, Inventory};
 use crate::item::{DockTile, Folder, Icon, Tile, opaque_and_rewritten, raw_footing};
 use crate::layout::{Grid, Layout, Page, Pins, ReadOnly};
 use crate::payload::{KeepRule, PageUuid, SelfCheckError, wire_icon, wire_widget};
-use crate::place::{Footing, list_cells, list_shape, place_page, placement_provable};
+use crate::place::{Footing, place_page, placement_provable};
 use crate::raw::{RawDict, RawMessage, same_repr_value};
 use crate::validate::{Validated, phone_cells};
 use crate::wire::{DatePrecision, StateForm, WriteLimits, date_survives_the_write};
@@ -97,7 +93,7 @@ pub(crate) fn check(
         .pages()
         .iter()
         .enumerate()
-        .map(|(i, tp)| wire_pins(&wire, uuids, i, tp, wire.pages[i]))
+        .map(|(i, tp)| wire_pins(&wire, uuids, i, tp))
         .collect::<Result<Vec<Pins>, Fail>>()?;
 
     // 5 first: a state SpringBoard would change is refused whatever else holds.
@@ -138,7 +134,7 @@ pub(crate) fn check(
                     .iter()
                     .zip(wire.pages[i])
                     .all(|(a, b)| same_repr_value(a, b));
-            if !same || !locked_pins_hold(v.grid(), wire.pages[i], &pins[i]) {
+            if !same {
                 return Err(Fail::LockedPage(tp.key()));
             }
             continue;
@@ -215,6 +211,22 @@ fn split(state: &Value, form: StateForm) -> Result<Wire<'_>, Fail> {
                 meta,
             })
         }
+        (StateForm::List, Value::Array(lists)) => {
+            let (dock, rest) = lists.split_first().ok_or(Fail::Shape)?;
+            let dock = dock.as_array().ok_or(Fail::Shape)?;
+            let pages = rest
+                .iter()
+                .map(|p| p.as_array().map(Vec::as_slice).ok_or(Fail::Shape))
+                .collect::<Result<_, _>>()?;
+            Ok(Wire {
+                state,
+                dock,
+                pages,
+                ignored: Vec::new(),
+                uuids: None,
+                meta: None,
+            })
+        }
         _ => Err(Fail::Shape),
     }
 }
@@ -279,46 +291,40 @@ fn same_tile(t: &Tile, w: &Tile, precision: DatePrecision) -> bool {
     }
 }
 
-/// The page ids: one per page, unique, the ones the caller gave, and `listMetadata` only for
-/// those ids. Every write has them: it pins every item (step 5 of `build_payload`, P18).
+/// The page ids: one per page and unique when some page has a pin, the ones the caller gave,
+/// and `listMetadata` only for those ids. None at all without a pin.
 fn check_pin_ids(wire: &Wire<'_>, target: &Layout, uuids: &[PageUuid]) -> Result<(), Fail> {
+    let pinned = target.pages().iter().find(|p| !p.pins().is_empty());
+    let Some(first) = pinned else {
+        return match (&wire.uuids, wire.meta, uuids.is_empty()) {
+            (None, None, true) => Ok(()),
+            _ => Err(Fail::Shape),
+        };
+    };
+    let bad = Fail::Pins(first.key());
     let (Some(sent), Some(meta)) = (&wire.uuids, wire.meta) else {
-        return Err(Fail::Shape);
+        return Err(bad);
     };
     let unique: HashSet<&str> = sent.iter().copied().collect();
     let same = sent.len() == target.pages().len()
-        && uuids.len() == sent.len()
         && unique.len() == sent.len()
         && sent.iter().zip(uuids).all(|(a, b)| *a == b.as_str());
     if !same || meta.keys().any(|k| !unique.contains(k.as_str())) {
-        return Err(Fail::Shape);
+        return Err(bad);
     }
     Ok(())
 }
 
-/// The pins the wire gives page `i`, whose list is `items`: every item with an id of its own,
-/// and nothing else, on a 4 x 6 grid. A read shows no pins or gaps (P18), so an item left
-/// unpinned could land where the phone held it before. Where the pins put the items is checked
-/// by the caller: the draft's cells on an unlocked page, the list's own cells on a locked one.
-fn wire_pins(
-    wire: &Wire<'_>,
-    uuids: &[PageUuid],
-    i: usize,
-    tp: &Page,
-    items: &[Value],
-) -> Result<Pins, Fail> {
+/// The pins the wire gives page `i`, checked against the target's: same ids, same cells, a
+/// 4 x 6 grid.
+fn wire_pins(wire: &Wire<'_>, uuids: &[PageUuid], i: usize, tp: &Page) -> Result<Pins, Fail> {
     let bad = Fail::Pins(tp.key());
-    let ids: HashSet<ItemId> = items
-        .iter()
-        .filter_map(|v| DisplayId::parse(item_id(v)?).ok())
-        .map(ItemId::Display)
-        .collect();
     let entry = match (wire.meta, uuids.get(i)) {
         (Some(meta), Some(u)) => meta.get(u.as_str()),
         _ => None,
     };
     let Some(entry) = entry else {
-        return if ids.is_empty() {
+        return if tp.pins().is_empty() {
             Ok(Pins::default())
         } else {
             Err(bad)
@@ -343,22 +349,12 @@ fn wire_pins(
         let id = DisplayId::parse(id).map_err(|_| bad)?;
         sent.push((ItemId::Display(id), cell));
     }
-    let got: HashSet<&ItemId> = sent.iter().map(|(id, _)| id).collect();
-    if sent.len() != ids.len() || got != ids.iter().collect() {
+    let want: HashSet<(ItemId, Cell)> = tp.pins().iter().cloned().collect();
+    let got: HashSet<(ItemId, Cell)> = sent.iter().cloned().collect();
+    if sent.len() != tp.pins().len() || want != got {
         return Err(bad);
     }
     Ok(Pins::new(sent))
-}
-
-/// A locked page goes out as read, so its pins only restate where its list lands unpinned.
-fn locked_pins_hold(grid: &Grid, items: &[Value], pins: &Pins) -> bool {
-    list_cells(grid, items).is_some_and(|cells| {
-        items.iter().zip(cells).all(|(v, c)| {
-            item_id(v)
-                .and_then(|id| DisplayId::parse(id).ok())
-                .is_none_or(|d| pins.get(&ItemId::Display(d)) == Some(c))
-        })
-    })
 }
 
 /// The target page and the decoded page hold the same items on the same cells. The target's
@@ -697,8 +693,12 @@ impl Keep<'_> {
         let footings: Vec<Footing> = items
             .iter()
             .map(|v| {
-                // SpringBoard takes a bare string as an app (K1 refuses it on its own).
-                let (shape, widget) = list_shape(v);
+                let (shape, widget) = match v {
+                    Value::Dictionary(d) => raw_footing(d),
+                    // SpringBoard takes a bare string as an app (K1 refuses it on its own).
+                    Value::String(_) => (Some(crate::item::Shape::S1x1), false),
+                    _ => (None, false),
+                };
                 let pin = item_id(v)
                     .and_then(|id| DisplayId::parse(id).ok())
                     .and_then(|id| pins.get(&ItemId::Display(id)));
@@ -936,7 +936,7 @@ fn widget_ids<'v>(
 
 /// The id SpringBoard knows an item of a page list by: `displayIdentifier`, else
 /// `bundleIdentifier`. A folder and a bare string have none here (K1 refuses a string).
-pub(crate) fn item_id(v: &Value) -> Option<&str> {
+fn item_id(v: &Value) -> Option<&str> {
     match v {
         Value::Dictionary(d) if !is_folder(d) => {
             str_at(d, "displayIdentifier").or_else(|| str_at(d, "bundleIdentifier"))

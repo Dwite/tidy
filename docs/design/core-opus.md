@@ -277,7 +277,7 @@ pub struct Rejection(Vec<Violation>);
 
 ```rust
 pub struct WirePayload {            // private fields, built only here
-    value: plist::Value,            // {buttonBar, iconLists, ignored, listUniqueIdentifiers, listMetadata}
+    value: plist::Value,            // {buttonBar, iconLists, ignored[, listUniqueIdentifiers, listMetadata]}
     xml: Bytes,                     // framed body, dates normalized
     hash: [u8; 32],
     ignored: Vec<BundleId>,         // kept for the readback classifier
@@ -299,7 +299,7 @@ Steps:
    - `home_eligible` = `ApplicationType ∈ {User, System}`, placeholders included (P2, P3). Hidden apps in or out per C1 flag (default in).
    - `on_screen_app_ids` = `displayIdentifier`-first ids of `App` and `Offloaded` icons in dock, pages and folder pages. Web clips, web apps and widgets add nothing (spec §5.2).
 4. Overlap check: `ignored ∩ on_screen = ∅`, else `PayloadError::Overlap` (IS refuses; never silently drop).
-5. Pins, on every write (PR 11 round 5, P18, W11): `listUniqueIdentifiers` = one fresh uppercase `PageUuid` per page; `listMetadata` for every page with an item that has an id of its own, `fixedLocations` pinning every such item at the cell it goes out on (the draft's cell; a locked page's own first-fit cell), `fixedLocationsGridColumns: 4`, `fixedLocationsGridRows: 6` (spec §5.1). A read shows no pins or gaps, so a page sent without pins lands where the phone held its items on a phone that keeps gaps. The list form cannot carry pins, so it is refused.
+5. Pins: if any page has pins, `listUniqueIdentifiers` = one fresh uppercase `PageUuid` per page; `listMetadata` only for pinned pages with `fixedLocations`, `fixedLocationsGridColumns: 4`, `fixedLocationsGridRows: 6` (spec §5.1).
 6. Serialize to XML, normalize dates, frame. Hash the bytes.
 
 Inventory read (P34). `idevice::get_apps` cannot send `ShowPlaceholders`. Decision: send a raw Installation Proxy `Lookup` through `InstallationProxyClient.idevice` with our framing and `ClientOptions {ApplicationType: "Any", ShowPlaceholders: true, ReturnAttributes: [CFBundleIdentifier, CFBundleDisplayName, CFBundleName, ApplicationType, SBAppTags, IsDemotedApp, IsPlaceholder]}` (spec §5.2). `browse(Some(options))` is the fallback if OQ8 shows it honours the options.
