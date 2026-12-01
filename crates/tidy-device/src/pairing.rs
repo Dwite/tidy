@@ -219,21 +219,18 @@ mod tests {
         assert_eq!(a.udid, b.udid);
     }
 
-    /// Held around every call of `idevice`'s parser. A thread with no subscriber that reaches one
-    /// of its `warn!` call sites first can store "off" for every thread, while
-    /// [`a_bad_record_logs_nothing`] has its subscriber in place.
-    static IDEVICE: Mutex<()> = Mutex::new(());
-
-    fn idevice(bytes: &[u8]) -> Result<PairingFile, idevice::IdeviceError> {
-        let _held = IDEVICE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        PairingFile::from_bytes(bytes)
-    }
+    /// Held around every call of either parser. A thread with no subscriber that reaches a
+    /// `warn!` call site first can store "off" for every thread, while
+    /// [`a_bad_record_logs_nothing`] has its subscriber in place. That holds for tidy's call
+    /// sites too, so the lock covers both parsers, not only `idevice`'s.
+    static PARSERS: Mutex<()> = Mutex::new(());
 
     /// Both parsers read `bytes` to the same fields, or both refuse it. tidy's record, if any.
     fn agree(case: &str, bytes: &[u8]) -> Option<PairingFile> {
-        match (pairing_file(bytes), idevice(bytes)) {
+        let _held = PARSERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (pairing_file(bytes), PairingFile::from_bytes(bytes)) {
             (Ok(ours), Ok(theirs)) => {
                 same(&ours, &theirs);
                 Some(ours)
@@ -455,7 +452,7 @@ mod tests {
             binary(&twice),
         ];
         let events = Arc::new(AtomicUsize::new(0));
-        let _held = IDEVICE
+        let _held = PARSERS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         tracing::subscriber::with_default(Counting(events.clone()), || {
