@@ -1080,6 +1080,22 @@ async fn recovery_keeps_the_journal_open_when_the_phone_does_not_answer() {
     assert!(verified(&b.recover(&p).await[0].outcome));
 }
 
+/// A read that fails mid-window is no evidence: one read of the state before is not a settled
+/// `NotApplied`, so the journal stays open.
+#[tokio::test(start_paused = true)]
+async fn recovery_keeps_the_journal_open_when_a_read_fails_mid_window() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    // Cut short before the send: the phone holds the state before.
+    b.run_with(&p, &mut s, cfg(2), Some(6)).await.unwrap_err();
+    let reads = usize::try_from(p.reads()).unwrap();
+    p.hooks().stall_reads.push(reads + 2);
+    let rec = b.recover(&p).await;
+    assert!(!rec[0].closed, "{rec:?}");
+    assert_eq!(b.recover(&p).await[0].outcome, Outcome::NotApplied);
+}
+
 /// Review round 1 (PR 15): a torn end line in the journal; recovery appended after it and the
 /// journal read as corrupt from then on.
 #[tokio::test(start_paused = true)]
