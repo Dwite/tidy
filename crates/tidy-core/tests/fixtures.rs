@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plist::Value;
 use tidy_core::{
-    BundleId, DecodeError, DecodeNote, DockTile, FolderName, IconKind, ItemId, NoteSite, PageLock,
-    ReadOnly, Shape, Tile, WidgetBody, WidgetSize,
+    BundleId, DecodeError, DecodeNote, DockTile, FolderName, IconKind, ItemId, NoteKey, NoteSite,
+    PageLock, ReadOnly, Shape, Tile, WidgetBody, WidgetSize,
 };
 
 use common::*;
@@ -272,9 +272,11 @@ fn legacy_dictionary_form_is_recognized() {
 fn unknown_top_level_key_makes_the_layout_view_only() {
     let (l, notes) = decode_fixture("unknown_top_level_key.xml");
     assert_eq!(l.read_only(), Some(&ReadOnly::UnknownTopLevel));
-    assert!(notes.contains(&DecodeNote::UnknownTopLevelKey(Arc::from(
-        "listUniqueIdentifiers"
-    ))));
+    assert!(
+        notes.contains(&DecodeNote::UnknownTopLevelKey(NoteKey::from(
+            "listUniqueIdentifiers"
+        )))
+    );
     // It is still viewable.
     assert_eq!(l.dock().len(), 1);
     assert_eq!(page(&l, 0).tiles().len(), 1);

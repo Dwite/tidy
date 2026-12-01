@@ -38,6 +38,20 @@ fn flags() -> WireFlags {
     WireFlags::default()
 }
 
+/// Whether an item with this display id is anywhere in the layout: the dock, a page or a folder.
+fn on_screen(l: &Layout, id: &str) -> bool {
+    let want = ItemId::Display(tidy_core::DisplayId::parse(id).unwrap());
+    let folder = |f: &tidy_core::Folder| f.icons().any(|i| *i.id() == want);
+    let dock = l.dock().iter().any(|t| match t {
+        tidy_core::DockTile::Icon(i) => *i.id() == want,
+        tidy_core::DockTile::Folder(f) => folder(f),
+    });
+    dock || l.pages().iter().flat_map(|p| p.tiles()).any(|t| match t {
+        Tile::Folder(f) => folder(f),
+        other => other.id() == want,
+    })
+}
+
 /// Send a state the way a payload goes out, but with a hand-made `iconState`.
 fn send_state(d: &mut SimDevice, state: &Value) -> Vec<SetNote> {
     let framed = frame_set_icon_state(state, PlistFormat::Xml).expect("frames");
@@ -274,7 +288,7 @@ fn p09_tidy_avoids_a_wrong_offloaded_form() {
     )
     .unwrap()
     .0;
-    let on_screen = format!("{:?}", src.layout()).contains(id);
+    let on_screen = on_screen(src.layout(), id);
     if on_screen {
         let item = ItemId::Display(tidy_core::DisplayId::parse(id).unwrap());
         session.to_library(&item).unwrap();
@@ -459,7 +473,7 @@ fn p11_tidy_avoids_a_helper_on_a_page() {
     let listed = HelperList::new([tidy_core::BundleId::parse("app.tidy.demo.mail").unwrap()]);
     let inv2 = sim_kit::inventory_with(&d, &listed);
     let mail = inv2.library_icon("app.tidy.demo.mail").unwrap();
-    let on_screen = format!("{:?}", src.layout()).contains("app.tidy.demo.mail");
+    let on_screen = on_screen(src.layout(), "app.tidy.demo.mail");
     if !on_screen {
         let t = l.from_library(mail, to).unwrap();
         assert!(plan(&src, &inv2, &t, flags()).is_err());

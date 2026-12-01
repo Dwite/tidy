@@ -21,6 +21,7 @@
 //!
 //! A dictionary with a repeated key is an error. Keeping either value would hide the other one.
 
+use std::fmt;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -130,10 +131,21 @@ pub(crate) fn date_in_xml_range(d: Date) -> bool {
 ///
 /// Backups store `bytes`, never a re-encode of `value` (P33). Two replies are equal when their
 /// bytes are equal.
-#[derive(Clone, Debug)]
+///
+/// `Debug` shows the size and the shape, never a name or an id (G17).
+#[derive(Clone)]
 pub struct RawReply {
     bytes: Bytes,
     value: Value,
+}
+
+impl fmt::Debug for RawReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawReply")
+            .field("bytes", &self.bytes.len())
+            .field("value", &ValueDebug(&self.value))
+            .finish()
+    }
 }
 
 impl PartialEq for RawReply {
@@ -197,10 +209,21 @@ impl RawReply {
 /// instructions anywhere, prefixes, other attributes, unknown entities, another DOCTYPE
 /// ([`RawError::XmlForm`]). The reader drops or ignores each of those, so two different texts
 /// would read as one value.
-#[derive(Clone, Debug)]
+///
+/// `Debug` shows the size and the shape, never a name or an id (G17).
+#[derive(Clone)]
 pub struct RawMessage {
     bytes: Bytes,
     value: Value,
+}
+
+impl fmt::Debug for RawMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawMessage")
+            .field("bytes", &self.bytes.len())
+            .field("value", &ValueDebug(&self.value))
+            .finish()
+    }
 }
 
 impl PartialEq for RawMessage {
@@ -851,8 +874,80 @@ fn build_value(
 /// `RawDict` derives its `==` from this, and decode reuses a previous read's `Arc` only when
 /// the new read is `==` to it. So `==` must be false whenever the write path would send
 /// different bytes.
-#[derive(Clone, Debug)]
+///
+/// `Debug` shows no text of the phone: a key shows only when the icon-state schema names it, and
+/// a value shows its kind and size, never its content (G17).
+#[derive(Clone)]
 pub struct RawDict(Arc<Dictionary>);
+
+/// Keys that are part of the icon-state schema, not data of the phone. Any other key is shown by
+/// its length: an installed app or a later iOS may name one after something private.
+const SCHEMA_KEYS: [&str; 15] = [
+    "bundleIdentifier",
+    "containerBundleIdentifier",
+    "defaultDisplayName",
+    "displayIdentifier",
+    "displayName",
+    "elementType",
+    "gridSize",
+    "iconLists",
+    "iconModDate",
+    "iconType",
+    "listType",
+    "uniqueIdentifier",
+    "userSelectedElementIdentifier",
+    "webClipURL",
+    "widgetIdentifier",
+];
+
+pub(crate) struct KeyDebug<'a>(pub(crate) &'a str);
+
+impl fmt::Debug for KeyDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if SCHEMA_KEYS.contains(&self.0) {
+            f.write_str(self.0)
+        } else {
+            write!(f, "<key {} bytes>", self.0.len())
+        }
+    }
+}
+
+/// A plist value for `Debug`: a string shows its length, a dictionary its keys as [`KeyDebug`]
+/// does, and no content shows (G17).
+pub(crate) struct ValueDebug<'a>(pub(crate) &'a Value);
+
+impl fmt::Debug for ValueDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Value::String(s) => write!(f, "String(<{} bytes>)", s.len()),
+            Value::Data(d) => write!(f, "Data(<{} bytes>)", d.len()),
+            Value::Array(a) => f.debug_list().entries(a.iter().map(ValueDebug)).finish(),
+            Value::Dictionary(d) => DictDebug(d).fmt(f),
+            Value::Integer(_) => f.write_str("Integer"),
+            Value::Real(_) => f.write_str("Real"),
+            Value::Boolean(_) => f.write_str("Boolean"),
+            Value::Date(_) => f.write_str("Date"),
+            Value::Uid(_) => f.write_str("Uid"),
+            _ => f.write_str("Other"),
+        }
+    }
+}
+
+struct DictDebug<'a>(&'a Dictionary);
+
+impl fmt::Debug for DictDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(k, v)| (KeyDebug(k), ValueDebug(v))))
+            .finish()
+    }
+}
+
+impl fmt::Debug for RawDict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        DictDebug(&self.0).fmt(f)
+    }
+}
 
 impl PartialEq for RawDict {
     fn eq(&self, other: &Self) -> bool {

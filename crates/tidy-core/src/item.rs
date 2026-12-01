@@ -5,13 +5,14 @@
 //! empty. Decode is lenient, so a device item that breaks those rules is kept as an
 //! [`IconKind::Unknown`] icon and the page holding it is locked (see `decode`).
 
+use std::fmt;
 use std::sync::Arc;
 
 use plist::Value;
 
 use crate::id::{AnonId, BundleId, DisplayId, FolderKey, ItemId};
 use crate::nonempty::NonEmptyVec;
-use crate::raw::RawDict;
+use crate::raw::{KeyDebug, RawDict};
 
 /// Footprint of a multi-cell item, in cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -208,8 +209,8 @@ impl Opaque {
     }
 }
 
-/// A folder name (P36).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// A folder name (P36). `Debug` shows the length of a name, never the name (G17).
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum FolderName {
     /// No `displayName` key. `default_display_name` is a copy of `defaultDisplayName` for
     /// display. The folder's `rest` dictionary stays the source of truth for output.
@@ -220,7 +221,21 @@ pub enum FolderName {
     Custom(Arc<str>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl fmt::Debug for FolderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default {
+                default_display_name,
+            } => match default_display_name {
+                Some(n) => write!(f, "Default(<{} bytes>)", n.len()),
+                None => f.write_str("Default(None)"),
+            },
+            Self::Custom(n) => write!(f, "Custom(<{} bytes>)", n.len()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Folder {
     pub(crate) key: FolderKey,
     pub(crate) name: FolderName,
@@ -231,6 +246,25 @@ pub struct Folder {
     /// All keys of the folder dictionary in the read's order, so an encoder can put
     /// `iconLists`, `displayName` and `listType` back where they were.
     pub(crate) key_order: Arc<[String]>,
+}
+
+impl fmt::Debug for Folder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folder")
+            .field("key", &self.key)
+            .field("name", &self.name)
+            .field("pages", &self.pages)
+            .field("rest", &self.rest)
+            .field(
+                "key_order",
+                &self
+                    .key_order
+                    .iter()
+                    .map(|k| KeyDebug(k))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl Folder {

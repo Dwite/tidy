@@ -51,7 +51,7 @@ pub use compare::{
     AddedApps, Mismatch, PitfallHint, ReadbackPolicy, Site, TargetHeld, Tolerance, Unproven,
     Unverifiable, Verdict, WriteFacts,
 };
-pub use decode::{DecodeError, DecodeNote, NoteSite, error_envelope, error_envelope_in};
+pub use decode::{DecodeError, DecodeNote, NoteKey, NoteSite, error_envelope, error_envelope_in};
 pub use device::{
     BadUdid, Detail, Device, DeviceError, DeviceInfo, InventoryFault, Op, RawInventory, RawMetrics,
     Transport, Udid,

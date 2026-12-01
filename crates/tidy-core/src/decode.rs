@@ -10,6 +10,7 @@
 //! keeps. The layout of a locked page is for viewing only.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use plist::{Dictionary, Value};
@@ -89,6 +90,28 @@ pub enum NoteSite {
     Page(usize),
 }
 
+/// A dictionary key the phone sent. `Debug` shows its length, never the text (G17).
+#[derive(Clone, PartialEq, Eq)]
+pub struct NoteKey(Arc<str>);
+
+impl NoteKey {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for NoteKey {
+    fn from(k: &str) -> Self {
+        Self(Arc::from(k))
+    }
+}
+
+impl fmt::Debug for NoteKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NoteKey(<{} bytes>)", self.0.len())
+    }
+}
+
 /// Something decode tolerated. Notes never block a read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -96,7 +119,7 @@ pub enum DecodeNote {
     /// The top level is not a list, or not a recognized dictionary, or a container is not a list.
     UnknownTopLevelShape,
     /// A top-level dictionary key we do not model (G3).
-    UnknownTopLevelKey(Arc<str>),
+    UnknownTopLevelKey(NoteKey),
     DockOverCapacity {
         found: usize,
         slots: u8,
@@ -204,7 +227,7 @@ fn split_legacy_dictionary<'a>(
 ) {
     for (k, v) in d {
         if !KNOWN_TOP_LEVEL.contains(&k.as_str()) {
-            notes.push(DecodeNote::UnknownTopLevelKey(Arc::from(k.as_str())));
+            notes.push(DecodeNote::UnknownTopLevelKey(NoteKey::from(k.as_str())));
             top.unknown.insert(format!("key {k}"), v.clone());
         }
     }
@@ -944,7 +967,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(l.read_only(), Some(&ReadOnly::UnknownTopLevel));
-        assert!(notes.contains(&DecodeNote::UnknownTopLevelKey(Arc::from("error"))));
+        assert!(notes.contains(&DecodeNote::UnknownTopLevelKey(NoteKey::from("error"))));
     }
 
     #[test]
