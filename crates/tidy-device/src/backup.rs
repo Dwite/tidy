@@ -49,10 +49,19 @@ pub enum BackupError {
 
 /// Where one backup is. The path holds the phone's UDID, so `Debug` and `Display` show only the
 /// length of the path. [`BackupPath::as_path`] gives the path, for file operations.
+///
+/// The store hands out the paths of its own backups. [`BackupPath::from_user_path`] takes a file
+/// the user picked, such as a backup they renamed or exported, for [`BackupStore::load`].
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BackupPath(PathBuf);
 
 impl BackupPath {
+    /// A backup file the user picked. Any path: [`BackupStore::load`] checks the size and the
+    /// plist, as for a path from the store.
+    pub fn from_user_path(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+
     /// The path, for file operations. Never for a message: it names the phone.
     pub fn as_path(&self) -> &Path {
         &self.0
@@ -72,9 +81,21 @@ impl fmt::Display for BackupPath {
 }
 
 /// A directory of backups, one subdirectory per phone.
-#[derive(Clone, Debug)]
+///
+/// The root is the user's choice and may name the phone, so `Debug` shows only its length.
+#[derive(Clone)]
 pub struct BackupStore {
     root: PathBuf,
+}
+
+impl fmt::Debug for BackupStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "BackupStore {{ root: <{} bytes> }}",
+            self.root.as_os_str().len()
+        )
+    }
 }
 
 impl BackupStore {
@@ -138,7 +159,9 @@ impl BackupStore {
         Ok(found)
     }
 
-    /// Reads a backup back. The size is checked before the file is read.
+    /// Reads a backup back: one from this store, or a file from
+    /// [`BackupPath::from_user_path`]. The size is checked before the file is read, and the file
+    /// must be a binary plist within the decode limits.
     pub fn load(&self, path: &BackupPath) -> Result<RawReply, BackupError> {
         let path = path.as_path();
         let limits = tidy_core::DecodeLimits::default();
@@ -327,6 +350,45 @@ mod tests {
         }
         let listed = format!("{:?}", s.list(&u).unwrap());
         assert!(!listed.contains("6F70"), "{listed}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_store_never_prints_its_root() {
+        let root = std::env::temp_dir().join("00008110-001A2B3C4D5E6F70");
+        let s = BackupStore::new(&root);
+        let n = root.as_os_str().len();
+        for shown in [format!("{s:?}"), format!("{s:#?}")] {
+            assert_eq!(shown, format!("BackupStore {{ root: <{n} bytes> }}"));
+        }
+    }
+
+    #[test]
+    fn a_renamed_backup_loads_from_the_users_path() {
+        let (s, root) = store("backup-user-path");
+        let r = reply("<array><string>x</string></array>");
+        let saved = s.save_icon_state(&udid(), &r, UNIX_EPOCH).unwrap();
+        let renamed = root.join("exported home screen.plist");
+        std::fs::rename(saved.as_path(), &renamed).unwrap();
+        let picked = BackupPath::from_user_path(&renamed);
+        assert_eq!(s.load(&picked).unwrap(), r);
+        // A file the user picked gets the same checks as one from the store.
+        std::fs::write(&renamed, b"<plist version=\"1.0\"><array/></plist>").unwrap();
+        assert!(matches!(
+            s.load(&picked),
+            Err(BackupError::Unreadable(RawError::NotBinary))
+        ));
+        // Sparse: the size check runs before any read.
+        let limits = tidy_core::DecodeLimits::default();
+        let over = u64::try_from(limits.max_bytes).unwrap() + 1;
+        std::fs::File::create(&renamed)
+            .unwrap()
+            .set_len(over)
+            .unwrap();
+        assert!(matches!(
+            s.load(&picked),
+            Err(BackupError::Unreadable(RawError::TooLarge { .. }))
+        ));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
