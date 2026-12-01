@@ -22,13 +22,16 @@
 //! own journal ([`WriteKind::Restore`]).
 //!
 //! Recovery never trusts the journal for the phone's state, and never writes: [`reconcile`]
-//! reads what the engine saw on the phone, over a settle window, and names the outcome. It
-//! needs raw evidence: the intent keeps the [`ContentDigest`] of the reply before the write and
-//! of the tree the write must leave, and the [`GridDigest`] of the grid the draft was laid out
-//! on. `Verified` and `Restored` mean the phone holds that content exactly, on that grid.
-//! `NotApplied` means every read of a complete settle window holds the content before, on that
-//! grid. A phone that holds neither is a [`FailKind::RecoveryRequired`]: a human restores
-//! through the approval path. An apply cut short is never sent again (G11).
+//! reads what the engine saw on the phone, over a settle window, and names the outcome with the
+//! rule the live readback uses ([`judge`]). It needs raw evidence: the intent keeps the
+//! [`ContentDigest`] of the reply before the write and of the tree the write must leave, the
+//! [`GridDigest`] of the grid the draft was laid out on, and what no read can check about the
+//! target ([`Unverifiable`]). `Verified` and `Restored` mean a complete window, every read on
+//! that grid, the content before and then only the target's content exactly; they list the
+//! target's limits. `NotApplied` means every read of a complete window holds the content
+//! before, on that grid. A phone in a third state, or on another grid, is a
+//! [`FailKind::RecoveryRequired`]: a human restores through the approval path. An apply cut
+//! short is never sent again (G11).
 //!
 //! The journal holds ids and hashes only: no app id, no plist, no UDID.
 
@@ -37,9 +40,11 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use crate::apply::{ApplyConfig, FailKind, Outcome, PinStatus, Recovery};
+use crate::apply::{ApplyConfig, FailKind, Outcome, PinStatus, Seen};
+use crate::compare::Unverifiable;
 use crate::layout::GridDigest;
 use crate::raw::ContentDigest;
+use crate::settle::{SettleWindow, judge};
 
 /// The name of one saved backup: a file name in the store, never a path.
 ///
@@ -167,11 +172,49 @@ pub enum Record {
         grid: GridDigest,
         /// Before and target have one canonical form: only pins change (G13).
         pins_only: bool,
+        /// What no read can check about the target, in the order of [`Unverifiable`]'s
+        /// variants, each once. A recovered success lists them, as a live one does.
+        limits: Vec<Unverifiable>,
     },
     End(Ended),
 }
 
-const MAGIC: &str = "tidy-journal-3";
+/// The fourth format: the intent keeps the target's limits. An intent of an older format does
+/// not decode ([`JournalError::Corrupt`]): it lacks evidence recovery needs, so its apply stays
+/// blocked for a human.
+const MAGIC: &str = "tidy-journal-4";
+
+const LIMITS: [(Unverifiable, &str); 3] = [
+    (Unverifiable::Pins, "pins"),
+    (Unverifiable::HiddenPages, "hidden-pages"),
+    (Unverifiable::StackSelection, "stack-selection"),
+];
+
+/// `limits` as one word: their names in [`LIMITS`] order, joined by `,`; `none` for none.
+fn limits_word(limits: &[Unverifiable]) -> String {
+    let names: Vec<&str> = LIMITS
+        .iter()
+        .filter(|(u, _)| limits.contains(u))
+        .map(|(_, n)| *n)
+        .collect();
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(",")
+    }
+}
+
+/// The limits of a word [`limits_word`] wrote, and only of such a word.
+fn parse_limits(word: &str) -> Option<Vec<Unverifiable>> {
+    let out: Vec<Unverifiable> = if word == "none" {
+        Vec::new()
+    } else {
+        word.split(',')
+            .map(|n| LIMITS.iter().find(|(_, m)| *m == n).map(|(u, _)| *u))
+            .collect::<Option<_>>()?
+    };
+    (limits_word(&out) == word).then_some(out)
+}
 
 impl Record {
     /// One line: the record, a space, `#`, 16 hex digits of the SHA-256 of what precedes them,
@@ -186,15 +229,17 @@ impl Record {
                 target,
                 grid,
                 pins_only,
+                limits,
             } => format!(
-                "{MAGIC} intent {} {} {} {} {} {} {}",
+                "{MAGIC} intent {} {} {} {} {} {} {} {}",
                 kind.word(),
                 backup.as_str(),
                 hex(payload),
                 before.to_hex(),
                 target.to_hex(),
                 grid.to_hex(),
-                u8::from(*pins_only)
+                u8::from(*pins_only),
+                limits_word(limits)
             ),
             Self::End(e) => format!("{MAGIC} end {}", e.word()),
         };
@@ -214,6 +259,7 @@ impl Record {
                 target,
                 grid,
                 pins,
+                limits,
             ] if *m == MAGIC => Some(Self::Intent {
                 kind: match *kind {
                     "apply" => WriteKind::Apply,
@@ -230,6 +276,7 @@ impl Record {
                     "1" => true,
                     _ => return None,
                 },
+                limits: parse_limits(limits)?,
             }),
             [m, "end", e] if *m == MAGIC => Ended::parse(e).map(Self::End),
             _ => None,
@@ -320,6 +367,7 @@ pub struct Pending {
     pub target: ContentDigest,
     pub grid: GridDigest,
     pub pins_only: bool,
+    pub limits: Vec<Unverifiable>,
 }
 
 /// The pending apply of `records`, or `None` when it ended or never wrote an intent (nothing
@@ -332,6 +380,7 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
         target,
         grid,
         pins_only,
+        limits,
         ..
     }) = records.first()
     else {
@@ -347,18 +396,27 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
         target: *target,
         grid: *grid,
         pins_only: *pins_only,
+        limits: limits.clone(),
     })
 }
 
 /// What the engine saw on the phone while it closed a pending apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Observed {
-    /// A read of the window failed, or a reply did not decode.
+    /// The phone could not be read at all.
     Unreadable,
     /// Another phone answered (P28).
     OtherDevice,
     /// Every read of the settle window, oldest first.
-    Phone(Vec<PhoneRead>),
+    Phone(Vec<Readback>),
+}
+
+/// One read of the settle window during recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readback {
+    /// The read failed, timed out, or its reply did not decode.
+    Unreadable,
+    Read(PhoneRead),
 }
 
 /// One read of the phone during recovery: the content of the reply and the grid it was read on.
@@ -369,76 +427,42 @@ pub struct PhoneRead {
 }
 
 /// The outcome of closing `p`, and whether to write it as the journal's end. `false` keeps the
-/// apply pending (the phone did not answer, another phone did, or the window is short), so a
-/// later recovery reads again. Never a write: an apply cut short is never sent again (G11), and
-/// a phone in a third state is left for a human.
+/// apply pending (a read failed, the window is short, or another phone answered), so a later
+/// recovery reads again. Never a write: an apply cut short is never sent again (G11), and a
+/// phone in a third state is left for a human.
 ///
-/// The evidence is raw content on the approved grid, never a canonical fingerprint. A read on
-/// another grid is a third state, as a readback calls it a mismatch.
-///
-/// - the last read has the target's content exactly: `Verified` (a Restore: `Restored`);
-/// - every read of a complete settle window (`cfg.readbacks` reads, as after a send) has the
-///   content of the state before: `NotApplied`. A shorter window keeps the apply pending: a
-///   write that landed may show late (P24);
-/// - a pin-only change whose every read of a complete window shows either: `PinsUnknown`, a read
-///   cannot tell (G13);
-/// - anything else: `RecoveryRequired`, for a human.
+/// The evidence is raw content on the approved grid, never a canonical fingerprint. Each read
+/// becomes a [`Seen`]: on another grid a mismatch, the target's content exactly a match, the
+/// content before unchanged, anything else a mismatch. [`judge`] then decides over
+/// `cfg.readbacks` reads, as after a send; see [`crate::settle`]. A success lists `p.limits`
+/// and pins of unknown state; a pin-only change is `PinsUnknown` (G13).
 pub fn reconcile(p: &Pending, seen: &Observed, cfg: &ApplyConfig) -> (Outcome, bool) {
-    let reads = match seen {
-        Observed::Unreadable => {
-            return (
-                Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
-                false,
-            );
-        }
+    let reads: Vec<Seen> = match seen {
         Observed::OtherDevice => return (Outcome::Failed(FailKind::DeviceChanged), false),
-        Observed::Phone(reads) => reads,
+        Observed::Unreadable => vec![Seen::Unreadable],
+        Observed::Phone(reads) => reads.iter().map(|r| evidence(p, r)).collect(),
     };
-    let open = (
-        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
-        false,
-    );
-    let Some(last) = reads.last() else {
-        return open;
+    let window = SettleWindow {
+        kind: p.kind,
+        len: cfg.readbacks,
+        pins_only: p.pins_only,
+        pins: PinStatus::Unknown,
+        limits: &p.limits,
     };
-    let complete = reads.len() >= usize::from(cfg.readbacks.max(1));
-    let holds = |r: &PhoneRead, content: ContentDigest| r.grid == p.grid && r.content == content;
-    let changed = Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed));
-    let outcome = if p.pins_only {
-        // Before and target look the same: the read cannot tell whether the pins landed (G13).
-        if !reads
-            .iter()
-            .all(|r| holds(r, p.target) || holds(r, p.before))
-        {
-            changed
-        } else if complete {
-            Outcome::Failed(FailKind::PinsUnknown)
-        } else {
-            return open;
-        }
-    } else if holds(last, p.target) {
-        let (tolerated, unverified, pins) = (Vec::new(), Vec::new(), PinStatus::Unknown);
-        match p.kind {
-            WriteKind::Apply => Outcome::Verified {
-                tolerated,
-                unverified,
-                pins,
-            },
-            WriteKind::Restore => Outcome::Restored {
-                tolerated,
-                unverified,
-                pins,
-            },
-        }
-    } else if reads.iter().all(|r| holds(r, p.before)) {
-        if !complete {
-            return open;
-        }
-        Outcome::NotApplied
-    } else {
-        changed
-    };
-    (outcome, true)
+    judge(&window, &reads)
+}
+
+/// One recovery read as a readback verdict: exact content on the approved grid only.
+fn evidence(p: &Pending, r: &Readback) -> Seen {
+    match r {
+        Readback::Unreadable => Seen::Unreadable,
+        Readback::Read(r) if r.grid != p.grid => Seen::Mismatch,
+        Readback::Read(r) if r.content == p.target => Seen::Match {
+            tolerated: Vec::new(),
+        },
+        Readback::Read(r) if r.content == p.before => Seen::Unchanged,
+        Readback::Read(_) => Seen::Mismatch,
+    }
 }
 
 fn sum(body: &str) -> String {
@@ -468,6 +492,7 @@ pub(crate) fn hex32(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apply::Recovery;
 
     fn d(n: u8) -> ContentDigest {
         ContentDigest([n; 32])
@@ -493,6 +518,7 @@ mod tests {
             target: d(2),
             grid: g(5),
             pins_only,
+            limits: vec![Unverifiable::Pins, Unverifiable::HiddenPages],
         }
     }
 
@@ -664,6 +690,53 @@ mod tests {
         );
     }
 
+    /// Review round 3 (PR 14), finding 4: the intent keeps the target's limits, every subset
+    /// of them, in one canonical word.
+    #[test]
+    fn the_limits_round_trip() {
+        let all = [
+            Unverifiable::Pins,
+            Unverifiable::HiddenPages,
+            Unverifiable::StackSelection,
+        ];
+        for mask in 0..8u8 {
+            let limits: Vec<Unverifiable> = all
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, u)| *u)
+                .collect();
+            let mut r = intent(false);
+            if let Record::Intent { limits: l, .. } = &mut r {
+                l.clone_from(&limits);
+            }
+            assert_eq!(decode_journal(r.encode().as_bytes()), Ok(vec![r.clone()]));
+            assert_eq!(pending(&[r]).unwrap().limits, limits);
+        }
+        // Only the canonical word decodes: no other order, no repeat, no unknown name.
+        for bad in ["hidden-pages,pins", "pins,pins", "pins,", "", "hidden"] {
+            assert_eq!(parse_limits(bad), None, "{bad}");
+        }
+    }
+
+    /// An intent of the third format has no limits: it does not decode, so its apply stays
+    /// blocked for a human.
+    #[test]
+    fn an_intent_of_the_third_format_is_corrupt() {
+        let body = format!(
+            "tidy-journal-3 intent apply b {} {} {} {} 0",
+            hex(&[7; 32]),
+            hex(&[1; 32]),
+            hex(&[2; 32]),
+            hex(&[5; 32])
+        );
+        let line = format!("{body} #{}\n", sum(&body));
+        assert_eq!(
+            decode_journal(line.as_bytes()),
+            Err(JournalError::Corrupt(1))
+        );
+    }
+
     #[test]
     fn pending_needs_an_intent_and_no_end() {
         assert_eq!(pending(&[]), None);
@@ -681,18 +754,25 @@ mod tests {
             target: d(2),
             grid: g(5),
             pins_only,
+            limits: vec![Unverifiable::HiddenPages],
         }
     }
 
-    fn reads(r: &[u8]) -> Observed {
+    fn on(grid: u8, ns: &[u8]) -> Observed {
         Observed::Phone(
-            r.iter()
-                .map(|n| PhoneRead {
-                    content: d(*n),
-                    grid: g(5),
+            ns.iter()
+                .map(|n| {
+                    Readback::Read(PhoneRead {
+                        content: d(*n),
+                        grid: g(grid),
+                    })
                 })
                 .collect(),
         )
+    }
+
+    fn reads(r: &[u8]) -> Observed {
+        on(5, r)
     }
 
     fn rec(p: &Pending, seen: &Observed) -> (Outcome, bool) {
@@ -705,7 +785,7 @@ mod tests {
     fn reconcile_needs_exact_content_for_the_target() {
         let w = pend(WriteKind::Apply, false);
         assert!(matches!(
-            rec(&w, &reads(&[2])),
+            rec(&w, &reads(&[2, 2, 2])),
             (
                 Outcome::Verified {
                     pins: PinStatus::Unknown,
@@ -720,13 +800,16 @@ mod tests {
             Outcome::Verified { .. }
         ));
         // Any other content is not the target, however close: a human looks.
-        assert_eq!(rec(&w, &reads(&[9])), (CHANGED, true));
+        assert_eq!(rec(&w, &reads(&[9, 9, 9])), (CHANGED, true));
         // The target, then something else: someone edited the phone after the write landed.
-        assert_eq!(rec(&w, &reads(&[2, 9])).0, CHANGED);
-        assert_eq!(rec(&w, &reads(&[2, 1])).0, CHANGED);
+        assert_eq!(rec(&w, &reads(&[2, 9, 2])), (CHANGED, true));
+        assert_eq!(rec(&w, &reads(&[2, 1, 1])), (CHANGED, true));
         let r = pend(WriteKind::Restore, false);
-        assert!(matches!(rec(&r, &reads(&[2])).0, Outcome::Restored { .. }));
-        assert_eq!(rec(&r, &reads(&[9])).0, CHANGED);
+        assert!(matches!(
+            rec(&r, &reads(&[2, 2, 2])).0,
+            Outcome::Restored { .. }
+        ));
+        assert_eq!(rec(&r, &reads(&[9, 9, 9])).0, CHANGED);
     }
 
     /// Review round 1 (PR 15): a delayed write was closed `NotApplied` on its first old reply.
@@ -759,36 +842,20 @@ mod tests {
     /// every read must be the approved one.
     #[test]
     fn reconcile_needs_the_approved_grid() {
-        let on = |grid: u8, ns: &[u8]| {
-            Observed::Phone(
-                ns.iter()
-                    .map(|n| PhoneRead {
-                        content: d(*n),
-                        grid: g(grid),
-                    })
-                    .collect(),
-            )
-        };
         for kind in [WriteKind::Apply, WriteKind::Restore] {
             let w = pend(kind, false);
-            assert_eq!(rec(&w, &on(6, &[2])), (CHANGED, true), "{kind:?}");
+            assert_eq!(rec(&w, &on(6, &[2, 2, 2])), (CHANGED, true), "{kind:?}");
             assert_eq!(rec(&w, &on(6, &[1, 1, 1])), (CHANGED, true), "{kind:?}");
             let p = pend(kind, true);
             assert_eq!(rec(&p, &on(6, &[1, 1, 1])), (CHANGED, true), "{kind:?}");
         }
         // One read on another grid in the window rules out `NotApplied`.
-        let mut mixed = vec![PhoneRead {
-            content: d(1),
-            grid: g(6),
-        }];
-        mixed.extend(
-            [PhoneRead {
-                content: d(1),
-                grid: g(5),
-            }; 2],
-        );
+        let mut mixed = on(6, &[1]);
+        if let (Observed::Phone(m), Observed::Phone(rest)) = (&mut mixed, on(5, &[1, 1])) {
+            m.extend(rest);
+        }
         let w = pend(WriteKind::Apply, false);
-        assert_eq!(rec(&w, &Observed::Phone(mixed)).0, CHANGED);
+        assert_eq!(rec(&w, &mixed), (CHANGED, true));
     }
 
     #[test]
@@ -815,6 +882,51 @@ mod tests {
             reads(&[1, 1]),
         ] {
             assert!(!rec(&pend(WriteKind::Apply, false), &seen).1, "{seen:?}");
+        }
+    }
+
+    /// Review round 3 (PR 14), finding 1: the state before on another grid, then the target on
+    /// the approved grid, closed `Verified` (`Restored`). A read on another grid anywhere in the
+    /// window is `Changed`.
+    #[test]
+    fn r3_a_grid_change_anywhere_in_the_window_is_changed() {
+        for kind in [WriteKind::Apply, WriteKind::Restore] {
+            let w = pend(kind, false);
+            let mut window = on(6, &[1]);
+            if let (Observed::Phone(m), Observed::Phone(rest)) = (&mut window, on(5, &[1, 2])) {
+                m.extend(rest);
+            }
+            assert_eq!(rec(&w, &window), (CHANGED, true), "{kind:?}");
+        }
+    }
+
+    /// Review round 3 (PR 14), finding 2: one read of a third state, in a window of three,
+    /// closed the journal. Only a complete window of reads closes it.
+    #[test]
+    fn r3_a_short_window_never_closes() {
+        let w = pend(WriteKind::Apply, false);
+        assert_eq!(rec(&w, &reads(&[9])), (CHANGED, false));
+        assert!(!rec(&w, &reads(&[2])).1);
+        let mut failed = on(5, &[9, 1]);
+        if let Observed::Phone(m) = &mut failed {
+            m.insert(0, Readback::Unreadable);
+        }
+        assert_eq!(rec(&w, &failed), (CHANGED, false));
+    }
+
+    /// Review round 3 (PR 14), finding 4: a recovered `Verified` listed nothing unverified,
+    /// where the live comparator always lists hidden pages.
+    #[test]
+    fn r3_recovered_success_keeps_the_targets_limits() {
+        for kind in [WriteKind::Apply, WriteKind::Restore] {
+            let (o, _) = rec(&pend(kind, false), &reads(&[2, 2, 2]));
+            let unverified = match o {
+                Outcome::Verified { unverified, .. } | Outcome::Restored { unverified, .. } => {
+                    unverified
+                }
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(unverified, vec![Unverifiable::HiddenPages], "{kind:?}");
         }
     }
 

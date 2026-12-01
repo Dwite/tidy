@@ -7,14 +7,17 @@
 //!
 //! - One book per UDID. Its text names the UDID, and [`PinBook::decode`] refuses a book of
 //!   another phone.
-//! - An entry keys on the page's content signature: the fingerprint of the page's canonical
-//!   keys in screen order. A pinned draft page and the read of it (in cell order, P19) give the
-//!   same signature.
+//! - An entry keys on the grid it was written on ([`GridDigest`]) and on the page's content
+//!   signature: the fingerprint of the page's canonical keys in screen order. A pinned draft
+//!   page and the read of it (in cell order, P19) give the same signature. A cell means
+//!   something on its grid only: an entry of another grid is never reattached, and while the
+//!   book holds one, no layout is settled.
 //! - [`PinBook::reattach`] gives pins back to a page of a read only when exactly one page of the
 //!   read has the entry's signature. Two pages with one signature get nothing.
 //! - An entry is known or unknown. Unknown means a write with these pins may or may not have
-//!   landed (a pin-only change with an uncertain send, G13, or an apply cut short). Unknown pins
-//!   are never reattached and never count as on the phone.
+//!   landed (a pin-only change with an uncertain send, G13, or an apply cut short). Before a
+//!   send, every entry and every page of the target, pinned or not, is unknown. Unknown pins
+//!   are never reattached, and while the book holds an unknown entry, no layout is settled.
 //! - A book whose text does not check is [`PinBookError::Corrupt`]. The engine blocks writes
 //!   until a human repairs or deletes it: tidy cannot tell which pins are on the phone.
 //!
@@ -29,7 +32,7 @@ use sha2::{Digest, Sha256};
 use crate::canon::{Fingerprint, non_empty, page_fingerprint};
 use crate::device::Udid;
 use crate::id::{Cell, DisplayId, ItemId, PageKey};
-use crate::layout::Layout;
+use crate::layout::{GridDigest, Layout};
 
 /// The pins of one page: display ids and cells, sorted by id.
 pub type PagePins = Vec<(DisplayId, Cell)>;
@@ -44,7 +47,8 @@ struct Entry {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PinBook {
     udid: Udid,
-    entries: BTreeMap<Fingerprint, Entry>,
+    /// By the grid the entry was written on, then by page signature.
+    entries: BTreeMap<(GridDigest, Fingerprint), Entry>,
 }
 
 impl fmt::Debug for PinBook {
@@ -85,7 +89,16 @@ fn page_pins(p: &crate::layout::Page) -> PagePins {
     out
 }
 
-const MAGIC: &str = "tidy-pins-1";
+/// The second format: every entry names its grid. A book of the first format does not decode
+/// ([`PinBookError::Corrupt`]): its cells name no grid.
+const MAGIC: &str = "tidy-pins-2";
+
+/// The signature and pins of every non-empty page of `l`, in order.
+fn pages(l: &Layout) -> Vec<(Fingerprint, PagePins)> {
+    non_empty(l)
+        .map(|p| (page_fingerprint(l.grid(), p), page_pins(p)))
+        .collect()
+}
 
 impl PinBook {
     /// An empty book: no pin was ever sent to `udid`.
@@ -104,63 +117,68 @@ impl PinBook {
         self.entries.is_empty()
     }
 
-    /// Whether the phone holds the pins of every non-empty page of `l`, as far as the book
-    /// knows: a page with pins has a known entry with exactly those pins, and a page without
-    /// pins has no entry or a known entry with none. An unknown entry is never settled (G13).
+    /// Whether the phone holds exactly the pins of `l`, as far as the book knows. Every entry is
+    /// known, on `l`'s grid, and a page of `l` with exactly its pins; every page of `l` with pins
+    /// has its entry. An unknown entry (G13, or a write cut short) or an entry of another grid
+    /// makes nothing settled: the phone's pins are not known.
     pub fn settled(&self, l: &Layout) -> bool {
-        non_empty(l).all(|p| {
-            let want = page_pins(p);
-            match self.entries.get(&page_fingerprint(l.grid(), p)) {
-                Some(e) => e.known && e.pins == want,
-                None => want.is_empty(),
-            }
-        })
+        let grid = l.grid().digest();
+        let pages = pages(l);
+        let entries_hold = self.entries.iter().all(|((g, sig), e)| {
+            e.known && *g == grid && pages.iter().any(|(s, pins)| s == sig && *pins == e.pins)
+        });
+        entries_hold
+            && pages.iter().all(|(sig, pins)| {
+                self.entries
+                    .get(&(grid, *sig))
+                    .map_or(pins.is_empty(), |e| e.pins == *pins)
+            })
     }
 
     /// Before a write of `l`. A write sends the whole layout, so it can change the cells of
     /// every page the phone holds, and a page it removes may come back later with the same
-    /// signature. So every entry is now unknown, and every page of `l` that has pins or an
-    /// entry holds `l`'s pins, unknown. An unknown entry is never reattached and never settled.
+    /// signature. So every entry is now unknown, and every page of `l`, pinned or not, gets an
+    /// unknown entry with `l`'s pins: after a crash, no read of the phone is settled until a
+    /// write lands again.
     pub fn mark_pending(&mut self, l: &Layout) {
         for e in self.entries.values_mut() {
             e.known = false;
         }
-        for p in non_empty(l) {
-            let sig = page_fingerprint(l.grid(), p);
-            let pins = page_pins(p);
-            if !pins.is_empty() || self.entries.contains_key(&sig) {
-                self.entries.insert(sig, Entry { pins, known: false });
-            }
+        let grid = l.grid().digest();
+        for (sig, pins) in pages(l) {
+            self.entries
+                .insert((grid, sig), Entry { pins, known: false });
         }
     }
 
-    /// A write of `l` landed: the phone's pages are `l`'s, and entries of pages it no longer
-    /// has are dropped.
+    /// A write of `l` landed: the phone's pages are `l`'s, on `l`'s grid, and every other
+    /// entry is dropped.
     ///
     /// - `known`: the book holds `l`'s pins, known.
     /// - not `known` (G13): every page of `l` gets an unknown entry, also a page with no pins.
     ///   An unpin whose send was uncertain may not have landed, so its page is not settled, and
     ///   the next apply of it writes again instead of calling it already applied.
     pub fn settle(&mut self, l: &Layout, known: bool) {
-        self.entries = non_empty(l)
-            .filter_map(|p| {
-                let pins = page_pins(p);
-                (!known || !pins.is_empty())
-                    .then(|| (page_fingerprint(l.grid(), p), Entry { pins, known }))
-            })
+        let grid = l.grid().digest();
+        self.entries = pages(l)
+            .into_iter()
+            .filter(|(_, pins)| !known || !pins.is_empty())
+            .map(|(sig, pins)| ((grid, sig), Entry { pins, known }))
             .collect();
     }
 
     /// The known pins of the pages of a read, for the editor to show. A page gets pins only
-    /// when its signature has a known entry and no other page of `l` has that signature.
+    /// when its signature has a known entry on the read's grid and no other page of `l` has
+    /// that signature.
     pub fn reattach(&self, l: &Layout) -> Vec<(PageKey, PagePins)> {
+        let grid = l.grid().digest();
         let sigs: Vec<(PageKey, Fingerprint)> = non_empty(l)
             .map(|p| (p.key(), page_fingerprint(l.grid(), p)))
             .collect();
         sigs.iter()
             .filter(|(_, sig)| sigs.iter().filter(|(_, s)| s == sig).count() == 1)
             .filter_map(|(key, sig)| {
-                let e = self.entries.get(sig)?;
+                let e = self.entries.get(&(grid, *sig))?;
                 (e.known && !e.pins.is_empty()).then(|| (*key, e.pins.clone()))
             })
             .collect()
@@ -170,7 +188,9 @@ impl PinBook {
     pub fn encode(&self) -> String {
         use fmt::Write;
         let mut body = format!("{MAGIC} {}\n", self.udid.as_str());
-        for (sig, e) in &self.entries {
+        for ((grid, sig), e) in &self.entries {
+            body.push_str(&grid.to_hex());
+            body.push(' ');
             body.push_str(&sig.to_hex());
             body.push_str(if e.known { " known" } else { " unknown" });
             for (id, cell) in &e.pins {
@@ -229,8 +249,10 @@ impl PinBook {
     }
 }
 
-fn parse_entry(line: &str) -> Option<(Fingerprint, Entry)> {
-    let (sig, rest) = line.split_once(' ')?;
+fn parse_entry(line: &str) -> Option<((GridDigest, Fingerprint), Entry)> {
+    let (grid, rest) = line.split_once(' ')?;
+    let grid = GridDigest::from_hex(grid)?;
+    let (sig, rest) = rest.split_once(' ')?;
     let sig = Fingerprint::from_hex(sig)?;
     let (known, mut rest) = if let Some(r) = rest.strip_prefix("known") {
         (true, r)
@@ -252,7 +274,7 @@ fn parse_entry(line: &str) -> Option<(Fingerprint, Entry)> {
     if !rest.is_empty() || !pins.is_sorted() {
         return None;
     }
-    Some((sig, Entry { pins, known }))
+    Some(((grid, sig), Entry { pins, known }))
 }
 
 fn hex(b: &[u8; 32]) -> String {
@@ -292,8 +314,9 @@ mod tests {
 
     fn book() -> PinBook {
         let mut b = PinBook::new(udid());
+        let grid = GridDigest::from_hex(&"05".repeat(32)).unwrap();
         b.entries.insert(
-            Fingerprint::from_hex(&"ab".repeat(32)).unwrap(),
+            (grid, Fingerprint::from_hex(&"ab".repeat(32)).unwrap()),
             Entry {
                 pins: vec![
                     (id("com.example.a"), Cell::new(3).unwrap()),
@@ -303,7 +326,7 @@ mod tests {
             },
         );
         b.entries.insert(
-            Fingerprint::from_hex(&"cd".repeat(32)).unwrap(),
+            (grid, Fingerprint::from_hex(&"cd".repeat(32)).unwrap()),
             Entry {
                 pins: vec![(id("com.example.c"), Cell::new(0).unwrap())],
                 known: false,

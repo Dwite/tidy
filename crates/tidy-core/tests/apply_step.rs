@@ -52,10 +52,20 @@ fn sends(effects: &[Effect]) -> usize {
     effects.iter().filter(|e| matches!(e, Effect::Send)).count()
 }
 
+/// What no read can check about the targets of these tests.
+fn limits() -> Vec<Unverifiable> {
+    vec![Unverifiable::HiddenPages]
+}
+
 fn plan(pins: PinChange) -> Plan {
+    plan_of(pins, WriteKind::Apply)
+}
+
+fn plan_of(pins: PinChange, kind: WriteKind) -> Plan {
     Plan {
         pins,
-        kind: WriteKind::Apply,
+        kind,
+        limits: limits(),
     }
 }
 
@@ -84,10 +94,12 @@ fn to_send_of(p: Plan) -> Vec<Event> {
 }
 
 fn matched() -> Seen {
-    Seen::Match {
-        tolerated: vec![],
-        unverified: vec![],
-    }
+    Seen::Match { tolerated: vec![] }
+}
+
+/// A whole window of matches.
+fn all_matched() -> Vec<Seen> {
+    vec![matched(); usize::from(cfg().readbacks)]
 }
 
 /// After the send: reopen, then readbacks.
@@ -109,7 +121,7 @@ fn script(parts: &[Vec<Event>]) -> Vec<Event> {
 fn the_happy_path_has_one_send_and_the_effects_in_order() {
     let (eff, _) = run(script(&[
         to_send(PinChange::None),
-        after_send(Sent::Flushed, vec![matched()]),
+        after_send(Sent::Flushed, all_matched()),
         vec![Event::PinsSaved(Ok(()))],
         closing(),
     ]));
@@ -130,12 +142,14 @@ fn the_happy_path_has_one_send_and_the_effects_in_order() {
             Effect::ReadBack {
                 after: c.first_delay
             },
+            Effect::ReadBack { after: c.interval },
+            Effect::ReadBack { after: c.interval },
             Effect::MarkPins(PinMark::Known),
             Effect::Journal(Mark::End(Ended::Verified)),
             Effect::ReleaseLock,
             Effect::Done(Outcome::Verified {
                 tolerated: vec![],
-                unverified: vec![],
+                unverified: limits(),
                 pins: PinStatus::Unchanged,
             }),
         ]
@@ -146,11 +160,10 @@ fn the_happy_path_has_one_send_and_the_effects_in_order() {
 fn a_match_carries_its_tolerances_to_the_outcome() {
     let seen = Seen::Match {
         tolerated: vec![Tolerance::EmptyPagesDropped(1)],
-        unverified: vec![Unverifiable::HiddenPages],
     };
     let (eff, _) = run(script(&[
         to_send(PinChange::None),
-        after_send(Sent::Flushed, vec![Seen::Unchanged, seen]),
+        after_send(Sent::Flushed, vec![Seen::Unchanged, seen, matched()]),
         vec![Event::PinsSaved(Ok(()))],
         closing(),
     ]));
@@ -439,15 +452,11 @@ fn g10_a_mismatch_is_never_rolled_back_automatically() {
 fn a_restore_runs_the_same_machine_and_ends_restored() {
     let seen = Seen::Match {
         tolerated: vec![Tolerance::EmptyPagesDropped(1)],
-        unverified: vec![Unverifiable::HiddenPages],
     };
-    let restore = Plan {
-        pins: PinChange::WithLayout,
-        kind: WriteKind::Restore,
-    };
+    let restore = plan_of(PinChange::WithLayout, WriteKind::Restore);
     let (eff, _) = run(script(&[
-        to_send_of(restore),
-        after_send(Sent::Flushed, vec![Seen::Unchanged, seen]),
+        to_send_of(restore.clone()),
+        after_send(Sent::Flushed, vec![Seen::Unchanged, seen.clone(), seen]),
         vec![Event::PinsSaved(Ok(()))],
         closing(),
     ]));
@@ -463,8 +472,8 @@ fn a_restore_runs_the_same_machine_and_ends_restored() {
     );
     // A pin book that fails after the restore leaves its pins unknown, the details kept.
     let (eff, _) = run(script(&[
-        to_send_of(restore),
-        after_send(Sent::Flushed, vec![matched()]),
+        to_send_of(restore.clone()),
+        after_send(Sent::Flushed, all_matched()),
         vec![Event::PinsSaved(Err(Storage("pins")))],
         closing(),
     ]));
@@ -496,10 +505,7 @@ fn a_restore_never_forces_over_drift() {
         force: true,
         ..cfg()
     };
-    let restore = Plan {
-        pins: PinChange::None,
-        kind: WriteKind::Restore,
-    };
+    let restore = plan_of(PinChange::None, WriteKind::Restore);
     let (eff, _) = run_with(
         &forced,
         vec![
@@ -549,7 +555,7 @@ fn g13_pins_of_a_pin_only_change_with_an_uncertain_send_are_unknown() {
     for (pins, sent, mark, status) in cases {
         let (eff, _) = run(script(&[
             to_send(pins),
-            after_send(sent, vec![matched()]),
+            after_send(sent, all_matched()),
             vec![Event::PinsSaved(Ok(()))],
             closing(),
         ]));
@@ -558,7 +564,7 @@ fn g13_pins_of_a_pin_only_change_with_an_uncertain_send_are_unknown() {
             outcome(&eff),
             &Outcome::Verified {
                 tolerated: vec![],
-                unverified: vec![],
+                unverified: limits(),
                 pins: status,
             }
         );
@@ -569,7 +575,7 @@ fn g13_pins_of_a_pin_only_change_with_an_uncertain_send_are_unknown() {
 fn a_pin_book_that_fails_after_a_verified_write_leaves_pins_unknown() {
     let (eff, _) = run(script(&[
         to_send(PinChange::WithLayout),
-        after_send(Sent::Flushed, vec![matched()]),
+        after_send(Sent::Flushed, all_matched()),
         vec![Event::PinsSaved(Err(Storage("pins")))],
         closing(),
     ]));
@@ -577,7 +583,7 @@ fn a_pin_book_that_fails_after_a_verified_write_leaves_pins_unknown() {
         outcome(&eff),
         &Outcome::Verified {
             tolerated: vec![],
-            unverified: vec![],
+            unverified: limits(),
             pins: PinStatus::Unknown,
         }
     );
@@ -634,10 +640,7 @@ fn arb_event() -> impl Strategy<Value = Event> {
             prop_oneof![
                 Just(Ok(plan(PinChange::None))),
                 Just(Ok(plan(PinChange::Only))),
-                Just(Ok(Plan {
-                    pins: PinChange::WithLayout,
-                    kind: WriteKind::Restore
-                })),
+                Just(Ok(plan_of(PinChange::WithLayout, WriteKind::Restore))),
                 Just(Err(AbortReason::PlanChanged)),
             ]
         )
@@ -741,6 +744,30 @@ proptest! {
         if (unreadable || end == Outcome::Failed(FailKind::DeviceChanged)) && sends(&effects) == 1 {
             prop_assert_eq!(end_lines(&effects), 0, "an unreadable or other phone closed the journal");
         }
+        // Review round 3: a success only on a complete window, the state before and then only
+        // the target, and it lists the target's limits.
+        let reads: Vec<&Seen> = fed
+            .iter()
+            .filter_map(|e| match e {
+                Event::ReadBack(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        if let Outcome::Verified { unverified, .. } | Outcome::Restored { unverified, .. } = &end {
+            prop_assert_eq!(reads.len(), usize::from(c.readbacks));
+            let first = reads.iter().position(|s| **s != Seen::Unchanged);
+            prop_assert!(first.is_some(), "a success with no match");
+            prop_assert!(
+                reads[first.unwrap_or(0)..].iter().all(|s| matches!(s, Seen::Match { .. })),
+                "{:?}",
+                reads
+            );
+            prop_assert_eq!(unverified, &limits());
+        }
+        // Only a window whose every read succeeded closes the journal.
+        if reads.contains(&&Seen::Unreadable) {
+            prop_assert_eq!(end_lines(&effects), 0, "a failed read closed the journal");
+        }
         // Review round 2: `NotApplied` only on a complete window of the state before.
         if end == Outcome::NotApplied {
             let reads: Vec<&Event> = fed.iter().filter(|e| matches!(e, Event::ReadBack(_))).collect();
@@ -815,4 +842,24 @@ fn another_phone_after_the_send_keeps_the_journal_open() {
         assert_eq!(end_lines(&eff), 0, "{sent:?}: the intent stays pending");
         assert_eq!(sends(&eff), 1);
     }
+}
+
+/// Review round 3 (PR 14), finding 2: `Unreadable, Mismatch, Unchanged` wrote an end line. A
+/// window with a failed read is no complete evidence: the outcome is `Changed`, the journal
+/// stays open.
+#[test]
+fn r3_a_failed_read_keeps_the_journal_open_after_a_mismatch() {
+    let (eff, _) = run(script(&[
+        to_send(PinChange::None),
+        after_send(
+            Sent::Uncertain,
+            vec![Seen::Unreadable, Seen::Mismatch, Seen::Unchanged],
+        ),
+        vec![Event::Released],
+    ]));
+    assert_eq!(
+        outcome(&eff),
+        &Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+    );
+    assert_eq!(end_lines(&eff), 0);
 }

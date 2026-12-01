@@ -17,9 +17,13 @@
 //!
 //! Durability. On Unix a record is synced (`fsync`) before `begin` or `append` returns. `begin`,
 //! the pin book's `save` and a new key also sync every directory from the one that holds the new
-//! name up to the root's parent, each time, not only when the call made the directory: a process
-//! that died after it made a directory and before it synced its parent left a name that is not
-//! durable yet, and the next call makes it so before an intent counts. On Windows a file's own
+//! name up to the file system's root (by the canonical path), each time, not only when the call
+//! made the directory: a process that died after it made a directory and before it synced its
+//! parent left a name that is not durable yet, and the next call makes it so before an intent
+//! counts. The chain goes past the root's parent because a dead process may have made any
+//! missing ancestor of a nested root, and nothing records which ones existed before; a few
+//! directory syncs per call are cheaper than a durable record of that. An ancestor that cannot
+//! be opened fails the call: no intent counts on a name that may not survive. On Windows a file's own
 //! data is flushed (`sync_all` is `FlushFileBuffers`), but no directory is: after a power loss a
 //! new journal, directory or pin book name may be missing even though the call returned. That is
 //! weaker than on Unix: an intent can be lost, and with it the block on new writes. tidy ships
@@ -128,22 +132,19 @@ impl FileStore {
         key_of(&read_capped(&path)?.ok_or(StoreError::MissingKey)?)
     }
 
-    /// Sync `dir` and every directory above it up to the root's parent (Unix): every name on
-    /// the path to a new file is durable when this returns, whoever made it.
+    /// Sync `dir` and every directory above it up to the file system's root (Unix), by its
+    /// canonical path: every name on the path to a new file is durable when this returns,
+    /// whoever made it, also an ancestor of the root. See the module docs.
     #[cfg(unix)]
     fn sync_up(&self, dir: &Path) -> io::Result<()> {
         debug_assert!(dir.starts_with(&self.root));
-        let mut at = dir;
-        loop {
-            sync_dir(at)?;
-            if at == self.root {
-                return sync_dir(non_empty_parent(at));
-            }
-            match at.parent() {
-                Some(p) => at = p,
-                None => return Ok(()),
-            }
+        let dir = std::fs::canonicalize(dir)?;
+        let mut at = Some(dir.as_path());
+        while let Some(d) = at {
+            sync_dir(d)?;
+            at = d.parent();
         }
+        Ok(())
     }
 }
 
@@ -418,6 +419,16 @@ mod tests {
         pub(super) static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     }
 
+    /// Every directory synced on this thread since the last clear, by its canonical path.
+    fn synced_dirs() -> Vec<PathBuf> {
+        SYNCED.with(|s| {
+            s.borrow()
+                .iter()
+                .map(|p| std::fs::canonicalize(p).unwrap())
+                .collect()
+        })
+    }
+
     fn intent() -> Record {
         let d = |n: u8| tidy_core::ContentDigest::from_hex(&format!("{n:02x}").repeat(32));
         Record::Intent {
@@ -428,6 +439,7 @@ mod tests {
             target: d(2).unwrap(),
             grid: tidy_core::GridDigest::from_hex(&"05".repeat(32)).unwrap(),
             pins_only: false,
+            limits: vec![tidy_core::Unverifiable::HiddenPages],
         }
     }
 
@@ -449,17 +461,62 @@ mod tests {
         SYNCED.with(|s| s.borrow_mut().clear());
         f.begin(&udid, &ApplyId::parse("a2").unwrap(), &intent())
             .unwrap();
-        let synced = SYNCED.with(|s| s.borrow().clone());
+        let synced = synced_dirs();
         let phone = journal.parent().unwrap().to_path_buf();
         for dir in [&journal, &phone, &root, &base] {
-            assert!(synced.contains(dir), "{} not synced", dir.display());
+            let dir = std::fs::canonicalize(dir).unwrap();
+            assert!(synced.contains(&dir), "{} not synced", dir.display());
         }
         SYNCED.with(|s| s.borrow_mut().clear());
         f.save(&PinBook::new(udid.clone())).unwrap();
-        let synced = SYNCED.with(|s| s.borrow().clone());
+        let synced = synced_dirs();
         for dir in [&phone, &root, &base] {
-            assert!(synced.contains(dir), "save: {} not synced", dir.display());
+            let dir = std::fs::canonicalize(dir).unwrap();
+            assert!(synced.contains(&dir), "save: {} not synced", dir.display());
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Review round 3 (PR 14), finding 5: a nested root whose ancestor a dead process made. A
+    /// retry synced up to the root's parent only, so the name of that ancestor in its own parent
+    /// was not durable. Every call syncs the chain up to the file system's root.
+    #[test]
+    fn r3_a_nested_root_syncs_every_ancestor() {
+        let base = std::env::temp_dir().join(format!("tidy-engine-nest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("a").join("b").join("store");
+        let udid = Udid::parse("0000000a-000000000000000b").unwrap();
+        FileStore::new(&root)
+            .begin(&udid, &ApplyId::parse("a1").unwrap(), &intent())
+            .unwrap();
+        SYNCED.with(|s| s.borrow_mut().clear());
+        FileStore::new(&root)
+            .begin(&udid, &ApplyId::parse("a2").unwrap(), &intent())
+            .unwrap();
+        let synced = synced_dirs();
+        let mut at = Some(std::fs::canonicalize(&root).unwrap());
+        while let Some(dir) = at {
+            assert!(synced.contains(&dir), "{} not synced", dir.display());
+            at = dir.parent().map(Path::to_path_buf);
+        }
+        // The pin book and a new key sync the same chain.
+        SYNCED.with(|s| s.borrow_mut().clear());
+        FileStore::new(&root)
+            .save(&PinBook::new(udid.clone()))
+            .unwrap();
+        let synced = synced_dirs();
+        assert!(
+            synced.contains(&std::fs::canonicalize(&base).unwrap()),
+            "save"
+        );
+        let fresh = base.join("c").join("d").join("store");
+        SYNCED.with(|s| s.borrow_mut().clear());
+        FileStore::new(&fresh).device_key().unwrap();
+        let synced = synced_dirs();
+        assert!(
+            synced.contains(&std::fs::canonicalize(&base).unwrap()),
+            "key"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

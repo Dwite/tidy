@@ -169,6 +169,7 @@ fn intent() -> Record {
         target: ContentDigest::from_hex(&"02".repeat(32)).expect("hex"),
         grid: GridDigest::from_hex(&"05".repeat(32)).expect("hex"),
         pins_only: false,
+        limits: vec![tidy_core::Unverifiable::HiddenPages],
     }
 }
 
