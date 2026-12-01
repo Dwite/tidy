@@ -3,6 +3,8 @@
 //! allocated past the write limit before it refused. Finding 2 is a documented limit instead:
 //! its test pins the sim's behaviour per profile. All ids are fake.
 
+#[path = "common/rewrites.rs"]
+mod rewrites;
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
 
@@ -11,6 +13,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use plist::{Dictionary, Value};
+use rewrites::{SELECTED, UNIQUE, Want, settings_back};
 use sim_kit::{Read, inventory, plan, read, send, uuids};
 use tidy_core::item::WIDGET_KEYS_REWRITTEN;
 use tidy_core::{
@@ -169,98 +172,11 @@ fn r5_f1b_an_opaque_stack_with_a_selection_is_refused() {
     );
 }
 
-/// How the sim classes a widget-like item: a stack has an `elements` array.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Class {
-    Single,
-    Stack,
-}
-
-/// What a write does to one settings key.
-#[derive(Clone, Copy, Debug)]
-enum Rewrite {
-    /// Reads back with the value sent (its place among the keys may change).
-    Kept,
-    /// Reads back absent.
-    Dropped,
-    /// `userSelectedElementIdentifier` reads back as the `uniqueIdentifier` sent; without one,
-    /// as the selection sent (`Kept`), or absent with no selection.
-    FromUniqueElseKept,
-    /// As `FromUniqueElseKept`, except a selection without `uniqueIdentifier` reads back as a
-    /// new id the phone made (P12).
-    FromUniqueElseNew,
-}
-
-/// The expected rewrite per (class, profile), for `uniqueIdentifier` and
-/// `userSelectedElementIdentifier`. Every other key, top level and nested, reads back
-/// byte-equal. `tidy-sim` `apply.rs` `parse_widget` and `device.rs` `icon_value` are the
-/// source; a sim change on any row fails the test below.
-const REWRITES: [(Class, &str, Rewrite, Rewrite); 8] = [
-    (
-        Class::Single,
-        "ios26_6",
-        Rewrite::Dropped,
-        Rewrite::FromUniqueElseNew,
-    ),
-    (
-        Class::Single,
-        "ios27_0",
-        Rewrite::Dropped,
-        Rewrite::FromUniqueElseNew,
-    ),
-    (
-        Class::Single,
-        "ios27_2",
-        Rewrite::Dropped,
-        Rewrite::FromUniqueElseNew,
-    ),
-    (
-        Class::Single,
-        "ideal",
-        Rewrite::Dropped,
-        Rewrite::FromUniqueElseKept,
-    ),
-    (Class::Stack, "ios26_6", Rewrite::Kept, Rewrite::Kept),
-    (Class::Stack, "ios27_0", Rewrite::Kept, Rewrite::Dropped),
-    (Class::Stack, "ios27_2", Rewrite::Kept, Rewrite::Dropped),
-    (Class::Stack, "ideal", Rewrite::Kept, Rewrite::Kept),
-];
-
-/// The `userSelectedElementIdentifier` a write reads back with.
-#[derive(Debug)]
-enum Want<'a> {
-    Is(&'a str),
-    /// A string the write did not carry.
-    New,
-}
-
-const UNIQUE: &str = "uniqueIdentifier";
-const SELECTED: &str = "userSelectedElementIdentifier";
-
-/// Check `back` against `item` sent on `profile`, per [`REWRITES`]. Returns the settings keys
+/// Check `back` against `item` sent on `profile`, per [`rewrites::REWRITES`]. Returns the settings keys
 /// whose value changed.
 fn check_rewrite(item: &Dictionary, back: &Dictionary, profile: &str) -> BTreeSet<&'static str> {
-    let class = if item.get("elements").and_then(Value::as_array).is_some() {
-        Class::Stack
-    } else {
-        Class::Single
-    };
-    let &(_, _, unique_rule, selected_rule) = REWRITES
-        .iter()
-        .find(|r| r.0 == class && r.1 == profile)
-        .unwrap_or_else(|| panic!("no row for {class:?} on {profile}"));
+    let (want_unique, want_selected) = settings_back(item, profile);
     let sent = |k: &str| item.get(k).and_then(Value::as_string);
-    let want_unique = match unique_rule {
-        Rewrite::Kept => sent(UNIQUE),
-        _ => None,
-    };
-    let want_selected = match (selected_rule, sent(UNIQUE), sent(SELECTED)) {
-        (Rewrite::Kept, _, sel) => sel.map(Want::Is),
-        (Rewrite::Dropped, _, _) | (_, None, None) => None,
-        (Rewrite::FromUniqueElseKept | Rewrite::FromUniqueElseNew, Some(u), _) => Some(Want::Is(u)),
-        (Rewrite::FromUniqueElseKept, None, Some(sel)) => Some(Want::Is(sel)),
-        (Rewrite::FromUniqueElseNew, None, Some(_)) => Some(Want::New),
-    };
     let got = |k: &str| {
         back.get(k)
             .map(|v| v.as_string().unwrap_or_else(|| panic!("{k}: {v:?}")))
@@ -349,7 +265,7 @@ fn native(iconlists: Value) -> Vec<(&'static str, Value)> {
 /// native dictionary with every key the design doc names (round 6, finding 3: P38's
 /// `iconLists`, empty or with an empty page, included), with each combination of the settings
 /// keys and keys the sim does not know, goes through a write on every profile. Round 7,
-/// finding 3: the two settings keys read back exactly as [`REWRITES`] says for the item's class
+/// finding 3: the two settings keys read back exactly as [`rewrites::REWRITES`] says for the item's class
 /// and the profile, and every other key, nested ones included, reads back byte-equal. The keys
 /// the table rewrites are [`WIDGET_KEYS_REWRITTEN`], no more and no fewer.
 #[test]

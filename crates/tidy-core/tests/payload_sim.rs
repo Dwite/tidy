@@ -7,6 +7,8 @@
 
 #[path = "common/judge.rs"]
 mod judge;
+#[path = "common/rewrites.rs"]
+mod rewrites;
 #[path = "common/sim_kit.rs"]
 mod sim_kit;
 
@@ -28,71 +30,134 @@ use tidy_sim::{Quirks, SetNote, SimDevice};
 
 // ---- projection: a layout as comparable data --------------------------------------------------
 
-/// One tile as the payload sends it: only the `iconModDate` of an app-like icon is cut to a whole
-/// second, every other date is exact. Key order counts at every depth, with two exceptions, the
-/// documented limit of the sim: the top-level keys of a folder (`listType` and `iconLists` are
-/// set again on write) and of a widget-like item (its settings keys are removed and set again,
-/// `tidy-sim` `device.rs` `icon_value`). Their nested dictionaries keep their order.
+/// A plist value as the oracle compares it: by representation, as `tidy_core::RawDict::same_repr`
+/// does (`raw.rs` `same_repr`; the value form is crate-private, so this is its equivalent, and
+/// `the_projection_agrees_with_same_repr` holds them together). A dictionary keeps its key
+/// order; reals compare by bit pattern, so `0.0` and `-0.0` differ and a NaN matches the same
+/// NaN; integers compare by value; dates, data, strings, booleans and UIDs exactly. `plist`
+/// equality is weaker: it ignores key order and compares reals with `==`. `Ord` lets a pinned
+/// page compare as a multiset of items.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum V {
+    Dict(Vec<(String, V)>),
+    Array(Vec<V>),
+    Bool(bool),
+    Data(Vec<u8>),
+    Date(std::time::SystemTime),
+    Int(i128),
+    Real(u64),
+    String(String),
+    Uid(u64),
+}
+
+/// Whether the top-level key order of a dictionary counts. Nested dictionaries always keep
+/// theirs: each is compared with the one at the same key or index.
+#[derive(Clone, Copy)]
+enum Keys {
+    InOrder,
+    /// The documented limit (see [`P`]): the top-level keys are sorted.
+    TopSorted,
+}
+
+fn repr(v: &Value) -> V {
+    match v {
+        Value::Dictionary(d) => dict_repr(d, Keys::InOrder),
+        Value::Array(a) => V::Array(a.iter().map(repr).collect()),
+        Value::Boolean(b) => V::Bool(*b),
+        Value::Data(d) => V::Data(d.clone()),
+        Value::Date(d) => V::Date((*d).into()),
+        Value::Integer(i) => V::Int(
+            i.as_signed()
+                .map(i128::from)
+                .or_else(|| i.as_unsigned().map(i128::from))
+                .expect("an integer is signed or unsigned"),
+        ),
+        Value::Real(r) => V::Real(r.to_bits()),
+        Value::String(s) => V::String(s.clone()),
+        Value::Uid(u) => V::Uid(u.get()),
+        other => panic!("a value `RawReply::parse` never builds: {other:?}"),
+    }
+}
+
+fn dict_repr(d: &Dictionary, keys: Keys) -> V {
+    let mut out: Vec<(String, V)> = d.iter().map(|(k, v)| (k.clone(), repr(v))).collect();
+    if matches!(keys, Keys::TopSorted) {
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    V::Dict(out)
+}
+
+/// One tile as the payload sends it and the sim reads it back, compared by representation
+/// ([`V`]). Key order counts at every depth, with two exceptions, the documented limit of the
+/// sim: the top-level keys of a folder (`listType` and `iconLists` are set again on write) and
+/// of a widget (its settings keys are removed and set again, `tidy-sim` `device.rs`
+/// `icon_value`). Their nested dictionaries keep their order, each compared with the one at the
+/// same key.
 ///
-/// A widget's settings keys follow the REWRITES table of `payload_round5.rs` (round 5,
-/// finding 3), per profile: a single widget's `uniqueIdentifier` reads back absent on every
-/// profile; a stack keeps its `uniqueIdentifier` on every profile and its chosen element
-/// (`userSelectedElementIdentifier`) on the profiles that do not drop it (P14). The draft side
-/// takes the rewrite ([`Side::Draft`]); the read side is compared as it is.
-#[derive(Clone, Debug, PartialEq)]
+/// Only the `iconModDate` of an app-like icon on a page that is not locked is cut to a whole
+/// second, and only on the draft side: the encoder cuts it there (P33), and sends every other
+/// date, and every date of a locked page, as read. The read side is compared as it is.
+///
+/// A widget's settings keys follow the REWRITES table (`common/rewrites.rs`, round 5,
+/// finding 3), per profile, on the draft side ([`Side::Back`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum P {
     Leaf {
         id: String,
         widget: bool,
-        raw: Dictionary,
-        /// The key order of every dictionary in `raw`, depth first. A widget's own top level
-        /// is left out.
-        order: Vec<Vec<String>>,
+        raw: V,
     },
     Folder {
         name: String,
-        rest: Dictionary,
-        /// As `Leaf::order`, for the dictionaries nested in `rest`: its top level is left out.
-        order: Vec<Vec<String>>,
+        rest: V,
         pages: Vec<Vec<P>>,
     },
 }
 
-/// Which side a projection is for: the draft, with the rewrite the profile makes, or the read.
+/// Which side a projection is for.
 #[derive(Clone, Copy)]
 enum Side {
-    Draft { drops_stack_selection: bool },
+    /// The draft as the payload sends it. `cut`: the page is not locked, so the `iconModDate`
+    /// of an app-like icon goes out cut to a whole second. A single widget with a selection and
+    /// no `uniqueIdentifier` gets one equal to the selection (P12, `payload.rs` `wire_widget`).
+    Sent { cut: bool },
+    /// The draft as the named profile reads it back: as `Sent`, then a widget's settings keys
+    /// as the REWRITES table gives them.
+    Back { cut: bool, profile: &'static str },
+    /// A read, as it is.
     Read,
 }
 
-fn normalized(d: &Dictionary, strip: &[&str]) -> Dictionary {
-    let mut d = d.clone();
-    for k in strip {
-        d.remove(k);
+impl Side {
+    fn cut(self) -> bool {
+        matches!(
+            self,
+            Side::Sent { cut: true } | Side::Back { cut: true, .. }
+        )
     }
-    d
 }
 
-/// The key order of every dictionary in `v`, depth first; the top level only when `top`.
-fn key_orders(v: &Value, top: bool, out: &mut Vec<Vec<String>>) {
-    match v {
-        Value::Dictionary(d) => {
-            if top {
-                out.push(d.keys().cloned().collect());
-            }
-            for x in d.values() {
-                key_orders(x, true, out);
-            }
+/// The name of the named profile `q` is, for the REWRITES table. `ios27_0` and `ios27_2` share
+/// their quirks, so the table must give every profile with these quirks the same rows.
+fn profile_name(q: &Quirks) -> &'static str {
+    let names: Vec<&'static str> = Quirks::profiles()
+        .into_iter()
+        .filter(|(_, p)| p == q)
+        .map(|(n, _)| n)
+        .collect();
+    let [first, rest @ ..] = names.as_slice() else {
+        panic!("the sim runs no named profile: {q:?}");
+    };
+    for n in rest {
+        for class in [rewrites::Class::Single, rewrites::Class::Stack] {
+            assert_eq!(
+                rewrites::rules(class, first),
+                rewrites::rules(class, n),
+                "{first} and {n} share their quirks"
+            );
         }
-        Value::Array(a) => a.iter().for_each(|x| key_orders(x, true, out)),
-        _ => {}
     }
-}
-
-fn orders(d: &Dictionary, top: bool) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    key_orders(&Value::Dictionary(d.clone()), top, &mut out);
-    out
+    first
 }
 
 /// The id an item has on the wire: its display or bundle id. Decode gives a repeated id an
@@ -105,94 +170,128 @@ fn wire_id(id: &ItemId, raw: &Dictionary) -> String {
         .map_or_else(|| format!("{id:?}"), str::to_owned)
 }
 
-fn leaf(i: &Icon) -> P {
+fn leaf(i: &Icon, side: Side) -> P {
     let mut raw = Value::Dictionary(i.raw().as_dictionary().clone());
-    if !matches!(i.kind(), IconKind::Unknown) {
+    if side.cut() && !matches!(i.kind(), IconKind::Unknown) {
         cut_icon_dates(&mut raw);
     }
     let raw = raw.into_dictionary().expect("a dictionary");
     P::Leaf {
         id: wire_id(i.id(), &raw),
         widget: false,
-        order: orders(&raw, true),
-        raw,
+        raw: dict_repr(&raw, Keys::InOrder),
     }
 }
 
-fn folder(f: &Folder) -> P {
-    let rest = f.rest().as_dictionary().clone();
+fn folder(f: &Folder, side: Side) -> P {
     P::Folder {
         name: format!("{:?}", f.name()),
-        order: orders(&rest, false),
-        rest,
+        rest: dict_repr(f.rest().as_dictionary(), Keys::TopSorted),
         pages: f
             .pages()
             .iter()
-            .map(|p| p.icons().map(leaf).collect())
+            .map(|p| p.icons().map(|i| leaf(i, side)).collect())
             .collect(),
     }
 }
 
+/// The widget `w` as the payload sends it: with the `uniqueIdentifier` the encoder adds (P12).
+fn sent_widget(w: &tidy_core::Widget) -> Dictionary {
+    let mut d = w.raw().as_dictionary().clone();
+    if let WidgetBody::Single {
+        unique: None,
+        selected: Some(s),
+    } = w.body()
+        && !d.contains_key(rewrites::UNIQUE)
+    {
+        d.insert(rewrites::UNIQUE.to_owned(), Value::String(s.to_string()));
+    }
+    d
+}
+
+/// `sent` as `profile` reads it back, per the REWRITES table. Its top-level order is the sim's.
+fn widget_back(sent: &Dictionary, profile: &str) -> Dictionary {
+    use rewrites::{SELECTED, UNIQUE, Want};
+    let (unique, selected) = rewrites::settings_back(sent, profile);
+    let mut out: Dictionary = sent
+        .iter()
+        .filter(|(k, _)| *k != UNIQUE && *k != SELECTED)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(u) = unique {
+        out.insert(UNIQUE.to_owned(), Value::String(u.to_owned()));
+    }
+    match selected {
+        Some(Want::Is(s)) => {
+            out.insert(SELECTED.to_owned(), Value::String(s.to_owned()));
+        }
+        // The encoder gives every single widget with a selection its `uniqueIdentifier`, so
+        // the phone never makes one up for a draft; if it must, no read can be predicted.
+        Some(Want::New) => panic!("{profile} makes up a new {SELECTED} for {sent:?}"),
+        None => {}
+    }
+    out
+}
+
 fn tile(t: &Tile, side: Side) -> P {
     match t {
-        Tile::Icon(i) => leaf(i),
-        Tile::Folder(f) => folder(f),
+        Tile::Icon(i) => leaf(i, side),
+        Tile::Folder(f) => folder(f, side),
         Tile::Widget(w) => {
-            let stack = matches!(w.body(), WidgetBody::Stack { .. });
-            let strip: &[&str] = match (side, stack) {
-                (Side::Draft { .. }, false) => &["uniqueIdentifier"],
-                (
-                    Side::Draft {
-                        drops_stack_selection: true,
-                    },
-                    true,
-                ) => &["userSelectedElementIdentifier"],
-                _ => &[],
+            let raw = match side {
+                Side::Read => w.raw().as_dictionary().clone(),
+                Side::Sent { .. } => sent_widget(w),
+                Side::Back { profile, .. } => widget_back(&sent_widget(w), profile),
             };
-            let raw = normalized(w.raw().as_dictionary(), strip);
             P::Leaf {
                 id: wire_id(w.id(), w.raw().as_dictionary()),
                 widget: true,
-                order: orders(&raw, false),
-                raw,
+                raw: dict_repr(&raw, Keys::TopSorted),
             }
         }
         Tile::Opaque(o) => {
-            let raw = o.raw().as_dictionary().clone();
+            let raw = o.raw().as_dictionary();
             P::Leaf {
-                id: wire_id(o.id(), &raw),
+                id: wire_id(o.id(), raw),
                 widget: true,
-                order: orders(&raw, true),
-                raw,
+                raw: dict_repr(raw, Keys::InOrder),
             }
         }
     }
 }
 
-fn dock(t: &DockTile) -> P {
+fn dock(t: &DockTile, side: Side) -> P {
     match t {
-        DockTile::Icon(i) => leaf(i),
-        DockTile::Folder(f) => folder(f),
+        DockTile::Icon(i) => leaf(i, side),
+        DockTile::Folder(f) => folder(f, side),
     }
 }
 
-fn sorted(mut v: Vec<P>) -> Vec<String> {
-    let mut out: Vec<String> = v.drain(..).map(|p| format!("{p:?}")).collect();
-    out.sort();
-    out
+/// Whether the draft tiles `want` read back as `got`: in order, or, on a pinned page (P19: it
+/// reads back in cell order), as the same items in any order.
+fn same_tiles(mut want: Vec<P>, mut got: Vec<P>, pinned: bool) -> bool {
+    if pinned {
+        want.sort();
+        got.sort();
+    }
+    want == got
 }
 
 /// What the sim must have read back for `expected`, modulo the documented tolerances:
 ///
-/// - dates are whole seconds; the top-level key order of a folder or a widget is the sim's, every
-///   other key order counts (see [`P`]);
-/// - a widget's settings keys read back as the profile rewrites them (see [`P`]);
-/// - a pinned page keeps its items (P19);
+/// - the `iconModDate` of an app-like icon reads back as the whole second the payload sent,
+///   except on a locked page, which went out as read; every other value reads back by
+///   representation; the top-level key order of a folder or a widget is the sim's, every other
+///   key order counts, each dictionary against the one at the same key (see [`P`]);
+/// - a widget's settings keys read back as the REWRITES table gives them for the profile
+///   (see [`P`]);
+/// - a pinned page keeps its items, in any order (P19), compared with the same projection;
 /// - the sim put every item, pinned or not, on the cell the draft gives it, except on a page
 ///   the documented limit covers (see [`kept_cells`]): there it holds exactly the old cells;
 /// - round 3: no reorder is tolerated, `WidgetsReflowed` (P25) included: K8 refuses a page the
 ///   sim would reorder, so an accepted page reads back in the order sent;
-/// - a stack's chosen element is absent on a profile that drops it (P14), and kept otherwise.
+/// - a stack's chosen element is absent on a profile whose REWRITES row drops it (P14), and
+///   kept otherwise.
 fn same_layout(
     expected: &Layout,
     actual: &Layout,
@@ -215,9 +314,14 @@ fn same_layout_with(
     before: &[tidy_sim::Page],
     locked: &dyn Fn(usize) -> Result<(), String>,
 ) -> Result<(), String> {
+    let profile = profile_name(dev.quirks());
     let (ed, ad): (Vec<P>, Vec<P>) = (
-        expected.dock().iter().map(dock).collect(),
-        actual.dock().iter().map(dock).collect(),
+        expected
+            .dock()
+            .iter()
+            .map(|t| dock(t, Side::Back { cut: true, profile }))
+            .collect(),
+        actual.dock().iter().map(|t| dock(t, Side::Read)).collect(),
     );
     if ed != ad {
         return Err(format!("dock differs:\n want {ed:#?}\n got  {ad:#?}"));
@@ -234,17 +338,17 @@ fn same_layout_with(
         if e.lock().is_some() {
             locked(i)?;
         }
-        let draft = Side::Draft {
-            drops_stack_selection: dev.quirks().stack_selection_dropped,
+        // A locked page went out as read: no date of it is cut.
+        let draft = Side::Back {
+            cut: e.lock().is_none(),
+            profile,
         };
         let ep: Vec<P> = e.tiles().iter().map(|t| tile(t, draft)).collect();
         let ap: Vec<P> = a.tiles().iter().map(|t| tile(t, Side::Read)).collect();
-        if !e.pins().is_empty() {
-            if sorted(ep) != sorted(ap) {
-                return Err(format!("pinned page {i} has other items"));
-            }
-        } else if ep != ap {
-            return Err(format!("page {i} differs:\n want {ep:#?}\n got  {ap:#?}"));
+        let pinned = !e.pins().is_empty();
+        if !same_tiles(ep.clone(), ap.clone(), pinned) {
+            let what = if pinned { "pinned page" } else { "page" };
+            return Err(format!("{what} {i} differs:\n want {ep:#?}\n got  {ap:#?}"));
         }
         // A read shows the order only (P18), so the sim's own cells and pins are checked.
         let sim = &dev.state().pages[i];
@@ -955,6 +1059,14 @@ fn leaf_raws(l: &Layout) -> HashMap<String, Dictionary> {
     out
 }
 
+fn normalized(d: &Dictionary, strip: &[&str]) -> Dictionary {
+    let mut d = d.clone();
+    for k in strip {
+        d.remove(k);
+    }
+    d
+}
+
 /// A single widget gets its `uniqueIdentifier` in the payload. A source widget has none.
 fn dict_without(d: &Dictionary) -> Dictionary {
     let mut v = Value::Array(vec![Value::Dictionary(normalized(
@@ -1600,6 +1712,7 @@ fn refuse_or_land(
         .find(|d| str_of(d, "displayIdentifier") == Some(UNREPORTED_CLIP))
         .cloned();
     let before = dev.state().pages.clone();
+    let hidden = dev.state().unreported_web.clone();
     let cols = dev.state().grid.cols();
     let shapes = Shapes {
         locked: target.pages().iter().any(|p| p.lock().is_some()),
@@ -1611,6 +1724,16 @@ fn refuse_or_land(
     let is_clip =
         |n: &SetNote| matches!(n, SetNote::StrayWebClipPlaced(id) if id == UNREPORTED_CLIP);
     let clip = notes.iter().any(is_clip);
+    let on_page = dev
+        .state()
+        .pages
+        .iter()
+        .any(|p| p.slots.iter().any(|s| s.icon.id == UNREPORTED_CLIP));
+    prop_assert!(
+        on_page == clip,
+        "P25: the clip is on a page: {on_page}, the sim says it placed it: {clip}"
+    );
+    hidden_after_write(&hidden, &dev.state().unreported_web, clip).map_err(TestCaseError::fail)?;
     if clip {
         // The one exclusion, P25 (`tidy-sim` `apply.rs`, `stray_web_clips`): after the write the
         // phone put a web clip on a page that neither the source read nor the inventory shows,
@@ -1772,6 +1895,34 @@ fn without_clip(dev: &mut SimDevice) -> usize {
     gone
 }
 
+/// The web clips the phone holds unreported after a write (P25), against `before`: the held
+/// clip is gone exactly once when the sim placed it; it stays, intact, when it did not (no
+/// room, or a profile that never places it). Every other entry is unchanged, in order.
+fn hidden_after_write(
+    before: &[Dictionary],
+    after: &[Dictionary],
+    placed: bool,
+) -> Result<(), String> {
+    let mut want: Vec<&Dictionary> = before.iter().collect();
+    if placed {
+        let at = want
+            .iter()
+            .position(|d| str_of(d, "displayIdentifier") == Some(UNREPORTED_CLIP))
+            .ok_or("P25: the sim placed a clip the phone did not hold")?;
+        want.remove(at);
+    }
+    let repr_of = |d: &Dictionary| dict_repr(d, Keys::InOrder);
+    let want: Vec<V> = want.into_iter().map(repr_of).collect();
+    let got: Vec<V> = after.iter().map(repr_of).collect();
+    if want == got {
+        Ok(())
+    } else {
+        Err(format!(
+            "P25: the phone holds unreported {got:?}, want {want:?} (placed: {placed})"
+        ))
+    }
+}
+
 const UNREPORTED_CLIP: &str = "5EC10000-0000-4000-8000-0000000000C9";
 
 /// The comparator's verdict on `back` after `built` went out for `target` from `src`.
@@ -1827,18 +1978,20 @@ fn readback(
     // The payload's tree is the target, by wire id: an item whose id repeated in the source read
     // decodes as `Anon` in the target and by its display id here, once one copy is left (core
     // §2.5), so model ids and `canon` differ while the content does not. A single widget's
-    // `uniqueIdentifier` is the one key the encoder adds (P12), so neither side shows it.
-    let encoded = Side::Draft {
-        drops_stack_selection: false,
-    };
+    // `uniqueIdentifier` is the one key the encoder adds (P12): both sides carry it ([`Side::Sent`]).
     let (got, want) = (j.session.layout(), target);
     assert_eq!(got.dock().len(), want.dock().len(), "the payload's dock");
     for (x, y) in got.dock().iter().zip(want.dock()) {
-        assert_eq!(dock(x), dock(y), "the payload's dock");
+        let sent = Side::Sent { cut: true };
+        assert_eq!(dock(x, sent), dock(y, sent), "the payload's dock");
     }
     assert_eq!(got.pages().len(), want.pages().len(), "the payload's pages");
     for (i, (x, y)) in got.pages().iter().zip(want.pages()).enumerate() {
         // A page with pins goes out in cell order (P19); the target holds it in model order.
+        // A locked target page went out as read, so no date of it is cut on either side.
+        let encoded = Side::Sent {
+            cut: y.lock().is_none(),
+        };
         let side = |l: &Layout, p: &tidy_core::Page| -> Vec<P> {
             let order: Vec<usize> = match place_page(l.grid(), p.tiles(), p.pins()) {
                 Ok(cells) if !p.pins().is_empty() => {
@@ -1876,8 +2029,9 @@ fn readback(
 /// exactly the old page's cells (see [`kept_cells`]).
 ///
 /// The one exclusion is P25: the web clip the phone held unreported and put on a page after the
-/// write. The comparator must name the clip or not match; then the clip alone leaves the result
-/// and every other check runs on the rest (see `refuse_or_land`).
+/// write. The comparator must name the clip or not match; the phone holds it unreported no more,
+/// exactly once (see [`hidden_after_write`]); then the clip alone leaves the result and every
+/// other check runs on the rest (see `refuse_or_land`).
 ///
 /// Runs `PROPTEST_CASES` cases (64 by default) from `PROPTEST_RNG_SEED` when set. Prints how
 /// many profile runs landed a write, and fails if none did: a property that only refuses
@@ -2131,5 +2285,364 @@ fn r7_f4_a_folder_and_an_app_named_like_it_keep_their_own_cells() {
             same_cells(&target.pages()[0], &swapped).is_err(),
             "{name}: a folder and an app swapped cells and the oracle passed"
         );
+    }
+}
+
+// ---- the oracle itself, on hand-built cases ---------------------------------------------------
+
+/// The read layout of a list-form reply with an empty dock and `pages`.
+fn layout_of(pages: Vec<Vec<Value>>) -> Layout {
+    let mut top = vec![Value::Array(Vec::new())];
+    top.extend(pages.into_iter().map(Value::Array));
+    let mut bytes = Vec::new();
+    Value::Array(top).to_writer_binary(&mut bytes).unwrap();
+    let reply = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).unwrap();
+    Session::read(
+        &reply,
+        std::sync::Arc::new(tidy_core::Grid::default()),
+        &tidy_core::Looks::new(),
+    )
+    .unwrap()
+    .0
+    .base()
+    .clone()
+}
+
+fn dict_of(pairs: Vec<(&str, Value)>) -> Dictionary {
+    pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+}
+
+fn fake_app(id: &str, extra: Vec<(&str, Value)>) -> Value {
+    let mut pairs = vec![
+        ("bundleIdentifier", Value::from(id)),
+        ("displayIdentifier", Value::from(id)),
+    ];
+    pairs.extend(extra);
+    Value::Dictionary(dict_of(pairs))
+}
+
+/// A folder holding `x.child`, with the extra top-level keys `extra`, in that order.
+fn fake_folder(extra: Vec<(&str, Value)>) -> Value {
+    let mut pairs = vec![
+        ("listType", Value::from("folder")),
+        ("displayName", Value::from("F")),
+        (
+            "iconLists",
+            Value::Array(vec![Value::Array(vec![fake_app("x.child", vec![])])]),
+        ),
+    ];
+    pairs.extend(extra);
+    Value::Dictionary(dict_of(pairs))
+}
+
+/// A dictionary of string values, keys in the order given.
+fn ordered(keys: &[&str]) -> Value {
+    Value::Dictionary(dict_of(
+        keys.iter().map(|k| (*k, Value::from(*k))).collect(),
+    ))
+}
+
+/// The tiles of the first page of `l`.
+fn first_page(l: &Layout) -> &[Tile] {
+    l.pages()[0].tiles()
+}
+
+const DRAFT: Side = Side::Back {
+    cut: true,
+    profile: "ideal",
+};
+
+/// PR 12 review, finding 3: nested key order is compared key by key. A folder with
+/// `A: {x, y}, B: {y, x}` read back as `B: {x, y}, A: {y, x}` has the same depth-first list
+/// of key orders, so the old oracle passed it; each of `A` and `B` changed order. Only the
+/// folder's top-level order is the sim's: `B: {y, x}, A: {x, y}` is the draft.
+#[test]
+fn r8_f3_nested_key_order_is_compared_at_its_own_key() {
+    let (xy, yx) = (|| ordered(&["x", "y"]), || ordered(&["y", "x"]));
+    let draft = layout_of(vec![vec![fake_folder(vec![("A", xy()), ("B", yx())])]]);
+    let swapped = layout_of(vec![vec![fake_folder(vec![("B", xy()), ("A", yx())])]]);
+    let parent_only = layout_of(vec![vec![fake_folder(vec![("B", yx()), ("A", xy())])]]);
+    assert!(matches!(first_page(&draft)[0], Tile::Folder(_)));
+    let want = tile(&first_page(&draft)[0], DRAFT);
+    assert_ne!(
+        want,
+        tile(&first_page(&swapped)[0], Side::Read),
+        "A and B swapped their key orders and the oracle passed"
+    );
+    assert_eq!(
+        want,
+        tile(&first_page(&parent_only)[0], Side::Read),
+        "the folder's own top-level order is the sim's"
+    );
+    // A nested dictionary in an app keeps its order too; the app's top level counts.
+    let app = |inner: Value| layout_of(vec![vec![fake_app("x.a", vec![("n", inner)])]]);
+    assert_ne!(
+        tile(&first_page(&app(xy()))[0], DRAFT),
+        tile(&first_page(&app(yx()))[0], Side::Read)
+    );
+}
+
+/// PR 12 review, finding 3: a pinned page compares its items as a multiset with the same
+/// projection as any page. The old oracle sorted `Debug` strings, so a folder whose top-level
+/// keys the sim reordered (the documented limit) failed there.
+#[test]
+fn r8_f3_a_pinned_page_allows_only_the_documented_reorder() {
+    let (xy, yx) = (|| ordered(&["x", "y"]), || ordered(&["y", "x"]));
+    let draft = layout_of(vec![vec![
+        fake_app("x.a", vec![]),
+        fake_folder(vec![("A", xy()), ("B", yx())]),
+    ]]);
+    let back = |folder: Value| layout_of(vec![vec![folder, fake_app("x.a", vec![])]]);
+    let ep: Vec<P> = first_page(&draft).iter().map(|t| tile(t, DRAFT)).collect();
+    let ap = |l: &Layout| -> Vec<P> { first_page(l).iter().map(|t| tile(t, Side::Read)).collect() };
+    let allowed = back(fake_folder(vec![("B", yx()), ("A", xy())]));
+    assert!(same_tiles(ep.clone(), ap(&allowed), true));
+    // Unpinned, the order of the items counts.
+    assert!(!same_tiles(ep.clone(), ap(&allowed), false));
+    let swapped = back(fake_folder(vec![("B", xy()), ("A", yx())]));
+    assert!(!same_tiles(ep, ap(&swapped), true));
+}
+
+/// PR 12 review, finding 4: the whole-second cut is the encoder's, on the draft side only, and
+/// never on a locked page. An `iconModDate` of `.500` read back as `.000` passed when the
+/// projection cut both sides.
+#[test]
+fn r8_f4_only_the_draft_side_cuts_an_icon_date() {
+    let at = |nanos: u32| {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos);
+        layout_of(vec![vec![fake_app(
+            "x.a",
+            vec![("iconModDate", Value::Date(t.into()))],
+        )]])
+    };
+    let (half, whole) = (at(500_000_000), at(0));
+    let read = |l: &Layout| tile(&first_page(l)[0], Side::Read);
+    let locked = Side::Back {
+        cut: false,
+        profile: "ideal",
+    };
+    assert_ne!(
+        tile(&first_page(&half)[0], locked),
+        read(&whole),
+        "a locked page's .500 read back as .000 and the oracle passed"
+    );
+    assert_eq!(tile(&first_page(&half)[0], locked), read(&half));
+    // On a page that is not locked the payload sends the whole second.
+    assert_eq!(tile(&first_page(&half)[0], DRAFT), read(&whole));
+    assert_ne!(read(&half), read(&whole), "the read side is never cut");
+}
+
+/// PR 12 review, finding 4: reals compare by bit pattern, as `same_repr` does.
+#[test]
+fn r8_f4_retained_reals_compare_by_representation() {
+    let with = |r: f64| layout_of(vec![vec![fake_app("x.a", vec![("w", Value::Real(r))])]]);
+    let t = |l: &Layout, side| tile(&first_page(l)[0], side);
+    assert_ne!(t(&with(0.0), DRAFT), t(&with(-0.0), Side::Read));
+    assert_eq!(t(&with(0.0), DRAFT), t(&with(0.0), Side::Read));
+    assert_eq!(t(&with(f64::NAN), DRAFT), t(&with(f64::NAN), Side::Read));
+}
+
+/// The projection's equality is `RawDict::same_repr` on every pair here.
+#[test]
+fn the_projection_agrees_with_same_repr() {
+    let date =
+        |s: u64| Value::Date((std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)).into());
+    let values = [
+        Value::Real(0.0),
+        Value::Real(-0.0),
+        Value::Real(f64::NAN),
+        Value::Integer(0.into()),
+        Value::Integer((-1i64).into()),
+        Value::Integer(u64::MAX.into()),
+        Value::Boolean(false),
+        Value::String("0".into()),
+        Value::Data(vec![0]),
+        date(0),
+        date(1),
+        Value::Uid(plist::Uid::new(0)),
+        Value::Array(vec![]),
+        ordered(&["x", "y"]),
+        ordered(&["y", "x"]),
+    ];
+    for a in &values {
+        for b in &values {
+            let (da, db) = (
+                dict_of(vec![("k", a.clone())]),
+                dict_of(vec![("k", b.clone())]),
+            );
+            assert_eq!(
+                dict_repr(&da, Keys::InOrder) == dict_repr(&db, Keys::InOrder),
+                tidy_core::RawDict::new(da.clone()).same_repr(&tidy_core::RawDict::new(db)),
+                "{a:?} and {b:?}"
+            );
+        }
+    }
+}
+
+/// PR 12 review, finding 5: the unreported clip is consumed exactly once when the sim placed
+/// it, stays intact when it did not, and no other unreported entry changes.
+#[test]
+fn r8_f5_the_hidden_clip_is_consumed_exactly_once() {
+    let clip = dict_of(vec![
+        ("displayIdentifier", Value::from(UNREPORTED_CLIP)),
+        (
+            "webClipURL",
+            Value::from("https://unreported.tidy.invalid/"),
+        ),
+    ]);
+    let other = dict_of(vec![
+        (
+            "displayIdentifier",
+            Value::from("5EC10000-0000-4000-8000-0000000000CA"),
+        ),
+        ("webClipURL", Value::from("https://other.tidy.invalid/")),
+    ]);
+    let before = vec![other.clone(), clip.clone()];
+    assert!(hidden_after_write(&before, std::slice::from_ref(&other), true).is_ok());
+    assert!(
+        hidden_after_write(&before, &before, true).is_err(),
+        "a placed clip left a copy unreported"
+    );
+    assert!(hidden_after_write(&before, &before, false).is_ok());
+    assert!(
+        hidden_after_write(&before, std::slice::from_ref(&other), false).is_err(),
+        "a clip that found no room is gone"
+    );
+    let mut changed = clip.clone();
+    changed.insert("webClipURL".into(), "https://changed.tidy.invalid/".into());
+    assert!(
+        hidden_after_write(&before, &[other.clone(), changed], false).is_err(),
+        "a clip that found no room changed"
+    );
+    let mut moved = other.clone();
+    moved.insert("displayName".into(), "Other".into());
+    assert!(
+        hidden_after_write(&before, &[moved], true).is_err(),
+        "an unrelated entry changed"
+    );
+    assert!(
+        hidden_after_write(std::slice::from_ref(&other), &[], true).is_err(),
+        "the sim placed a clip the phone did not hold"
+    );
+}
+
+/// PR 12 review, follow-up: a widget's settings keys read back as the REWRITES table says,
+/// not as the sim's quirk flag says.
+#[test]
+fn r8_widget_settings_follow_the_rewrites_table() {
+    use rewrites::{SELECTED, UNIQUE};
+    let stack = dict_of(vec![
+        ("elements", Value::Array(vec![ordered(&["x"])])),
+        (UNIQUE, Value::from("x.u")),
+        (SELECTED, Value::from("x.e")),
+    ]);
+    for (name, quirks) in Quirks::profiles() {
+        let back = widget_back(&stack, profile_name(&quirks));
+        assert_eq!(back.get(UNIQUE), Some(&Value::from("x.u")), "{name}");
+        let kept = back.get(SELECTED) == Some(&Value::from("x.e"));
+        assert_eq!(kept, matches!(name, "ios26_6" | "ideal"), "{name}");
+    }
+    let single = dict_of(vec![
+        ("elementType", Value::from("widget")),
+        (UNIQUE, Value::from("x.u")),
+        (SELECTED, Value::from("x.e")),
+    ]);
+    for (name, _) in Quirks::profiles() {
+        let back = widget_back(&single, name);
+        assert_eq!(back.get(UNIQUE), None, "{name}");
+        assert_eq!(back.get(SELECTED), Some(&Value::from("x.u")), "{name}");
+    }
+}
+
+/// PR 12 review, findings 3 and 4, through the sim: a folder with `A: {x, y}, B: {y, x}` and
+/// an app with a real `-0.0` read back exactly on every profile, on a page with and without a
+/// pin. A sim that swapped the nested orders of `A` and `B`, or wrote `-0.0` as `0.0`, fails
+/// here; one that only reorders the folder's top-level keys (the documented limit) passes.
+#[test]
+fn r8_nested_orders_and_reals_read_back_exactly() {
+    use tidy_core::DisplayId;
+    use tidy_sim::{App, Icon as SimIcon, SbState};
+    for (name, quirks) in Quirks::profiles() {
+        for pinned in [false, true] {
+            let mut state = SbState::empty();
+            for id in ["x.a", "x.child"] {
+                state.install(App::user(id, "Fake"));
+            }
+            let mut app = SimIcon::app("x.a");
+            app.raw.insert("w".into(), Value::Real(-0.0));
+            let mut folder = tidy_sim::fixture::folder("F", vec![vec![SimIcon::app("x.child")]]);
+            folder.raw.insert("A".into(), ordered(&["x", "y"]));
+            folder.raw.insert("B".into(), ordered(&["y", "x"]));
+            let page = tidy_sim::fixture::packed_page(&mut state, vec![app, folder]);
+            state.pages = vec![page];
+            let mut dev = SimDevice::new(state, quirks.clone());
+            let src = read(&mut dev);
+            let inv = inventory(&dev);
+            let mut session = Session::read(
+                &src.reply,
+                std::sync::Arc::new(tidy_core::Grid::default()),
+                &tidy_core::Looks::new(),
+            )
+            .unwrap()
+            .0;
+            if pinned {
+                let a = ItemId::Display(DisplayId::parse("x.a").unwrap());
+                session.pin(&a, Cell::new(0).unwrap()).unwrap();
+            }
+            let target = session.layout().clone();
+            assert_eq!(target.pages()[0].pins().is_empty(), !pinned, "{name}");
+            let built = payload(&src, &inv, &target, WireFlags::default()).unwrap();
+            let before = dev.state().pages.clone();
+            let notes = send(&mut dev, &built);
+            assert!(!notes.iter().any(is_failure), "{name}: {notes:?}");
+            let back = read(&mut dev);
+            same_layout(&target, back.layout(), &dev, &before)
+                .unwrap_or_else(|e| panic!("{name}, pinned {pinned}: {e}"));
+        }
+    }
+}
+
+/// PR 12 review, finding 5, through the sim: on a profile that places the unreported clip
+/// (P25), a page with room takes it and the phone no longer holds it unreported; with every
+/// page full the clip stays unreported, intact.
+#[test]
+fn r8_f5_the_sim_consumes_the_clip_once_or_keeps_it() {
+    use tidy_sim::{App, Icon as SimIcon, SbState};
+    let (name, quirks) = ("ios27_0", Quirks::ios27_0());
+    assert!(quirks.stray_webclip_after_write, "{name} places the clip");
+    for room in [true, false] {
+        let mut state = SbState::empty();
+        let n = state.grid.cells() - usize::from(room);
+        let ids: Vec<String> = (0..n).map(|i| format!("x.app{i}")).collect();
+        for id in &ids {
+            state.install(App::user(id, "Fake"));
+        }
+        let icons = ids.iter().map(|id| SimIcon::app(id)).collect();
+        let page = tidy_sim::fixture::packed_page(&mut state, icons);
+        state.pages = vec![page];
+        state.unreported_web.push(dict_of(vec![
+            ("displayIdentifier", Value::from(UNREPORTED_CLIP)),
+            (
+                "webClipURL",
+                Value::from("https://unreported.tidy.invalid/"),
+            ),
+        ]));
+        let mut dev = SimDevice::new(state, quirks.clone());
+        let src = read(&mut dev);
+        let inv = inventory(&dev);
+        let built = payload(&src, &inv, src.layout(), WireFlags::default()).unwrap();
+        let hidden = dev.state().unreported_web.clone();
+        let notes = send(&mut dev, &built);
+        let is_clip =
+            |n: &SetNote| matches!(n, SetNote::StrayWebClipPlaced(id) if id == UNREPORTED_CLIP);
+        let bad: Vec<_> = notes
+            .iter()
+            .filter(|n| is_failure(n) && !is_clip(n))
+            .collect();
+        assert!(bad.is_empty(), "{name}: {bad:?}");
+        let placed = notes.iter().any(is_clip);
+        assert_eq!(placed, room, "{name}, room {room}");
+        hidden_after_write(&hidden, &dev.state().unreported_web, placed)
+            .unwrap_or_else(|e| panic!("{name}, room {room}: {e}"));
     }
 }
