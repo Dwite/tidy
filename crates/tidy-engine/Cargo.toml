@@ -1,0 +1,15 @@
+[package]
+name = "tidy-engine"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "tidy engine: the stores an apply needs (write lock, journal, pin ledger). The runner comes next."
+
+[dependencies]
+tidy-core = { path = "../tidy-core" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

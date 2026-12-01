@@ -4009,6 +4009,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidy-engine"
+version = "0.0.1"
+dependencies = [
+ "thiserror 2.0.21",
+ "tidy-core",
+]
+
+[[package]]
 name = "tidy-sim"
 version = "0.0.1"
 dependencies = [

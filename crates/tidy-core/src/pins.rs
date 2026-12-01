@@ -1,0 +1,342 @@
+//! The pin book (G12, C§4): the pins tidy sent to one phone, by page content.
+//!
+//! A read never shows pins or gaps (P18), so the editor cannot learn them from the phone. The
+//! book records the pins a draft carried when a write of it landed. Writes carry no pins unless
+//! the draft pins (user decision 2026-12-01): the book records only what the user or the draft
+//! set, never every icon.
+//!
+//! - One book per UDID. Its text names the UDID, and [`PinBook::decode`] refuses a book of
+//!   another phone.
+//! - An entry keys on the page's content signature: the fingerprint of the page's canonical
+//!   keys in screen order. A pinned draft page and the read of it (in cell order, P19) give the
+//!   same signature.
+//! - [`PinBook::reattach`] gives pins back to a page of a read only when exactly one page of the
+//!   read has the entry's signature. Two pages with one signature get nothing.
+//! - An entry is known or unknown. Unknown means a write with these pins may or may not have
+//!   landed (a pin-only change with an uncertain send, G13, or an apply cut short). Unknown pins
+//!   are never reattached and never count as on the phone.
+//! - A book whose text does not check is [`PinBookError::Corrupt`]. The engine blocks writes
+//!   until a human repairs or deletes it: tidy cannot tell which pins are on the phone.
+//!
+//! The text holds display ids (app ids), so the engine keeps it in a private file. `Debug`
+//! shows counts only.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use sha2::{Digest, Sha256};
+
+use crate::canon::{Fingerprint, non_empty, page_fingerprint};
+use crate::device::Udid;
+use crate::id::{Cell, DisplayId, ItemId, PageKey};
+use crate::layout::Layout;
+
+/// The pins of one page: display ids and cells, sorted by id.
+pub type PagePins = Vec<(DisplayId, Cell)>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Entry {
+    pins: PagePins,
+    known: bool,
+}
+
+/// The pins tidy sent to one phone. See the module docs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PinBook {
+    udid: Udid,
+    entries: BTreeMap<Fingerprint, Entry>,
+}
+
+impl fmt::Debug for PinBook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PinBook {{ pages: {}, unknown: {} }}",
+            self.entries.len(),
+            self.entries.values().filter(|e| !e.known).count()
+        )
+    }
+}
+
+/// The pin book cannot be used. Fixed text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PinBookError {
+    /// The text does not check or parse. Writes stay blocked until it is repaired.
+    #[error("the pin book is corrupt")]
+    Corrupt,
+    /// The book is another phone's.
+    #[error("the pin book belongs to another phone")]
+    OtherPhone,
+}
+
+/// The pins of `p` that a pin book can hold: those with a display id, sorted. A pin on a folder
+/// or an item with no id cannot go on the wire anyway (`PayloadError::PinWithoutId`).
+fn page_pins(p: &crate::layout::Page) -> PagePins {
+    let mut out: PagePins = p
+        .pins()
+        .iter()
+        .filter_map(|(id, cell)| match id {
+            ItemId::Display(d) => Some((d.clone(), *cell)),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+const MAGIC: &str = "tidy-pins-1";
+
+impl PinBook {
+    /// An empty book: no pin was ever sent to `udid`.
+    pub fn new(udid: Udid) -> Self {
+        Self {
+            udid,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn udid(&self) -> &Udid {
+        &self.udid
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether the phone holds the pins of every non-empty page of `l`, as far as the book
+    /// knows: a page with pins has a known entry with exactly those pins, and a page without
+    /// pins has no entry or a known entry with none. An unknown entry is never settled (G13).
+    pub fn settled(&self, l: &Layout) -> bool {
+        non_empty(l).all(|p| {
+            let want = page_pins(p);
+            match self.entries.get(&page_fingerprint(l.grid(), p)) {
+                Some(e) => e.known && e.pins == want,
+                None => want.is_empty(),
+            }
+        })
+    }
+
+    /// Before a write of `l`: every page of `l` that has pins, or an entry, now holds `l`'s pins
+    /// with an unknown state. Pages the write does not send keep their entries.
+    pub fn mark_pending(&mut self, l: &Layout) {
+        for p in non_empty(l) {
+            let sig = page_fingerprint(l.grid(), p);
+            let pins = page_pins(p);
+            if !pins.is_empty() || self.entries.contains_key(&sig) {
+                self.entries.insert(sig, Entry { pins, known: false });
+            }
+        }
+    }
+
+    /// A write of `l` landed: the phone's pages are `l`'s, so the book is `l`'s pins, `known` or
+    /// not (G13). Entries of pages the phone no longer has are dropped.
+    pub fn settle(&mut self, l: &Layout, known: bool) {
+        self.entries = non_empty(l)
+            .filter_map(|p| {
+                let pins = page_pins(p);
+                (!pins.is_empty()).then(|| (page_fingerprint(l.grid(), p), Entry { pins, known }))
+            })
+            .collect();
+    }
+
+    /// The known pins of the pages of a read, for the editor to show. A page gets pins only
+    /// when its signature has a known entry and no other page of `l` has that signature.
+    pub fn reattach(&self, l: &Layout) -> Vec<(PageKey, PagePins)> {
+        let sigs: Vec<(PageKey, Fingerprint)> = non_empty(l)
+            .map(|p| (p.key(), page_fingerprint(l.grid(), p)))
+            .collect();
+        sigs.iter()
+            .filter(|(_, sig)| sigs.iter().filter(|(_, s)| s == sig).count() == 1)
+            .filter_map(|(key, sig)| {
+                let e = self.entries.get(sig)?;
+                (e.known && !e.pins.is_empty()).then(|| (*key, e.pins.clone()))
+            })
+            .collect()
+    }
+
+    /// The book as text: a header with the UDID, one line per page, and a checksum line.
+    pub fn encode(&self) -> String {
+        use fmt::Write;
+        let mut body = format!("{MAGIC} {}\n", self.udid.as_str());
+        for (sig, e) in &self.entries {
+            body.push_str(&sig.to_hex());
+            body.push_str(if e.known { " known" } else { " unknown" });
+            for (id, cell) in &e.pins {
+                // Hex: an id may hold any character, a newline too.
+                let _ = write!(
+                    body,
+                    " {}:{}",
+                    cell.get(),
+                    hex_bytes(id.as_str().as_bytes())
+                );
+            }
+            body.push('\n');
+        }
+        let sum = hex(&Sha256::digest(body.as_bytes()).into());
+        format!("{body}sum {sum}\n")
+    }
+
+    /// The book of `udid` from its text. Anything that does not check is
+    /// [`PinBookError::Corrupt`]; a whole book of another phone is [`PinBookError::OtherPhone`].
+    pub fn decode(udid: &Udid, text: &str) -> Result<Self, PinBookError> {
+        let corrupt = PinBookError::Corrupt;
+        let body_end = text
+            .strip_suffix('\n')
+            .and_then(|t| t.rfind('\n'))
+            .ok_or(corrupt)?
+            + 1;
+        let (body, last) = text.split_at(body_end);
+        let sum = last
+            .strip_prefix("sum ")
+            .and_then(|s| s.strip_suffix('\n'))
+            .ok_or(corrupt)?;
+        if sum != hex(&Sha256::digest(body.as_bytes()).into()) {
+            return Err(corrupt);
+        }
+        let mut lines = body.lines();
+        let owner = lines
+            .next()
+            .and_then(|h| h.strip_prefix(MAGIC))
+            .and_then(|h| h.strip_prefix(' '))
+            .and_then(|u| Udid::parse(u).ok())
+            .ok_or(corrupt)?;
+        if !owner.same_device(udid) {
+            return Err(PinBookError::OtherPhone);
+        }
+        let mut entries = BTreeMap::new();
+        for line in lines {
+            let (sig, entry) = parse_entry(line).ok_or(corrupt)?;
+            if entries.insert(sig, entry).is_some() {
+                return Err(corrupt);
+            }
+        }
+        Ok(Self {
+            udid: udid.clone(),
+            entries,
+        })
+    }
+}
+
+fn parse_entry(line: &str) -> Option<(Fingerprint, Entry)> {
+    let (sig, rest) = line.split_once(' ')?;
+    let sig = Fingerprint::from_hex(sig)?;
+    let (known, mut rest) = if let Some(r) = rest.strip_prefix("known") {
+        (true, r)
+    } else {
+        (false, rest.strip_prefix("unknown")?)
+    };
+    let mut pins = PagePins::new();
+    while let Some(r) = rest.strip_prefix(' ') {
+        let (text, r) = r.split_once(':')?;
+        let end = r.find(' ').unwrap_or(r.len());
+        let id = String::from_utf8(unhex(&r[..end])?).ok()?;
+        let cell = Cell::new(text.parse().ok()?)?;
+        if text != cell.get().to_string() {
+            return None;
+        }
+        pins.push((DisplayId::parse(&id).ok()?, cell));
+        rest = &r[end..];
+    }
+    if !rest.is_empty() || !pins.is_sorted() {
+        return None;
+    }
+    Some((sig, Entry { pins, known }))
+}
+
+fn hex(b: &[u8; 32]) -> String {
+    hex_bytes(b)
+}
+
+fn hex_bytes(b: &[u8]) -> String {
+    use fmt::Write;
+    b.iter()
+        .fold(String::with_capacity(2 * b.len()), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+}
+
+/// Lowercase hex to bytes.
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn udid() -> Udid {
+        Udid::parse("00000000-0000000000000000").unwrap()
+    }
+
+    fn id(s: &str) -> DisplayId {
+        DisplayId::parse(s).unwrap()
+    }
+
+    fn book() -> PinBook {
+        let mut b = PinBook::new(udid());
+        b.entries.insert(
+            Fingerprint::from_hex(&"ab".repeat(32)).unwrap(),
+            Entry {
+                pins: vec![
+                    (id("com.example.a"), Cell::new(3).unwrap()),
+                    (id("com.example.b c:9:x\nnew line"), Cell::new(7).unwrap()),
+                ],
+                known: true,
+            },
+        );
+        b.entries.insert(
+            Fingerprint::from_hex(&"cd".repeat(32)).unwrap(),
+            Entry {
+                pins: vec![(id("com.example.c"), Cell::new(0).unwrap())],
+                known: false,
+            },
+        );
+        b
+    }
+
+    #[test]
+    fn the_text_round_trips() {
+        let b = book();
+        assert_eq!(PinBook::decode(&udid(), &b.encode()).unwrap(), b);
+        let empty = PinBook::new(udid());
+        assert_eq!(PinBook::decode(&udid(), &empty.encode()).unwrap(), empty);
+    }
+
+    #[test]
+    fn any_changed_byte_is_corrupt() {
+        let text = book().encode().into_bytes();
+        for i in 0..text.len() {
+            let mut bad = text.clone();
+            bad[i] = if bad[i] == b'1' { b'2' } else { b'1' };
+            if let Ok(t) = String::from_utf8(bad) {
+                assert!(PinBook::decode(&udid(), &t).is_err(), "byte {i}");
+            }
+        }
+        for cut in 0..text.len() {
+            let t = std::str::from_utf8(&text[..cut]).unwrap();
+            assert!(PinBook::decode(&udid(), t).is_err(), "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn another_phones_book_is_refused() {
+        let other = Udid::parse("00000001-0000000000000000").unwrap();
+        assert_eq!(
+            PinBook::decode(&other, &book().encode()),
+            Err(PinBookError::OtherPhone)
+        );
+    }
+
+    #[test]
+    fn debug_shows_counts_only() {
+        let shown = format!("{:?}", book());
+        assert_eq!(shown, "PinBook { pages: 2, unknown: 1 }");
+    }
+}

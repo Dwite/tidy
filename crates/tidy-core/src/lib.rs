@@ -4,7 +4,8 @@
 //! footprints, placement, the checked `Layout::new`, edit ops, undo and the editing
 //! `Session`, which owns the only key allocator. PR 3 adds the canonical form, the fingerprint
 //! and the readback comparator. PR 8 adds the read-only device port. PR 6 adds the inventory
-//! decode, `validate`, `build_payload` and the wire encode.
+//! decode, `validate`, `build_payload` and the wire encode. PR 7 adds the pure apply state
+//! machine (`step`), the journal records and their recovery, and the pin book.
 
 // These pedantic lints would force an attribute or a doc section on nearly every public item.
 #![allow(
@@ -14,6 +15,7 @@
     clippy::module_name_repetitions
 )]
 
+pub mod apply;
 pub mod canon;
 pub mod change;
 pub mod compare;
@@ -24,12 +26,14 @@ mod history;
 pub mod id;
 pub mod inventory;
 pub mod item;
+pub mod journal;
 mod keys;
 pub mod layout;
 mod looks;
 pub mod metrics;
 pub mod nonempty;
 pub mod payload;
+pub mod pins;
 pub mod place;
 pub mod raw;
 mod selfcheck;
@@ -42,6 +46,11 @@ pub mod untrusted;
 pub mod validate;
 pub mod wire;
 
+pub use apply::{
+    AbortReason, ApplyConfig, ApplyState, Effect, Event, FailKind, Identity, Lock, Looked, Mark,
+    Outcome, PinChange, PinMark, PinStatus, Plan, Precheck, ROLLBACK_TRIES, Recovery, Seen, Sent,
+    Storage, Write, step,
+};
 pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};
 pub use change::{
     Change, ChangeSet, Conflict, ConflictReason, ItemKind, Lost, Names, Part, ReplayRefused,
@@ -68,6 +77,10 @@ pub use item::{
     DockTile, Folder, FolderName, FolderPage, Icon, IconKind, Opaque, Shape, Tile, Widget,
     WidgetBody, WidgetSize,
 };
+pub use journal::{
+    BackupId, BadBackupId, Ended, JournalError, Observed, Pending, Record, decode_journal, pending,
+    reconcile,
+};
 pub use layout::{
     DEVICE_MAX_PAGES, Grid, GridSource, Layout, LayoutError, MAX_PLACES, Page, PageLock, Pins,
     ReadOnly,
@@ -77,6 +90,7 @@ pub use metrics::{METRICS_KEYS, MetricsError};
 pub use nonempty::NonEmptyVec;
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
 pub use payload::{KeepRule, SelfCheckError};
+pub use pins::{PagePins, PinBook, PinBookError};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{DecodeLimits, RawDict, RawError, RawMessage, RawReply};
 pub use session::Session;
