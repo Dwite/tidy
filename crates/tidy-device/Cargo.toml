@@ -18,9 +18,14 @@ tokio = { workspace = true, features = ["io-util", "net", "time"] }
 # readers allocate whatever a length field says. No service feature is on: every request is tidy's own.
 # `read_only_guard` checks this line.
 idevice = { version = "=0.1.68", default-features = false, features = ["ring"] }
+# PEM to DER for the pair record, which tidy parses itself (`pairing.rs`). Already in the build through
+# rustls.
+rustls-pki-types = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 tidy-sim = { path = "../tidy-sim" }
+# A counting subscriber proves the pair record parse logs nothing. No subscriber crate, no `log`.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 
 [lints]

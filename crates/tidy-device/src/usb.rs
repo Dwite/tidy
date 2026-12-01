@@ -1,9 +1,10 @@
 //! USB through usbmuxd, with every read capped (G2) and every call under a deadline.
 //!
 //! tidy speaks usbmuxd (`mux.rs`) and lockdown (`lockdown.rs`) itself, with capped framing. `idevice` is
-//! used for three things only: the `Idevice` socket wrapper, its TLS upgrade (`start_session`) and the pair
-//! record parser. Its own usbmuxd and lockdown readers allocate whatever a length field says, so tidy does
-//! not call them. Service traffic goes through `Idevice::send_raw` and `Idevice::read_raw`, framed by
+//! used for two things only: the `Idevice` socket wrapper and its TLS upgrade (`start_session`). Its own
+//! usbmuxd and lockdown readers allocate whatever a length field says, so tidy does not call them. Its pair
+//! record parser logs the record's parse error through `tracing`, so tidy parses the record itself
+//! (`pairing.rs`) into `idevice`'s `PairingFile`. Service traffic goes through `Idevice::send_raw` and `Idevice::read_raw`, framed by
 //! `frame.rs`.
 //!
 //! Deadlines: `Session` puts every `Connector` call under its timeout. Discovery runs under
@@ -20,6 +21,7 @@ use tidy_core::{DeviceError, DeviceInfo, Op, Transport, Udid};
 use crate::frame::{read_frame, write_frame};
 use crate::lockdown::{self, LockdownRequest};
 use crate::mux::{self, MuxAddr, MuxDevice, MuxRequest};
+use crate::pairing::pairing_file;
 use crate::scrub::detail;
 use crate::session::Session;
 use crate::wire::{Connector, Service, Wire};
@@ -92,7 +94,7 @@ impl UsbConnector {
         let mut socket = self.mux.open().await?;
         let request = MuxRequest::ReadPairRecord(&self.udid);
         let reply = mux::exchange(&mut *socket, &request, self.device_id, mux::MAX_REPLY).await?;
-        PairingFile::from_bytes(mux::pair_record(&reply)?).map_err(|_| DeviceError::PairingLost)
+        pairing_file(mux::pair_record(&reply)?)
     }
 
     /// A lockdown connection with a TLS session, and the pair record that opened it.

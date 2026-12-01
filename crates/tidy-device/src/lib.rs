@@ -31,6 +31,7 @@ mod frame;
 mod inventory;
 mod lockdown;
 mod mux;
+mod pairing;
 #[cfg(unix)]
 pub mod private;
 mod scrub;
