@@ -21,7 +21,7 @@ use tidy_core::{
 use crate::command::Command;
 use crate::frame::{read_frame, write_frame};
 use crate::inventory::Lookup;
-use crate::scrub::detail;
+use crate::scrub::scrub;
 use crate::wire::Connector;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -60,7 +60,7 @@ pub struct Session<C> {
 
 impl<C> fmt::Debug for Session<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `DeviceInfo` prints the UDID redacted. The connector is left out: it may hold transport detail.
+        // `DeviceInfo` prints only the length of the UDID. The connector is left out: it may hold transport detail.
         f.debug_struct("Session")
             .field("info", &self.info)
             .field("limits", &self.limits)
@@ -195,7 +195,7 @@ impl<C: Connector> Session<C> {
             _ => DeviceError::Protocol("reply is not a usable plist"),
         })?;
         if let Some(msg) = error_envelope_in(reply.value()) {
-            return Err(DeviceError::DeviceSaid(detail(msg.reveal())));
+            return Err(DeviceError::DeviceSaid(msg.map(scrub)));
         }
         Ok(reply)
     }

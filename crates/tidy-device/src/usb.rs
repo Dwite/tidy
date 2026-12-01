@@ -41,7 +41,7 @@ pub struct UsbConnector {
 
 impl fmt::Debug for UsbConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `Udid` prints redacted. The socket path and device id say nothing about the phone.
+        // `Udid` prints only its length. The socket path and device id say nothing about the phone.
         f.debug_struct("UsbConnector")
             .field("udid", &self.udid)
             .finish_non_exhaustive()

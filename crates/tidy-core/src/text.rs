@@ -3,8 +3,9 @@
 //! Bundle ids, display ids, widget ids, app labels, folder names, web clip URLs and titles, the
 //! keys and strings of a reply, and the error text of the phone or of a parser all name the
 //! phone, its owner or an installed app. Core holds each such string in a private-text type:
-//! [`PrivateText`], [`BundleId`](crate::BundleId), [`DisplayId`](crate::DisplayId) or
-//! [`NoteKey`](crate::NoteKey), or in a [`Detail`](crate::Detail) for error text.
+//! [`PrivateText`], [`BundleId`](crate::BundleId), [`DisplayId`](crate::DisplayId),
+//! [`NoteKey`](crate::NoteKey) or [`Udid`](crate::Udid), or in a [`Detail`](crate::Detail) for
+//! error text.
 //!
 //! `Debug` and `Display` of a private-text type show its kind and its length in bytes, never the
 //! text. A type that holds one, at any depth, can derive `Debug` and stay free of private text.

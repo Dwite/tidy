@@ -440,9 +440,7 @@ fn r4_f4c_a_date_off_the_write_grid_is_refused() {
         assert!(!dates::date_round_trips(secs, tick));
         assert_eq!(
             RawReply::parse(binary_dated(secs)).err(),
-            Some(RawError::NonCanonicalDate {
-                bits: f64::to_bits(secs)
-            })
+            Some(RawError::NonCanonicalDate)
         );
         return;
     }

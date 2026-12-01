@@ -86,8 +86,10 @@ pub enum RawError {
     NotBinary,
     /// A binary date that is not the encoding `plist` writes for the date it reads as. Two such
     /// encodings (`0.0` and `-0.0`, or two values under 1 ns apart) would read as one date.
-    #[error("binary plist date {bits:#018x} is not in canonical form")]
-    NonCanonicalDate { bits: u64 },
+    ///
+    /// No field: the date's bytes are input bytes, and an error never prints input.
+    #[error("binary plist date is not in canonical form")]
+    NonCanonicalDate,
     /// A message is neither a binary plist nor UTF-8 text.
     #[error("message is neither a binary plist nor UTF-8 XML")]
     NotUtf8,
@@ -408,9 +410,7 @@ fn check_binary_scalars(bytes: &[u8]) -> Result<(), RawError> {
             .ok_or_else(bad)?;
         let secs = f64::from_be_bytes(raw);
         if !canonical_date(secs) {
-            return Err(RawError::NonCanonicalDate {
-                bits: secs.to_bits(),
-            });
+            return Err(RawError::NonCanonicalDate);
         }
     }
     Ok(())
@@ -1978,9 +1978,7 @@ mod tests {
         );
         assert_eq!(
             RawMessage::parse(date_bits(-0.0)),
-            Err(RawError::NonCanonicalDate {
-                bits: (-0.0f64).to_bits()
-            })
+            Err(RawError::NonCanonicalDate)
         );
     }
 
@@ -2004,9 +2002,7 @@ mod tests {
         assert!(RawReply::parse(date_bits(0.0)).is_ok());
         assert_eq!(
             RawReply::parse(date_bits(-0.0)),
-            Err(RawError::NonCanonicalDate {
-                bits: (-0.0f64).to_bits()
-            })
+            Err(RawError::NonCanonicalDate)
         );
         // Under 1 ns apart: both would read as 2001-01-01T00:00:00Z.
         assert!(RawReply::parse(date_bits(1e-12)).is_err());
@@ -2056,8 +2052,7 @@ mod tests {
                 assert_eq!(written.to_bits(), plist_seconds(t).to_bits());
                 let parsed = RawReply::parse(Bytes::from(out.clone()));
                 if !date_round_trips(written, tick) {
-                    let bits = written.to_bits();
-                    assert_eq!(parsed, Err(RawError::NonCanonicalDate { bits }));
+                    assert_eq!(parsed, Err(RawError::NonCanonicalDate));
                     refused += 1;
                     continue;
                 }
@@ -2104,7 +2099,7 @@ mod tests {
             if tick == 1 {
                 assert!(parsed.is_ok());
             } else {
-                assert_eq!(parsed, Err(RawError::NonCanonicalDate { bits }));
+                assert_eq!(parsed, Err(RawError::NonCanonicalDate));
             }
         }
         // Whole seconds and steps of 1/128 s read back with either step.

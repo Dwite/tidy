@@ -17,13 +17,15 @@ use crate::looks::Looks;
 use crate::metrics::MetricsError;
 use crate::raw::{RawMessage, RawReply};
 
-/// A device UDID. Display and Debug show only the first and last 4 characters (nothing for a short one), so
-/// a log line or a panic message never carries the full value. [`Udid::as_str`] gives the full value.
-///
-/// Only ASCII hex digits and `-` are accepted, 8 to 64 characters. That also makes the value safe as a
-/// directory name.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Udid(Arc<str>);
+crate::text::private_text! {
+    /// A device UDID. It identifies one phone, so it is private text: `Debug` and `Display` show
+    /// only its length. [`Udid::as_str`] gives the value to program logic (a directory name, a
+    /// lockdown request, a key).
+    ///
+    /// Only ASCII hex digits and `-` are accepted, 8 to 64 characters. That also makes the value
+    /// safe as a directory name.
+    Udid
+}
 
 /// The text is not a UDID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -41,38 +43,9 @@ impl Udid {
         }
     }
 
-    /// The full value. Handle with care: it identifies one phone.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// First and last 4 characters, for logs. A UDID shorter than 16 characters shows nothing, since
-    /// its ends would give away most or all of it.
-    pub fn redacted(&self) -> String {
-        if self.0.len() < Self::SHOWN_FROM {
-            return "…".to_owned();
-        }
-        format!("{}…{}", &self.0[..4], &self.0[self.0.len() - 4..])
-    }
-
-    /// Shortest UDID whose ends [`Self::redacted`] shows. Real UDIDs are 25 or 40 characters.
-    const SHOWN_FROM: usize = 16;
-
     /// Case-insensitive equality. usbmuxd and lockdown may disagree on case.
     pub fn same_device(&self, other: &Self) -> bool {
         self.0.eq_ignore_ascii_case(&other.0)
-    }
-}
-
-impl fmt::Display for Udid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.redacted())
-    }
-}
-
-impl fmt::Debug for Udid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Udid({})", self.redacted())
     }
 }
 
@@ -198,6 +171,14 @@ impl Detail {
     /// The text. Do not log it by default.
     pub fn reveal(&self) -> &str {
         &self.0
+    }
+
+    /// A new detail made from this one's text by `f`, for a transformation such as a scrub. The
+    /// text goes from detail to detail and never through a call to [`Detail::reveal`], so every
+    /// `reveal` stays a place that shows the text to a person.
+    #[must_use]
+    pub fn map(&self, f: impl FnOnce(&str) -> String) -> Self {
+        Self::new(f(&self.0))
     }
 }
 
@@ -338,24 +319,24 @@ mod tests {
     }
 
     #[test]
-    fn udid_never_prints_in_full() {
-        let u = Udid::parse("00008110-001A2B3C4D5E6F70").unwrap();
-        assert_eq!(u.to_string(), "0000…6F70");
-        assert_eq!(format!("{u:?}"), "Udid(0000…6F70)");
-        assert_eq!(u.as_str(), "00008110-001A2B3C4D5E6F70");
-    }
-
-    #[test]
-    fn a_short_udid_prints_nothing_of_itself() {
-        for s in ["01234567", "0123456789abcde"] {
+    fn udid_prints_only_its_length() {
+        for s in [
+            "01234567",
+            "00008110-001A2B3C4D5E6F70",
+            "0123456789abcdef0123456789abcdef01234567",
+        ] {
             let u = Udid::parse(s).unwrap();
-            assert_eq!(u.to_string(), "…");
-            assert_eq!(format!("{u:?}"), "Udid(…)");
+            let n = s.len();
+            assert_eq!(u.to_string(), format!("Udid(<{n} bytes>)"));
+            assert_eq!(format!("{u:?}"), format!("Udid(<{n} bytes>)"));
+            assert_eq!(format!("{u:#?}"), format!("Udid(<{n} bytes>)"));
+            assert_eq!(u.as_str(), s);
         }
-        assert_eq!(
-            Udid::parse("0123456789abcdef").unwrap().to_string(),
-            "0123…cdef"
-        );
+        let info = DeviceInfo {
+            udid: Udid::parse("00008110-001A2B3C4D5E6F70").unwrap(),
+            transport: Transport::Usb,
+        };
+        assert!(!format!("{info:?}").contains("6F70"), "{info:?}");
     }
 
     #[test]
@@ -377,6 +358,12 @@ mod tests {
             }
         }
         assert_eq!(Detail::new(secret).reveal(), secret);
+        let mapped = Detail::new(secret).map(|s| s.replace("Alice", "<name>"));
+        assert!(
+            mapped
+                .reveal()
+                .starts_with("com.example.secret on <name>'s")
+        );
     }
 
     #[test]

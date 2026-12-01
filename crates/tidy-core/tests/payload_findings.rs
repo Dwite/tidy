@@ -449,9 +449,16 @@ proptest! {
             }
             // Where `SystemTime` steps more than 1 ns (Windows), a fraction it cannot hold is
             // refused before the range check (see `common/dates.rs`). With 1 ns steps, never.
-            Err(RawError::NonCanonicalDate { bits }) => {
+            Err(RawError::NonCanonicalDate) => {
+                // The seconds since 2001 the writer put in the binary date, as `plist` computes them.
+                // 2001-01-01T00:00:00Z.
+                let plist_epoch = UNIX_EPOCH + Duration::from_hours(271_752);
+                let written = match t.duration_since(plist_epoch) {
+                    Ok(d) => d.as_secs_f64(),
+                    Err(e) => -e.duration().as_secs_f64(),
+                };
                 let tick = dates::system_time_tick();
-                prop_assert!(tick != 1 && !dates::date_round_trips(f64::from_bits(bits), tick), "{secs}");
+                prop_assert!(tick != 1 && !dates::date_round_trips(written, tick), "{secs}");
                 return Ok(());
             }
             Err(e) => {
