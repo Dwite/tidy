@@ -26,9 +26,10 @@
 //! rule the live readback uses ([`judge`]). It needs raw evidence: the intent keeps the
 //! [`ContentDigest`] of the reply before the write and of the tree the write must leave, the
 //! [`GridDigest`] of the grid the draft was laid out on, and what no read can check about the
-//! target ([`Unverifiable`]). `Verified` and `Restored` mean a complete window, every read on
-//! that grid, the content before and then only the target's content exactly; they list the
-//! target's limits. `NotApplied` means every read of a complete window holds the content
+//! target ([`Unverifiable`]). The intent also keeps the settle policy for recovery.
+//! `Verified` and `Restored` mean a complete window on that grid, with reads of the content
+//! before followed only by reads of the exact target. They list the target's limits.
+//! `NotApplied` means every read of a complete window holds the content
 //! before, on that grid. A phone in a third state, or on another grid, is a
 //! [`FailKind::RecoveryRequired`]: a human restores through the approval path. An apply cut
 //! short is never sent again (G11).
@@ -37,14 +38,15 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::apply::{ApplyConfig, FailKind, Outcome, PinStatus, Seen};
+use crate::apply::{FailKind, Outcome, PinStatus, Seen};
 use crate::compare::Unverifiable;
 use crate::layout::GridDigest;
 use crate::raw::ContentDigest;
-use crate::settle::{SettleWindow, judge};
+use crate::settle::{SettlePolicy, SettleWindow, judge};
 
 /// The name of one saved backup: a file name in the store, never a path.
 ///
@@ -175,14 +177,24 @@ pub enum Record {
         /// What no read can check about the target, in the order of [`Unverifiable`]'s
         /// variants, each once. A recovered success lists them, as a live one does.
         limits: Vec<Unverifiable>,
+        /// The effective live settle policy, which also governs recovery.
+        settle: SettlePolicy,
     },
     End(Ended),
 }
 
-/// The fourth format: the intent keeps the target's limits. An intent of an older format does
-/// not decode ([`JournalError::Corrupt`]): it lacks evidence recovery needs, so its apply stays
-/// blocked for a human.
-const MAGIC: &str = "tidy-journal-4";
+/// The fifth format: the intent keeps the settle policy.
+const MAGIC: &str = "tidy-journal-5";
+
+fn old_version(magic: &str) -> Option<u8> {
+    match magic {
+        "tidy-journal-1" => Some(1),
+        "tidy-journal-2" => Some(2),
+        "tidy-journal-3" => Some(3),
+        "tidy-journal-4" => Some(4),
+        _ => None,
+    }
+}
 
 const LIMITS: [(Unverifiable, &str); 3] = [
     (Unverifiable::Pins, "pins"),
@@ -230,8 +242,9 @@ impl Record {
                 grid,
                 pins_only,
                 limits,
+                settle,
             } => format!(
-                "{MAGIC} intent {} {} {} {} {} {} {} {}",
+                "{MAGIC} intent {} {} {} {} {} {} {} {} {} {} {}",
                 kind.word(),
                 backup.as_str(),
                 hex(payload),
@@ -239,7 +252,10 @@ impl Record {
                 target.to_hex(),
                 grid.to_hex(),
                 u8::from(*pins_only),
-                limits_word(limits)
+                limits_word(limits),
+                settle.readbacks,
+                settle.interval.as_secs(),
+                settle.interval.subsec_nanos()
             ),
             Self::End(e) => format!("{MAGIC} end {}", e.word()),
         };
@@ -260,6 +276,9 @@ impl Record {
                 grid,
                 pins,
                 limits,
+                readbacks,
+                secs,
+                nanos,
             ] if *m == MAGIC => Some(Self::Intent {
                 kind: match *kind {
                     "apply" => WriteKind::Apply,
@@ -277,6 +296,14 @@ impl Record {
                     _ => return None,
                 },
                 limits: parse_limits(limits)?,
+                settle: SettlePolicy {
+                    readbacks: readbacks.parse().ok()?,
+                    interval: Duration::from_secs(secs.parse().ok()?).checked_add(
+                        Duration::from_nanos(
+                            nanos.parse::<u64>().ok().filter(|n| *n < 1_000_000_000)?,
+                        ),
+                    )?,
+                },
             }),
             [m, "end", e] if *m == MAGIC => Ended::parse(e).map(Self::End),
             _ => None,
@@ -309,6 +336,11 @@ pub enum JournalError {
     /// Line `n` (from 1) is whole but does not check or parse, or the records are out of order.
     #[error("journal line {0} is corrupt")]
     Corrupt(usize),
+    /// The journal uses an older format. The error reports only the file kind and version.
+    /// Check the phone, then move the journal aside and keep it as evidence.
+    /// Plan PR 9 will add a CLI command for this procedure.
+    #[error("unsupported apply journal format tidy-journal-{0}")]
+    UnsupportedVersion(u8),
     /// The record cannot follow the journal: an intent on a journal that has one, or an end on
     /// one that has no intent or has ended.
     #[error("the record does not follow the journal")]
@@ -321,9 +353,9 @@ fn whole_len(bytes: &[u8]) -> usize {
 }
 
 /// Every whole record of a published journal, in order. The first line must be a whole, valid
-/// intent: a journal is published with it, so one without it is [`JournalError::Corrupt`] at
-/// line 1, never empty. A later last line with no newline is a write a crash cut short and is
-/// left out.
+/// intent. An older intent returns [`JournalError::UnsupportedVersion`]. A missing or
+/// damaged intent returns [`JournalError::Corrupt`] at line 1. A torn last line after a
+/// valid intent is left out.
 pub fn decode_journal(bytes: &[u8]) -> Result<Vec<Record>, JournalError> {
     let mut out = Vec::new();
     let whole = &bytes[..whole_len(bytes)];
@@ -336,6 +368,9 @@ pub fn decode_journal(bytes: &[u8]) -> Result<Vec<Record>, JournalError> {
         let (body, check) = line.rsplit_once(" #").ok_or(JournalError::Corrupt(n))?;
         if check != sum(body) {
             return Err(JournalError::Corrupt(n));
+        }
+        if let Some(version) = body.split(' ').next().and_then(old_version) {
+            return Err(JournalError::UnsupportedVersion(version));
         }
         let rec = Record::parse_body(body).ok_or(JournalError::Corrupt(n))?;
         if !follows(out.last(), &rec) {
@@ -368,6 +403,8 @@ pub struct Pending {
     pub grid: GridDigest,
     pub pins_only: bool,
     pub limits: Vec<Unverifiable>,
+    /// Read at this interval for this many reads before reconciling.
+    pub settle: SettlePolicy,
 }
 
 /// The pending apply of `records`, or `None` when it ended or never wrote an intent (nothing
@@ -381,6 +418,7 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
         grid,
         pins_only,
         limits,
+        settle,
         ..
     }) = records.first()
     else {
@@ -397,6 +435,7 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
         grid: *grid,
         pins_only: *pins_only,
         limits: limits.clone(),
+        settle: *settle,
     })
 }
 
@@ -434,9 +473,10 @@ pub struct PhoneRead {
 /// The evidence is raw content on the approved grid, never a canonical fingerprint. Each read
 /// becomes a [`Seen`]: on another grid a mismatch, the target's content exactly a match, the
 /// content before unchanged, anything else a mismatch. [`judge`] then decides over
-/// `cfg.readbacks` reads, as after a send; see [`crate::settle`]. A success lists `p.limits`
-/// and pins of unknown state; a pin-only change is `PinsUnknown` (G13).
-pub fn reconcile(p: &Pending, seen: &Observed, cfg: &ApplyConfig) -> (Outcome, bool) {
+/// the read count in `p.settle`. The caller waits for the stored interval before each
+/// recovery read. A success lists `p.limits` and pins of unknown state. A pin-only change is
+/// `PinsUnknown` (G13).
+pub fn reconcile(p: &Pending, seen: &Observed) -> (Outcome, bool) {
     let reads: Vec<Seen> = match seen {
         Observed::OtherDevice => return (Outcome::Failed(FailKind::DeviceChanged), false),
         Observed::Unreadable => vec![Seen::Unreadable],
@@ -444,7 +484,7 @@ pub fn reconcile(p: &Pending, seen: &Observed, cfg: &ApplyConfig) -> (Outcome, b
     };
     let window = SettleWindow {
         kind: p.kind,
-        len: cfg.readbacks,
+        len: p.settle.readbacks.get(),
         pins_only: p.pins_only,
         pins: PinStatus::Unknown,
         limits: &p.limits,
@@ -492,7 +532,7 @@ pub(crate) fn hex32(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apply::Recovery;
+    use crate::apply::{ApplyConfig, Recovery};
 
     fn d(n: u8) -> ContentDigest {
         ContentDigest([n; 32])
@@ -519,6 +559,7 @@ mod tests {
             grid: g(5),
             pins_only,
             limits: vec![Unverifiable::Pins, Unverifiable::HiddenPages],
+            settle: cfg().settle_policy(),
         }
     }
 
@@ -665,18 +706,21 @@ mod tests {
     }
 
     #[test]
-    fn a_rollback_line_of_the_first_format_is_corrupt() {
+    fn a_rollback_line_names_its_unsupported_format() {
         let body = format!("tidy-journal-1 rollback {}", hex(&[1; 32]));
         let line = format!("{body} #{}\n", sum(&body));
         let mut bytes = intent(false).encode().into_bytes();
         bytes.extend_from_slice(line.as_bytes());
-        assert_eq!(decode_journal(&bytes), Err(JournalError::Corrupt(2)));
+        assert_eq!(
+            decode_journal(&bytes),
+            Err(JournalError::UnsupportedVersion(1))
+        );
     }
 
     /// An intent of the second format has no grid: it does not decode, so its apply stays
     /// blocked for a human rather than closing on evidence it lacks.
     #[test]
-    fn an_intent_of_the_second_format_is_corrupt() {
+    fn an_intent_of_the_second_format_fails_closed() {
         let body = format!(
             "tidy-journal-2 intent apply b {} {} {} 0",
             hex(&[7; 32]),
@@ -686,7 +730,7 @@ mod tests {
         let line = format!("{body} #{}\n", sum(&body));
         assert_eq!(
             decode_journal(line.as_bytes()),
-            Err(JournalError::Corrupt(1))
+            Err(JournalError::UnsupportedVersion(2))
         );
     }
 
@@ -722,7 +766,7 @@ mod tests {
     /// An intent of the third format has no limits: it does not decode, so its apply stays
     /// blocked for a human.
     #[test]
-    fn an_intent_of_the_third_format_is_corrupt() {
+    fn an_intent_of_the_third_format_fails_closed() {
         let body = format!(
             "tidy-journal-3 intent apply b {} {} {} {} 0",
             hex(&[7; 32]),
@@ -733,8 +777,50 @@ mod tests {
         let line = format!("{body} #{}\n", sum(&body));
         assert_eq!(
             decode_journal(line.as_bytes()),
-            Err(JournalError::Corrupt(1))
+            Err(JournalError::UnsupportedVersion(3))
         );
+    }
+
+    #[test]
+    fn an_intent_of_the_fourth_format_fails_closed() {
+        let body = format!(
+            "tidy-journal-4 intent apply b {} {} {} {} 0 hidden-pages",
+            hex(&[7; 32]),
+            hex(&[1; 32]),
+            hex(&[2; 32]),
+            hex(&[5; 32])
+        );
+        let line = format!("{body} #{}\n", sum(&body));
+        let error = decode_journal(line.as_bytes()).unwrap_err();
+        assert_eq!(error, JournalError::UnsupportedVersion(4));
+        assert_eq!(
+            error.to_string(),
+            "unsupported apply journal format tidy-journal-4"
+        );
+        assert_eq!(
+            append_point(line.as_bytes(), &Record::End(Ended::NotApplied)),
+            Err(error)
+        );
+    }
+
+    #[test]
+    fn invalid_settle_policies_fail_closed() {
+        let line = intent(false).encode();
+        let (body, _) = line.rsplit_once(" #").unwrap();
+        let (prefix, _) = body.rsplit_once(" 3 3 0").unwrap();
+        for policy in [
+            "0 3 0",
+            "256 3 0",
+            "3 3 1000000000",
+            "3 18446744073709551616 0",
+        ] {
+            let body = format!("{prefix} {policy}");
+            let line = format!("{body} #{}\n", sum(&body));
+            assert_eq!(
+                decode_journal(line.as_bytes()),
+                Err(JournalError::Corrupt(1))
+            );
+        }
     }
 
     #[test]
@@ -755,6 +841,7 @@ mod tests {
             grid: g(5),
             pins_only,
             limits: vec![Unverifiable::HiddenPages],
+            settle: cfg().settle_policy(),
         }
     }
 
@@ -776,7 +863,7 @@ mod tests {
     }
 
     fn rec(p: &Pending, seen: &Observed) -> (Outcome, bool) {
-        reconcile(p, seen, &cfg())
+        reconcile(p, seen)
     }
 
     const CHANGED: Outcome = Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed));

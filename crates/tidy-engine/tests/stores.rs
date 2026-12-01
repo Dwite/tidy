@@ -37,6 +37,7 @@ fn intent() -> Record {
         grid: GridDigest::from_hex(&"05".repeat(32)).unwrap(),
         pins_only: false,
         limits: vec![tidy_core::Unverifiable::HiddenPages],
+        settle: tidy_core::ApplyConfig::default().settle_policy(),
     }
 }
 
@@ -140,15 +141,18 @@ fn memory_store_keeps_the_contract() {
 #[test]
 fn file_store_keeps_the_contract() {
     let d = Dir::new("contract");
-    lock_contract(&FileStore::new(&d.0), &FileStore::new(&d.0));
-    journal_contract(&FileStore::new(&d.0));
-    pins_contract(&FileStore::new(&d.0));
+    lock_contract(
+        &FileStore::new(&d.0).unwrap(),
+        &FileStore::new(&d.0).unwrap(),
+    );
+    journal_contract(&FileStore::new(&d.0).unwrap());
+    pins_contract(&FileStore::new(&d.0).unwrap());
 }
 
 #[test]
 fn a_torn_journal_line_is_left_out_and_a_corrupt_one_refused() {
     let d = Dir::new("torn");
-    let f = FileStore::new(&d.0);
+    let f = FileStore::new(&d.0).unwrap();
     let m = MemStore::new();
     let id = apply("t1");
     f.begin(&udid(), &id, &intent()).unwrap();
@@ -179,7 +183,7 @@ fn a_torn_journal_line_is_left_out_and_a_corrupt_one_refused() {
 #[test]
 fn an_append_after_a_torn_line_cuts_it_off() {
     let d = Dir::new("torn-append");
-    let f = FileStore::new(&d.0);
+    let f = FileStore::new(&d.0).unwrap();
     let m = MemStore::new();
     let end = Record::End(Ended::Failed).encode();
     for cut in 1..end.len() {
@@ -211,7 +215,7 @@ fn an_append_after_a_torn_line_cuts_it_off() {
 #[test]
 fn no_path_or_debug_shows_the_udid() {
     let d = Dir::new("opaque");
-    let f = FileStore::new(&d.0);
+    let f = FileStore::new(&d.0).unwrap();
     let m = MemStore::new();
     for s in [&f as &dyn Journals, &m] {
         s.begin(&udid(), &apply("o1"), &intent()).unwrap();
@@ -243,7 +247,7 @@ fn no_path_or_debug_shows_the_udid() {
     }
     // Another root names the same phone otherwise: its key is its own.
     let d2 = Dir::new("opaque-2");
-    let f2 = FileStore::new(&d2.0);
+    let f2 = FileStore::new(&d2.0).unwrap();
     f2.save(&PinBook::new(upper())).unwrap();
     assert_ne!(phone_dir(&d.0).file_name(), phone_dir(&d2.0).file_name());
     // One phone, whatever the case of its UDID.
@@ -254,7 +258,7 @@ fn no_path_or_debug_shows_the_udid() {
 #[test]
 fn a_corrupt_or_foreign_pin_book_is_refused() {
     let d = Dir::new("pins");
-    let f = FileStore::new(&d.0);
+    let f = FileStore::new(&d.0).unwrap();
     let m = MemStore::new();
     let text = PinBook::new(udid()).encode();
     f.save(&PinBook::new(udid())).unwrap();
@@ -284,7 +288,7 @@ fn a_corrupt_or_foreign_pin_book_is_refused() {
 #[test]
 fn a_saved_pin_book_leaves_no_temp_file() {
     let d = Dir::new("pins-tmp");
-    let f = FileStore::new(&d.0);
+    let f = FileStore::new(&d.0).unwrap();
     f.save(&PinBook::new(udid())).unwrap();
     f.save(&PinBook::new(udid())).unwrap();
     let names: Vec<String> = std::fs::read_dir(phone_dir(&d.0))
@@ -299,7 +303,7 @@ fn a_saved_pin_book_leaves_no_temp_file() {
 fn files_are_private() {
     use std::os::unix::fs::PermissionsExt;
     let d = Dir::new("modes");
-    let f = FileStore::new(&d.0);
+    let f = FileStore::new(&d.0).unwrap();
     let _lock = f.try_lock(&udid()).unwrap().unwrap();
     f.begin(&udid(), &apply("m1"), &intent()).unwrap();
     f.save(&PinBook::new(udid())).unwrap();
@@ -312,6 +316,74 @@ fn files_are_private() {
     for file in ["write.lock", "pins.ledger", "journal/m1.log"] {
         assert_eq!(mode(&phone.join(file)), 0o600, "{file}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn retargeting_the_root_link_cannot_write_under_another_lock() {
+    use std::os::unix::fs::symlink;
+
+    let d = Dir::new("root-link");
+    let a = d.0.join("a");
+    let b = d.0.join("b");
+    let alias = d.0.join("alias");
+    let original = FileStore::new(&a).unwrap();
+    let other = FileStore::new(&b).unwrap();
+    symlink(&a, &alias).unwrap();
+
+    let first = FileStore::new(&alias).unwrap();
+    let held_a = first.try_lock(&udid()).unwrap().expect("lock in A");
+    assert!(original.try_lock(&udid()).unwrap().is_none());
+    first.begin(&udid(), &apply("a1"), &intent()).unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&b, &alias).unwrap();
+    let held_b = other.try_lock(&udid()).unwrap().expect("lock in B");
+    other.begin(&udid(), &apply("a1"), &intent()).unwrap();
+
+    assert!(matches!(
+        first.begin(&udid(), &apply("a2"), &intent()),
+        Err(StoreError::RootChanged)
+    ));
+    assert!(matches!(
+        first.append(&udid(), &apply("a1"), &Record::End(Ended::NotApplied)),
+        Err(StoreError::RootChanged)
+    ));
+    assert!(matches!(
+        first.save(&PinBook::new(udid())),
+        Err(StoreError::RootChanged)
+    ));
+    assert_eq!(other.applies(&udid()).unwrap(), vec![apply("a1")]);
+    for store in [&original, &other] {
+        assert_eq!(
+            store.records(&udid(), &apply("a1")).unwrap(),
+            vec![intent()]
+        );
+        assert_eq!(store.records(&udid(), &apply("a2")).unwrap(), vec![]);
+    }
+    assert!(!phone_dir(&b).join("pins.ledger").exists());
+    drop((held_a, held_b));
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_root_at_the_same_path_fails_closed() {
+    let d = Dir::new("root-replacement");
+    let root = d.0.join("store");
+    let first = FileStore::new(&root).unwrap();
+    let held = first.try_lock(&udid()).unwrap().expect("lock in original");
+
+    std::fs::rename(&root, d.0.join("moved")).unwrap();
+    let other = FileStore::new(&root).unwrap();
+    let other_held = other
+        .try_lock(&udid())
+        .unwrap()
+        .expect("lock in replacement");
+    assert!(matches!(
+        first.begin(&udid(), &apply("a1"), &intent()),
+        Err(StoreError::RootChanged)
+    ));
+    assert_eq!(other.applies(&udid()).unwrap(), vec![]);
+    drop((held, other_held));
 }
 
 #[test]
@@ -330,13 +402,13 @@ fn apply_ids_are_file_names() {
 #[test]
 fn a_lost_or_damaged_device_key_fails_closed() {
     let d = Dir::new("key-lost");
-    let f = FileStore::new(&d.0);
+    let f = FileStore::new(&d.0).unwrap();
     f.begin(&udid(), &apply("k1"), &intent()).unwrap();
     let held = f.try_lock(&udid()).unwrap().expect("free");
     let key = d.0.join("device-key");
     let bytes = std::fs::read(&key).unwrap();
     std::fs::remove_file(&key).unwrap();
-    let g = FileStore::new(&d.0);
+    let g = FileStore::new(&d.0).unwrap();
     assert!(matches!(g.applies(&udid()), Err(StoreError::MissingKey)));
     assert!(matches!(g.try_lock(&udid()), Err(StoreError::MissingKey)));
     assert!(matches!(g.load(&udid()), Err(StoreError::MissingKey)));
@@ -361,11 +433,17 @@ fn a_lost_or_damaged_device_key_fails_closed() {
 #[test]
 fn only_a_new_or_empty_root_gets_a_key() {
     let d = Dir::new("key-new");
-    FileStore::new(&d.0).save(&PinBook::new(udid())).unwrap();
+    FileStore::new(&d.0)
+        .unwrap()
+        .save(&PinBook::new(udid()))
+        .unwrap();
     assert!(d.0.join("device-key").exists());
     let e = Dir::new("key-empty");
     std::fs::create_dir_all(&e.0).unwrap();
-    FileStore::new(&e.0).save(&PinBook::new(udid())).unwrap();
+    FileStore::new(&e.0)
+        .unwrap()
+        .save(&PinBook::new(udid()))
+        .unwrap();
     assert!(e.0.join("device-key").exists());
 }
 
@@ -375,7 +453,7 @@ fn only_a_new_or_empty_root_gets_a_key() {
 #[test]
 fn a_journal_without_a_whole_intent_is_corrupt() {
     let d = Dir::new("torn-intent");
-    let f = FileStore::new(&d.0);
+    let f = FileStore::new(&d.0).unwrap();
     let m = MemStore::new();
     let id = apply("i1");
     f.begin(&udid(), &id, &intent()).unwrap();

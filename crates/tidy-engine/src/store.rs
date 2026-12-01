@@ -71,6 +71,9 @@ pub enum StoreError {
     /// anew and hide its journals and its lock, so the store refuses: a human looks.
     #[error("the store's device key is missing")]
     MissingKey,
+    /// The configured root no longer resolves to the directory this store opened.
+    #[error("the store root changed after it was opened")]
+    RootChanged,
 }
 
 impl From<std::io::Error> for StoreError {

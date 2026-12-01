@@ -12,7 +12,7 @@
 //! - `t` / `T`: the target's content;
 //! - `x` / `X`: a third content.
 //!
-//! The spec (core-opus §7), for a window of `n` configured reads:
+//! The spec (core-opus §7), for a window of `n` reads recorded in the intent:
 //!
 //! | Outcome           | When                                                                     |
 //! |-------------------|--------------------------------------------------------------------------|
@@ -30,10 +30,13 @@
 //! `u` and no `i` and a `b` after a `t`. Else stays open: a `u`. Else `Inconclusive`: an `i`. Else
 //! `NotApplied`: all `b`. Else a success. The journal closes exactly when there is no `u`.
 
+use std::time::Duration;
+
 use tidy_core::{
     ApplyConfig, ApplyState, BackupId, ContentDigest, Effect, Event, FailKind, GridDigest,
     Identity, Lock, Looked, Mark, Observed, Outcome, Pending, PhoneRead, PinChange, PinStatus,
-    Plan, Readback, Recovery, Seen, Sent, Unproven, Unverifiable, WriteKind, reconcile, step,
+    Plan, Readback, Record, Recovery, Seen, Sent, Unproven, Unverifiable, WriteKind,
+    decode_journal, pending, reconcile, step,
 };
 
 /// Every string of `alphabet` up to `max` letters, the empty one too.
@@ -136,16 +139,22 @@ fn limits() -> Vec<Unverifiable> {
     vec![Unverifiable::Pins, Unverifiable::HiddenPages]
 }
 
-fn pending(kind: WriteKind, pins_only: bool) -> Pending {
-    Pending {
+fn reload_intent(kind: WriteKind, pins_only: bool, written_cfg: &ApplyConfig) -> Pending {
+    let intent = Record::Intent {
         kind,
+        payload: [3; 32],
         backup: BackupId::parse("b").unwrap(),
         before: digest(1),
         target: digest(2),
         grid: grid(APPROVED),
         pins_only,
         limits: limits(),
-    }
+        settle: written_cfg.settle_policy(),
+    };
+    let records = decode_journal(intent.encode().as_bytes()).unwrap();
+    let p = pending(&records).unwrap();
+    assert_eq!(p.settle, written_cfg.settle_policy());
+    p
 }
 
 fn recovery_read(c: char) -> Readback {
@@ -187,63 +196,95 @@ fn recovery_agrees_with_the_spec_on_every_window() {
     let all = words(&['u', 'b', 'B', 't', 'T', 'x', 'X'], 4);
     let mut cases = 0;
     for n in 1..=4u8 {
-        let cfg = ApplyConfig {
+        let written_cfg = ApplyConfig {
             readbacks: n,
+            interval: Duration::from_millis(1250),
             ..ApplyConfig::default()
         };
         for kind in [WriteKind::Apply, WriteKind::Restore] {
             for pins_only in [false, true] {
-                let p = pending(kind, pins_only);
-                for w in &all {
-                    let seen = Observed::Phone(w.chars().map(recovery_read).collect());
-                    let (o, close) = reconcile(&p, &seen, &cfg);
-                    let want = recovery_spec(w, usize::from(n), pins_only);
-                    assert_eq!(
-                        (named(kind, &o), close),
-                        want,
-                        "{kind:?} pins_only={pins_only} n={n} {w:?}: {o:?}"
-                    );
-                    // The safety rules of review round 3, as asserts of their own.
-                    let complete = w.len() >= usize::from(n);
-                    let all_read = !w.contains('u');
-                    let on_grid = !w.chars().any(|c| c.is_ascii_uppercase());
-                    if matches!(o, Outcome::Verified { .. } | Outcome::Restored { .. }) {
-                        assert!(complete && all_read && on_grid, "{w:?}");
-                        assert!(matches!(
-                            o,
-                            Outcome::Verified {
-                                pins: PinStatus::Unknown,
-                                ..
-                            } | Outcome::Restored {
-                                pins: PinStatus::Unknown,
-                                ..
-                            }
-                        ));
-                    }
-                    if o == Outcome::NotApplied {
-                        assert!(complete && w.chars().all(|c| c == 'b'), "{w:?}");
-                    }
-                    if !on_grid {
+                let p = reload_intent(kind, pins_only, &written_cfg);
+                for caller_count in [1, 6] {
+                    let caller_cfg = ApplyConfig {
+                        readbacks: caller_count,
+                        interval: Duration::from_secs(2),
+                        ..ApplyConfig::default()
+                    };
+                    for w in &all {
+                        // Model observations a restarted caller could supply with its own
+                        // read budget. Only the persisted policy defines completeness.
+                        let w = &w[..w.len().min(usize::from(caller_cfg.readbacks))];
+                        let seen = Observed::Phone(w.chars().map(recovery_read).collect());
+                        let (o, close) = reconcile(&p, &seen);
+                        let want = recovery_spec(w, usize::from(n), pins_only);
                         assert_eq!(
-                            o,
-                            Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+                            (named(kind, &o), close),
+                            want,
+                            "{kind:?} pins_only={pins_only} stored={n} caller={caller_count} {w:?}: {o:?}"
                         );
+                        // The safety rules of review round 3, as asserts of their own.
+                        let complete = w.len() >= usize::from(n);
+                        let all_read = !w.contains('u');
+                        let on_grid = !w.chars().any(|c| c.is_ascii_uppercase());
+                        if matches!(o, Outcome::Verified { .. } | Outcome::Restored { .. }) {
+                            assert!(complete && all_read && on_grid, "{w:?}");
+                            assert!(matches!(
+                                o,
+                                Outcome::Verified {
+                                    pins: PinStatus::Unknown,
+                                    ..
+                                } | Outcome::Restored {
+                                    pins: PinStatus::Unknown,
+                                    ..
+                                }
+                            ));
+                        }
+                        if o == Outcome::NotApplied {
+                            assert!(complete && w.chars().all(|c| c == 'b'), "{w:?}");
+                        }
+                        if !on_grid {
+                            assert_eq!(
+                                o,
+                                Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+                            );
+                        }
+                        assert_eq!(close, complete && all_read, "{w:?}");
+                        cases += 1;
                     }
-                    assert_eq!(close, complete && all_read, "{w:?}");
-                    cases += 1;
                 }
             }
         }
     }
-    assert_eq!(cases, 4 * 2 * 2 * 2801);
+    assert_eq!(cases, 4 * 2 * 2 * 2 * 2801);
+}
+
+#[test]
+fn a_restart_cannot_shorten_or_extend_the_intent_window() {
+    let written_cfg = ApplyConfig::default();
+    let p = reload_intent(WriteKind::Apply, false, &written_cfg);
+    for caller_count in [1, 8] {
+        let caller_cfg = ApplyConfig {
+            readbacks: caller_count,
+            interval: Duration::ZERO,
+            ..ApplyConfig::default()
+        };
+        let observed = |w: &str| Observed::Phone(w.chars().map(recovery_read).collect());
+        if caller_cfg.readbacks < p.settle.readbacks.get() {
+            let prefix = &"bbbbbt"[..usize::from(caller_cfg.readbacks)];
+            let (o, close) = reconcile(&p, &observed(prefix));
+            assert_eq!((named(p.kind, &o), close), (Want::Open, false));
+        }
+        let (o, close) = reconcile(&p, &observed("bbbbbt"));
+        assert_eq!((named(p.kind, &o), close), (Want::Success, true));
+    }
 }
 
 /// No read at all, and another phone: the journal stays open.
 #[test]
 fn recovery_without_a_read_of_this_phone_stays_open() {
     let cfg = ApplyConfig::default();
-    let p = pending(WriteKind::Apply, false);
-    let (o, close) = reconcile(&p, &Observed::Unreadable, &cfg);
+    let p = reload_intent(WriteKind::Apply, false, &cfg);
+    let (o, close) = reconcile(&p, &Observed::Unreadable);
     assert_eq!(
         (o, close),
         (
@@ -251,7 +292,7 @@ fn recovery_without_a_read_of_this_phone_stays_open() {
             false
         )
     );
-    let (o, close) = reconcile(&p, &Observed::OtherDevice, &cfg);
+    let (o, close) = reconcile(&p, &Observed::OtherDevice);
     assert_eq!(
         (o, close),
         (Outcome::Failed(FailKind::DeviceChanged), false)
@@ -347,7 +388,7 @@ fn live_and_recovery_judge_a_window_alike() {
         for kind in [WriteKind::Apply, WriteKind::Restore] {
             let (lo, ends) = live(kind, w);
             let seen = Observed::Phone(w.chars().map(recovery_read).collect());
-            let (ro, close) = reconcile(&pending(kind, false), &seen, &cfg);
+            let (ro, close) = reconcile(&reload_intent(kind, false, &cfg), &seen);
             assert_eq!(named(kind, &lo), named(kind, &ro), "{kind:?} {w:?}");
             assert_eq!(ends, usize::from(close), "{kind:?} {w:?}");
         }

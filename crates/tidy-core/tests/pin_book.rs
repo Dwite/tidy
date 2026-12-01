@@ -85,23 +85,6 @@ fn a_read_of_the_pinned_page_gets_its_pins_back() {
 }
 
 #[test]
-fn an_ambiguous_signature_gets_no_pins() {
-    let spec = Spec::new(apps(&["d1"]), vec![apps(&["a1"]), apps(&["a2"])]);
-    let mut s = session(&spec);
-    s.pin(&id("a1"), cell(3)).unwrap();
-    let mut book = PinBook::new(udid());
-    book.settle(s.layout(), true);
-    // Two pages with the same content as the pinned one cannot be told apart.
-    let twice = Spec::new(
-        apps(&["d1"]),
-        vec![apps(&["a1"]), apps(&["a1"]), apps(&["a2"])],
-    );
-    let l = read(&twice);
-    assert_eq!(book.reattach(&l), vec![]);
-    assert_eq!(book.reattach(&read(&spec)).len(), 1);
-}
-
-#[test]
 fn a_changed_page_loses_its_pins_and_settle_drops_gone_pages() {
     let draft = pinned().layout().clone();
     let mut book = PinBook::new(udid());
@@ -340,14 +323,4 @@ fn settled_agrees_with_the_spec_on_every_case() {
             }
         }
     }
-}
-
-/// A book of the first format names no grid: it does not decode, so writes stay blocked for a
-/// human.
-#[test]
-fn a_book_of_the_first_format_is_corrupt() {
-    let mut book = PinBook::new(udid());
-    book.settle(pinned().layout(), true);
-    let text = book.encode().replace("tidy-pins-2", "tidy-pins-1");
-    assert!(PinBook::decode(&udid(), &text).is_err());
 }

@@ -46,6 +46,7 @@ const COVERED: &[&str] = &[
     "StoreError Journal",
     "StoreError MissingKey",
     "StoreError Pins",
+    "StoreError RootChanged",
     "WriteLock file",
     "WriteLock memory",
 ];
@@ -170,6 +171,7 @@ fn intent() -> Record {
         grid: GridDigest::from_hex(&"05".repeat(32)).expect("hex"),
         pins_only: false,
         limits: vec![tidy_core::Unverifiable::HiddenPages],
+        settle: tidy_core::ApplyConfig::default().settle_policy(),
     }
 }
 
@@ -187,7 +189,7 @@ fn no_text_of_tidy_engine_shows_the_phone() {
     let mut shown = Shown::default();
 
     let mem = MemStore::new();
-    let files = FileStore::new(&root);
+    let files = FileStore::new(&root).unwrap();
     for (name, lock_name, store) in [
         ("MemStore", "WriteLock memory", &mem as &dyn Stores),
         ("FileStore", "WriteLock file", &files as &dyn Stores),
@@ -234,6 +236,11 @@ fn no_text_of_tidy_engine_shows_the_phone() {
         "StoreError MissingKey",
         &files.load(&udid).expect_err("no key"),
     );
+    std::fs::remove_dir_all(&root).expect("removes the root");
+    shown.add_display(
+        "StoreError RootChanged",
+        &files.load(&udid).expect_err("root removed"),
+    );
     shown.add_display(
         "BadApplyId",
         &ApplyId::parse("qzk/apply").expect_err("not an apply id"),
@@ -241,7 +248,6 @@ fn no_text_of_tidy_engine_shows_the_phone() {
 
     shown.assert_clean(root.to_str().expect("a UTF-8 path"));
     shown.assert_every_type_checked();
-    std::fs::remove_dir_all(&root).expect("removes the root");
 }
 
 /// Both stores, as the test drives them.

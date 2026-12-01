@@ -28,9 +28,21 @@
 //!    `Restored`), with the window's tolerances and the target's limits.
 //! 8. Anything else (the target, then the state before again): `Changed`.
 
+use std::num::NonZeroU8;
+use std::time::Duration;
+
 use crate::apply::{FailKind, Outcome, PinStatus, Recovery, Seen};
 use crate::compare::{Tolerance, Unverifiable};
 use crate::journal::WriteKind;
+
+/// The read count and spacing saved in the journal before the send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettlePolicy {
+    /// The number of reads in a complete window.
+    pub readbacks: NonZeroU8,
+    /// The wait between reads of the window.
+    pub interval: Duration,
+}
 
 /// What [`judge`] knows of the write besides the reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
