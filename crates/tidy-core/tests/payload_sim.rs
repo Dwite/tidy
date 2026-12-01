@@ -21,9 +21,9 @@ use sim_kit::{
     widgets_alone, with_validator,
 };
 use tidy_core::{
-    Cell, Container, DockTile, Folder, Icon, IconKind, ItemId, Layout, Place, PlistFormat,
-    ReadbackPolicy, Session, StateForm, Tile, Tolerance, Validator, Verdict, Violation, WidgetBody,
-    WireFlags, WriteFacts, build_payload, place_page,
+    Cell, Container, DockTile, Folder, FolderKey, Icon, IconKind, ItemId, Layout, Place,
+    PlistFormat, ReadbackPolicy, Session, StateForm, Tile, Tolerance, Validator, Verdict,
+    Violation, WidgetBody, WireFlags, WriteFacts, build_payload, place_page,
 };
 use tidy_sim::fixture::synth;
 use tidy_sim::{Quirks, SetNote, SimDevice};
@@ -337,7 +337,7 @@ fn expect(
             locked(i, e)?;
         }
         lists.push(page_entries(&grid, e, side).map_err(|m| format!("page {i}: {m}"))?);
-        pages.push(match kept_cells(e, quirks, before) {
+        pages.push(match kept_cells(e, profile, before) {
             Some(old) => Cells {
                 at: sorted(old.slots.iter().map(|s| (sim_key(&s.icon), s.cell))),
                 pins: old.pins.clone(),
@@ -492,16 +492,17 @@ fn draft_pins(e: &tidy_core::Page) -> BTreeMap<String, u8> {
 /// in the `selfcheck` module docs (PR 11 rounds 5 and 7, finding 1), word for word: "on a
 /// profile that keeps gaps, a page sent without pins whose icons and order equal an old page
 /// keeps that page's old cells (pinned or not); the three iOS profiles compact it". `tidy-sim`
-/// `apply.rs` `build_page` decides it the same way: no pins sent, `gaps_close_without_pins`
-/// off, and the first page before the write with the same icon keys in the same order. The
+/// `apply.rs` `build_page` decides it the same way: no pins sent, a profile that keeps gaps
+/// (`ideal`, named here, not read from the sim's flag, so the oracle stays apart from the sim),
+/// and the first page before the write with the same icon keys in the same order. The
 /// page then holds exactly that old page's cells; every other page is checked against
 /// `place_page`. An edited page matches no old page and packs, as on the iOS profiles.
 fn kept_cells<'a>(
     e: &tidy_core::Page,
-    quirks: &Quirks,
+    profile: &str,
     before: &'a [tidy_sim::Page],
 ) -> Option<&'a tidy_sim::Page> {
-    if !e.pins().is_empty() || quirks.gaps_close_without_pins {
+    if !e.pins().is_empty() || profile != "ideal" {
         return None;
     }
     let keys: Vec<tidy_sim::IconKey> = e.tiles().iter().map(icon_key).collect();
@@ -886,6 +887,7 @@ proptest! {
         let src = read(&mut dev);
         let inv = inventory(&dev);
         let mut session = Session::read(&src.reply, std::sync::Arc::new(tidy_core::Grid::default()), &tidy_core::Looks::new()).unwrap().0;
+        let source_layout = session.layout().clone();
         let flags = WireFlags::default();
         with_validator(&src, &inv, flags, |v| edit(&mut session, Some(v), &inv, ALL, &steps));
         let built = payload(&src, &inv, session.layout(), flags);
@@ -894,6 +896,22 @@ proptest! {
         }
         prop_assert!(built.is_ok(), "{:?}", built.err());
         let built = built.unwrap();
+
+        // A folder the edits kept has the unknown keys the phone sent. The draft is judged against
+        // the read, not against itself: a rename that emptied `rest` would still match its own
+        // payload. Folders match by their session key. A folder an edit made has a new one.
+        let source_folders = folder_map(&source_layout);
+        for (key, now) in folder_map(session.layout()) {
+            if let Some(old) = source_folders.get(&key) {
+                prop_assert!(
+                    now.rest().same_repr(old.rest()),
+                    "folder {} changed its unknown keys: {:?}, want {:?}",
+                    key.get(),
+                    now.rest(),
+                    old.rest()
+                );
+            }
+        }
 
         // Every leaf dictionary of the source, by id, with whole-second dates.
         let mut before = src.reply.value().clone();
@@ -1103,6 +1121,23 @@ fn collect(v: &Value, out: &mut HashMap<String, Dictionary>) {
         }
         _ => {}
     }
+}
+
+/// Every folder of a layout by its session key, the dock's and the pages'.
+fn folder_map(l: &Layout) -> HashMap<FolderKey, &Folder> {
+    let dock = l.dock().iter().filter_map(|t| match t {
+        DockTile::Folder(f) => Some(f),
+        DockTile::Icon(_) => None,
+    });
+    let pages = l
+        .pages()
+        .iter()
+        .flat_map(|p| p.tiles())
+        .filter_map(|t| match t {
+            Tile::Folder(f) => Some(f),
+            _ => None,
+        });
+    dock.chain(pages).map(|f| (f.key(), f)).collect()
 }
 
 /// The leaf dictionaries of a layout by display id, with whole-second dates and without
@@ -1890,7 +1925,7 @@ fn refuse_or_land(
         take_out_the_clip(&mut reply, &mut sim, dev.state(), held.as_ref(), &verdict)
             .map_err(TestCaseError::fail)?;
         notes.retain(|n| !is_clip(n));
-    } else if held.is_some() && dev.quirks().stray_webclip_after_write {
+    } else if held.is_some() && matches!(profile_name(dev.quirks()), "ios27_0" | "ios27_2") {
         // The profile places the clip wherever its rule finds room, so none was left.
         let room = first_free_after_last(&sim, dev.state().grid);
         prop_assert!(
@@ -2405,7 +2440,7 @@ fn r7_f1_an_unchanged_unpinned_page_keeps_its_gap_on_ideal_only() {
         };
         assert_eq!(cells, want, "{name}");
         assert_eq!(
-            kept_cells(&target.pages()[0], dev.quirks(), &before).is_some(),
+            kept_cells(&target.pages()[0], name, &before).is_some(),
             name == "ideal",
             "{name}"
         );

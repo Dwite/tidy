@@ -869,7 +869,7 @@ impl<'a> Validator<'a> {
                     .map_or_else(|| crate::item::anon_id(raw), ItemId::Display)
             })
             .collect();
-        lost.sort_by_key(|id| format!("{id:?}"));
+        lost.sort();
         for id in lost {
             let v = Violation::OpaqueMoved(id);
             if !out.contains(&v) {

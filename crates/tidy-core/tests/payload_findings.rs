@@ -17,9 +17,10 @@ use plist::{Date, Dictionary, Value};
 use proptest::prelude::*;
 use sim_kit::{Read, plan, udid, uuids};
 use tidy_core::{
-    Container, FrameError, Grid, HelperList, Inventory, InventoryError, KeepRule, Layout,
-    PayloadError, Place, PlistFormat, RawError, RawInventory, RawReply, Session, Source, Tile,
-    Violation, WireFlags, build_payload, decode_inventory, frame_set_icon_state, validate,
+    Container, DisplayId, FrameError, Grid, HelperList, Inventory, InventoryError, ItemId,
+    KeepRule, Layout, PayloadError, Place, PlistFormat, RawError, RawInventory, RawReply, Session,
+    Source, Tile, Violation, WireFlags, build_payload, decode_inventory, frame_set_icon_state,
+    validate,
 };
 
 // ---- fixtures ---------------------------------------------------------------------------------
@@ -310,6 +311,44 @@ fn f4_an_opaque_item_cannot_be_dropped_or_moved() {
     let icon = inv.library_icon("x.lib").unwrap();
     let after = base.from_library(icon, page_place(base, 1, 2)).unwrap();
     assert_eq!(violations(&src, &inv, &after), []);
+}
+
+/// An opaque item of its own page, whose display id is `id`.
+fn opaque_named(id: &str) -> String {
+    predictions().replace("x.predictions", id)
+}
+
+#[test]
+fn f4_the_lost_opaque_items_come_in_one_fixed_order() {
+    // Same-length ids: an order by the length-only `Debug` of an id would keep the map's order.
+    let ids = ["x.p3", "x.p0", "x.p5", "x.p1", "x.p4", "x.p2"];
+    let mut pages: Vec<Vec<String>> = ids.iter().map(|id| vec![opaque_named(id)]).collect();
+    pages.push(vec![app("x.one"), app("x.two")]);
+    let src = read_of(state(&[app("x.dock")], &pages));
+    let inv = inventory(&IDS);
+    let base = src.layout();
+    let dropped = Layout::new(
+        base.grid().clone(),
+        Arc::new(base.dock().to_vec()),
+        vec![base.pages()[ids.len()].clone()],
+    )
+    .unwrap();
+    let mut want: Vec<ItemId> = ids
+        .iter()
+        .map(|id| ItemId::Display(DisplayId::parse(id).unwrap()))
+        .collect();
+    want.sort();
+    // Every run builds a new map with a new hash seed.
+    for run in 0..32 {
+        let got: Vec<ItemId> = violations(&src, &inv, &dropped)
+            .into_iter()
+            .filter_map(|v| match v {
+                Violation::OpaqueMoved(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, want, "run {run}");
+    }
 }
 
 // ---- 5: one placement rule ----------------------------------------------------------------------
