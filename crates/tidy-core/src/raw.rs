@@ -166,6 +166,56 @@ impl RawReply {
     pub fn value(&self) -> &Value {
         &self.value
     }
+
+    /// The SHA-256 of the reply's content as a readback compares it. See [`ContentDigest`].
+    pub fn content_digest(&self) -> ContentDigest {
+        content_digest(&self.value)
+    }
+}
+
+/// The SHA-256 of a raw tree's content, under the readback equality (O§6): every key, every
+/// value and the order of every list count; dictionary key order and the volatile field
+/// `iconModDate` do not. Two trees equal under that rule have one digest, and two that differ
+/// anywhere else have two (barring a SHA-256 collision).
+///
+/// The apply journal keeps the digest of the reply before a write and of the tree the write
+/// must leave. After a crash, recovery reads the phone and needs one of them exactly: the
+/// canonical fingerprint leaves out fields a write keeps (an app's `bundleVersion`, say), so it
+/// is no evidence that the phone holds the target.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ContentDigest(pub(crate) [u8; 32]);
+
+impl ContentDigest {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// 64 lowercase hex digits.
+    pub fn to_hex(&self) -> String {
+        use std::fmt::Write;
+        self.0.iter().fold(String::with_capacity(64), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+    }
+
+    /// The value of 64 lowercase hex digits, as [`ContentDigest::to_hex`] writes it.
+    pub fn from_hex(s: &str) -> Option<Self> {
+        crate::journal::hex32(s).map(Self)
+    }
+}
+
+impl std::fmt::Debug for ContentDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ContentDigest({})", &self.to_hex()[..16])
+    }
+}
+
+/// [`ContentDigest`] of any value.
+pub(crate) fn content_digest(v: &Value) -> ContentDigest {
+    let mut h = ShaSink(<sha2::Sha256 as sha2::Digest>::new());
+    h.walk(vec![Work::Val(v)]);
+    ContentDigest(sha2::Digest::finalize(h.0).into())
 }
 
 /// One protocol message: lockdown, usbmuxd or Installation Proxy. Binary or XML.
@@ -1106,21 +1156,39 @@ fn date_nanos(t: plist::Date) -> i128 {
 
 struct Fnv128(u128);
 
-enum Work<'a> {
-    Val(&'a Value),
-    Key(&'a str),
-}
-
 impl Fnv128 {
     const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+}
 
+impl Sink for Fnv128 {
     fn bytes(&mut self, b: &[u8]) {
         for &x in b {
             self.0 ^= u128::from(x);
             self.0 = self.0.wrapping_mul(Self::PRIME);
         }
     }
+}
+
+/// SHA-256 over the same canonical encoding: [`ContentDigest`].
+struct ShaSink(sha2::Sha256);
+
+impl Sink for ShaSink {
+    fn bytes(&mut self, b: &[u8]) {
+        sha2::Digest::update(&mut self.0, b);
+    }
+}
+
+enum Work<'a> {
+    Val(&'a Value),
+    Key(&'a str),
+}
+
+/// The canonical encoding of a value that the content hashes read: tagged, length-prefixed,
+/// dictionary keys sorted, the volatile field left out. Equal under [`same_content`] means the
+/// same bytes here.
+trait Sink {
+    fn bytes(&mut self, b: &[u8]);
 
     fn tagged(&mut self, tag: u8, payload: &[u8]) {
         self.bytes(&[tag]);
@@ -1580,6 +1648,34 @@ mod tests {
         let int = raw(&[("n", Value::from(1))]);
         let real = raw(&[("n", Value::Real(1.0))]);
         assert_ne!(int.content_hash(), real.content_hash());
+    }
+
+    /// The journal's evidence (review round 1, PR 14): one digest for trees the readback calls
+    /// equal, another for any field it counts, `bundleVersion` too.
+    #[test]
+    fn the_content_digest_follows_the_readback_equality() {
+        let app = |version: &str, mod_date: i64, first: bool| {
+            let mut pairs = vec![
+                ("bundleIdentifier", Value::String("com.example.a".into())),
+                ("bundleVersion", Value::String(version.into())),
+                ("iconModDate", Value::from(mod_date)),
+            ];
+            if !first {
+                pairs.reverse();
+            }
+            Value::Array(vec![Value::Array(vec![Value::Dictionary(dict(&pairs))])])
+        };
+        let a = app("1", 1, true);
+        for same in [app("1", 2, true), app("1", 1, false)] {
+            assert!(same_content(&a, &same));
+            assert_eq!(content_digest(&a), content_digest(&same));
+        }
+        let other = app("2", 1, true);
+        assert!(!same_content(&a, &other));
+        assert_ne!(content_digest(&a), content_digest(&other));
+        let d = content_digest(&a);
+        assert_eq!(ContentDigest::from_hex(&d.to_hex()), Some(d));
+        assert_eq!(format!("{d:?}").len(), "ContentDigest()".len() + 16);
     }
 
     #[test]

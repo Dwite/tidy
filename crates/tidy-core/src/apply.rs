@@ -6,22 +6,23 @@
 //! [`step`] only the verdict ([`Seen`]), so every decision about the phone is made here, in one
 //! table, and the guards below can be tested without a device:
 //!
+//! - No automatic rollback (user decision 2026-12-01, G10). A write that leaves the phone in
+//!   neither the state before nor the target ends in [`Recovery::Changed`]: the app shows the
+//!   difference and offers a Restore. A Restore is a write of its own ([`WriteKind::Restore`]): a
+//!   human approves it, and it runs this whole machine again with a fresh look (lock, identity,
+//!   inventory, and a new read that must still be the state the human saw). tidy cannot tell
+//!   its own side effect from an edit someone made while the write ran, so it never writes over
+//!   either on its own.
 //! - G9: a tolerance is no evidence. [`Seen::Inconclusive`] keeps polling, and at the last
-//!   attempt ends in [`FailKind::Inconclusive`]: never verified, never rolled back.
-//! - G10: before a rollback the runner reads the phone again and checks identity and inventory.
-//!   Only a mismatch that the readback already showed, unchanged since ([`Precheck::stable`]),
-//!   with the same inventory, and that is a known SpringBoard side effect at every site
-//!   ([`Seen::Mismatch`] `known`), is rolled back. Anything else is
-//!   [`Recovery::Changed`]: someone else may have edited the phone, so a human approves a
-//!   Restore.
-//! - G11: a send whose outcome is unknown ([`Sent::Uncertain`]) is never sent again. Only a
-//!   rollback that provably never left the host ([`Sent::NotSent`]) is tried once more.
+//!   attempt ends in [`FailKind::Inconclusive`]: never verified.
+//! - G11: a write is sent once. A send whose outcome is unknown ([`Sent::Uncertain`]) is read
+//!   back, never sent again. One that provably never left the host ([`Sent::NotSent`]) ends the
+//!   apply; only a new approval, with its own look, sends again.
 //! - G13: [`Looked::already`] means the read equals the target and the pin book says the pins
 //!   are on the phone too. A pin-only change whose send was uncertain ends with
 //!   [`PinStatus::Unknown`].
-//!
-//! A rollback never recurses: its readback ends in [`Outcome::Restored`] or
-//! [`FailKind::RollbackUnverified`].
+//! - A phone that cannot be read after the send leaves the journal open: no end line, so new
+//!   writes stay blocked until recovery reads the phone.
 
 use std::time::Duration;
 
@@ -29,38 +30,40 @@ use crate::compare::{Tolerance, Unproven, Unverifiable};
 use crate::decode::DecodeError;
 use crate::device::DeviceError;
 use crate::inventory::InventoryError;
-use crate::journal::Ended;
+use crate::journal::{Ended, WriteKind};
 use crate::payload::PayloadError;
 use crate::validate::Rejection;
 
-/// Readback timing and the drift switch.
+/// Readback timing, the I/O deadline and the drift switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApplyConfig {
-    /// Readbacks after a send, at least 1 (P24).
+    /// Readbacks after a send, at least 1 (P24). Recovery reads as often, over the same window,
+    /// before it calls a phone in the state before `NotApplied`.
     pub readbacks: u8,
     /// Wait before the first readback.
     pub first_delay: Duration,
     /// Wait between readbacks, and between reconnect tries.
     pub interval: Duration,
+    /// The longest one device call may take: identify, metrics, inventory, a read, a send, a
+    /// reconnect. A read past it failed. A send past it is [`Sent::Uncertain`] (G11).
+    pub deadline: Duration,
     /// Write over edits made on the phone since the plan's read (drift). It never skips the
-    /// identity check, and the draft must still be the approved one.
+    /// identity check, and the draft must still be the approved one. A Restore ignores it.
     pub force: bool,
 }
 
 impl Default for ApplyConfig {
-    /// Six readbacks three seconds apart (P24).
+    /// Six readbacks three seconds apart (P24), 15 seconds per device call.
     fn default() -> Self {
         Self {
             readbacks: 6,
             first_delay: Duration::from_secs(3),
             interval: Duration::from_secs(3),
+            deadline: Duration::from_secs(15),
             force: false,
         }
     }
 }
-
-/// How often a rollback that never left the host is tried in all.
-pub const ROLLBACK_TRIES: u8 = 2;
 
 /// What became of a send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +72,7 @@ pub enum Sent {
     Flushed,
     /// Nothing left the host: the connection never opened.
     NotSent,
-    /// The request may have reached the phone: an error during or after the write.
+    /// The request may have reached the phone: an error or a timeout during or after the write.
     Uncertain,
 }
 
@@ -82,11 +85,10 @@ pub enum Seen {
     },
     Unchanged,
     Inconclusive(Unproven),
-    /// `known`: every mismatch site carries a pitfall hint, a known SpringBoard side effect.
-    Mismatch {
-        known: bool,
-    },
-    /// The read failed, or the reply did not decode.
+    /// Neither the target nor the state before. A pitfall hint names a lead for the user, never
+    /// a cause, so the verdict carries none: no hint makes a mismatch safe to write over.
+    Mismatch,
+    /// The read failed, timed out, was not the phone's last answer, or did not decode.
     Unreadable,
 }
 
@@ -114,7 +116,7 @@ pub enum Lock {
 pub struct Looked {
     /// The read equals the target, and the pin book says the target's pins are on the phone.
     pub already: bool,
-    /// The phone changed since the plan's read.
+    /// The phone changed since the plan's read (a Restore: since the human saw it).
     pub drift: bool,
     /// The payload is built, or why not.
     pub plan: Result<Plan, AbortReason>,
@@ -124,6 +126,8 @@ pub struct Looked {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub pins: PinChange,
+    /// A draft, or a backup a human approved.
+    pub kind: WriteKind,
 }
 
 /// What the write does to pins, by the pin book.
@@ -137,22 +141,10 @@ pub enum PinChange {
     Only,
 }
 
-/// The re-read before a rollback (G10).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Precheck {
-    /// The phone reports the UDID of the plan.
-    pub same_phone: bool,
-    /// The inventory read again equals the one the write used.
-    pub inventory_same: bool,
-    /// The reply equals the last readback, byte for byte: nothing changed the phone since.
-    pub stable: bool,
-    pub seen: Seen,
-}
-
 /// What the pin book is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinMark {
-    /// Before the send: the draft's pages hold pins of unknown state.
+    /// Before the send: every entry, and every page of the target, holds pins of unknown state.
     Pending,
     /// The write landed and its pins went with it.
     Known,
@@ -163,8 +155,8 @@ pub enum PinMark {
 /// Which journal line to write. The runner fills in the details it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
+    /// The first line. The journal of this apply must not exist yet.
     Intent,
-    RollbackIntent,
     End(Ended),
 }
 
@@ -191,17 +183,10 @@ pub enum Effect {
     Reopen {
         after: Duration,
     },
-    /// Wait, then read and judge against the target (or, during a rollback, the backup).
-    /// → [`Event::ReadBack`]
+    /// Wait, then read and judge against the target. → [`Event::ReadBack`]
     ReadBack {
         after: Duration,
     },
-    /// Re-read, re-identify, re-read the inventory (G10). → [`Event::Prechecked`]
-    Precheck,
-    /// Build the payload of the backup with the fresh inventory. → [`Event::RollbackReady`]
-    PrepareRollback,
-    /// Send the rollback payload once. → [`Event::Sent`]
-    SendRollback,
     /// → [`Event::Released`]
     ReleaseLock,
     Done(Outcome),
@@ -219,8 +204,6 @@ pub enum Event {
     Sent(Sent),
     Reopened(Identity),
     ReadBack(Seen),
-    Prechecked(Precheck),
-    RollbackReady(Result<(), Storage>),
     Released,
 }
 
@@ -241,7 +224,8 @@ pub enum AbortReason {
     Unresolved,
     /// The pin ledger is corrupt (G12): repair it first.
     PinLedger,
-    /// The phone changed since the plan's read, and `force` is off.
+    /// The phone changed since the plan's read, and `force` is off. A Restore: the phone changed
+    /// since the human saw it.
     Drift,
     /// The draft is not the approved one any more, or the grid changed.
     PlanChanged,
@@ -262,27 +246,23 @@ pub enum AbortReason {
 pub enum FailKind {
     /// Another phone answered after the send (P23, P28). Nothing more is sent.
     DeviceChanged,
-    /// Every readback was within a tolerance that proves nothing (G9). No rollback.
+    /// Every readback was within a tolerance that proves nothing (G9).
     Inconclusive(Unproven),
     /// A pin-only change whose outcome is unknown: the read cannot tell (G13).
     PinsUnknown,
-    /// A human must look and approve a Restore from the backup.
+    /// A human must look. Nothing more is sent without a new approval.
     RecoveryRequired(Recovery),
-    /// The rollback was sent and its readback never matched the backup (G11: no second send).
-    RollbackUnverified,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
-    /// The phone holds neither the state before nor the target, and the change is not one tidy
-    /// can attribute to its own write (G10).
+    /// The phone holds neither the state before nor the target. It may be the write with a
+    /// SpringBoard side effect, or an edit someone made while the write ran: tidy cannot tell,
+    /// so it does not roll back (G10). The app shows the difference and offers a Restore.
     Changed,
-    /// The phone could not be read after the send.
+    /// The phone could not be read after the send. The journal stays open: recovery reads the
+    /// phone later.
     Unreadable,
-    /// The rollback could not be prepared or journaled.
-    RollbackRefused,
-    /// The rollback never left the host, in every try.
-    RollbackNotSent,
 }
 
 /// The pins of a verified write.
@@ -310,8 +290,13 @@ pub enum Outcome {
     AlreadyApplied,
     /// The phone still holds the state before. The write did not land.
     NotApplied,
-    /// The rollback landed: the phone holds the backup again.
-    Restored,
+    /// A Restore a human approved landed: the readback matched the backup. As with
+    /// [`Outcome::Verified`], `tolerated` and `unverified` are for the user to see.
+    Restored {
+        tolerated: Vec<Tolerance>,
+        unverified: Vec<Unverifiable>,
+        pins: PinStatus,
+    },
     Failed(FailKind),
     /// Nothing was sent.
     Aborted(AbortReason),
@@ -322,6 +307,7 @@ pub enum Outcome {
 pub struct Write {
     pub pins: PinChange,
     pub send: Sent,
+    pub kind: WriteKind,
 }
 
 /// Where an apply is. Each state holds only what is valid in it.
@@ -342,27 +328,9 @@ pub enum ApplyState {
     ReadingBack {
         w: Write,
         attempt: u8,
-        last: Seen,
-    },
-    Prechecking {
-        w: Write,
-    },
-    PreparingRollback,
-    JournalingRollback,
-    SendingRollback {
-        tries: u8,
-    },
-    ReopeningRollback {
-        tries: u8,
-    },
-    ReadingRollback {
-        attempt: u8,
     },
     /// A verified write tells the pin book what it sent.
-    SettlingPins {
-        outcome: Outcome,
-        pins: PinStatus,
-    },
+    SettlingPins(Outcome),
     /// The journal's end line is being written.
     Closing(Outcome),
     Releasing(Outcome),
@@ -390,9 +358,15 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
             release(Outcome::Aborted(AbortReason::Device(err)))
         }
         (S::Looking, E::Looked(look)) => {
+            // A Restore writes only over the phone the human saw: `force` never applies to it.
+            let restore = look
+                .plan
+                .as_ref()
+                .is_ok_and(|p| p.kind == WriteKind::Restore);
+            let force = cfg.force && !restore;
             if look.already {
                 release(Outcome::AlreadyApplied)
-            } else if look.drift && !cfg.force {
+            } else if look.drift && !force {
                 release(Outcome::Aborted(AbortReason::Drift))
             } else {
                 match look.plan {
@@ -404,7 +378,8 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
         (S::BackingUp(p), E::BackupSaved(Ok(()))) => {
             (S::Journaling(p), Effect::Journal(Mark::Intent))
         }
-        // A journal line that did not sync may still be on disk: recovery reads the phone.
+        // A journal line that did not sync may still be on disk: recovery reads the phone. An
+        // intent the store refused (a journal of this id exists) is never sent.
         (S::BackingUp(_), E::BackupSaved(Err(st))) | (S::Journaling(_), E::Journaled(Err(st))) => {
             release(Outcome::Aborted(AbortReason::Storage(st)))
         }
@@ -415,10 +390,15 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
         (S::PinsPending(_), E::PinsSaved(Err(st))) => {
             close(Outcome::Aborted(AbortReason::Storage(st)))
         }
+        // G11: nothing left the host. Only a new approval, with its own look, sends again.
         (S::Sending(_), E::Sent(Sent::NotSent)) => close(Outcome::Aborted(AbortReason::NotSent)),
         (S::Sending(p), E::Sent(send)) => (
             S::Reopening {
-                w: Write { pins: p.pins, send },
+                w: Write {
+                    pins: p.pins,
+                    send,
+                    kind: p.kind,
+                },
                 tries: 1,
             },
             Effect::Reopen {
@@ -426,16 +406,12 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
             },
         ),
         (S::Reopening { w, .. }, E::Reopened(Identity::Same)) => (
-            S::ReadingBack {
-                w,
-                attempt: 1,
-                last: Seen::Unreadable,
-            },
+            S::ReadingBack { w, attempt: 1 },
             Effect::ReadBack {
                 after: cfg.first_delay,
             },
         ),
-        (S::Reopening { .. } | S::ReopeningRollback { .. }, E::Reopened(Identity::Other)) => {
+        (S::Reopening { .. }, E::Reopened(Identity::Other)) => {
             close(Outcome::Failed(FailKind::DeviceChanged))
         }
         (S::Reopening { w, tries }, E::Reopened(Identity::Failed(_))) if tries < tries_max => (
@@ -447,9 +423,7 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
                 after: cfg.interval,
             },
         ),
-        (S::Reopening { .. }, E::Reopened(Identity::Failed(_))) => close(Outcome::Failed(
-            FailKind::RecoveryRequired(Recovery::Unreadable),
-        )),
+        (S::Reopening { .. }, E::Reopened(Identity::Failed(_))) => left_open(),
         (
             S::ReadingBack { w, .. },
             E::ReadBack(Seen::Match {
@@ -457,97 +431,28 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
                 unverified,
             }),
         ) => verified(w, tolerated, unverified),
-        (S::ReadingBack { w, attempt, .. }, E::ReadBack(seen)) if attempt < tries_max => (
+        (S::ReadingBack { w, attempt }, E::ReadBack(_)) if attempt < tries_max => (
             S::ReadingBack {
                 w,
                 attempt: attempt + 1,
-                last: seen,
             },
             Effect::ReadBack {
                 after: cfg.interval,
             },
         ),
-        (S::ReadingBack { w, .. }, E::ReadBack(seen)) => match seen {
+        (S::ReadingBack { .. }, E::ReadBack(seen)) => match seen {
             Seen::Unchanged => close(Outcome::NotApplied),
             // G9: within a tolerance that the state before meets too, or a widget moved.
             Seen::Inconclusive(why) => close(Outcome::Failed(FailKind::Inconclusive(why))),
-            _ => (S::Prechecking { w }, Effect::Precheck),
+            // Neither state. No rollback (G10): the app shows the difference, a human decides.
+            Seen::Mismatch => close(Outcome::Failed(FailKind::RecoveryRequired(
+                Recovery::Changed,
+            ))),
+            Seen::Unreadable | Seen::Match { .. } => left_open(),
         },
-        (S::Prechecking { w }, E::Prechecked(p)) => precheck(w, p),
-        (S::PreparingRollback, E::RollbackReady(Ok(()))) => {
-            (S::JournalingRollback, Effect::Journal(Mark::RollbackIntent))
-        }
-        (S::PreparingRollback, E::RollbackReady(Err(_)))
-        | (S::JournalingRollback, E::Journaled(Err(_))) => close(Outcome::Failed(
-            FailKind::RecoveryRequired(Recovery::RollbackRefused),
-        )),
-        (S::JournalingRollback, E::Journaled(Ok(()))) => {
-            (S::SendingRollback { tries: 1 }, Effect::SendRollback)
-        }
-        // G11: only a rollback that never left the host goes again. An uncertain one is read.
-        (S::SendingRollback { tries }, E::Sent(Sent::NotSent)) if tries < ROLLBACK_TRIES => (
-            S::SendingRollback { tries: tries + 1 },
-            Effect::SendRollback,
-        ),
-        (S::SendingRollback { .. }, E::Sent(Sent::NotSent)) => close(Outcome::Failed(
-            FailKind::RecoveryRequired(Recovery::RollbackNotSent),
-        )),
-        (S::SendingRollback { .. }, E::Sent(_)) => (
-            S::ReopeningRollback { tries: 1 },
-            Effect::Reopen {
-                after: Duration::ZERO,
-            },
-        ),
-        (S::ReopeningRollback { .. }, E::Reopened(Identity::Same)) => (
-            S::ReadingRollback { attempt: 1 },
-            Effect::ReadBack {
-                after: cfg.first_delay,
-            },
-        ),
-        (S::ReopeningRollback { tries }, E::Reopened(Identity::Failed(_))) if tries < tries_max => {
-            (
-                S::ReopeningRollback { tries: tries + 1 },
-                Effect::Reopen {
-                    after: cfg.interval,
-                },
-            )
-        }
-        (S::ReadingRollback { .. }, E::ReadBack(Seen::Match { .. })) => close(Outcome::Restored),
-        (S::ReadingRollback { attempt }, E::ReadBack(_)) if attempt < tries_max => (
-            S::ReadingRollback {
-                attempt: attempt + 1,
-            },
-            Effect::ReadBack {
-                after: cfg.interval,
-            },
-        ),
-        // G11: a rollback is sent once. However its readback ends, it is not sent again.
-        (S::ReadingRollback { .. }, E::ReadBack(_))
-        | (S::ReopeningRollback { .. }, E::Reopened(Identity::Failed(_))) => {
-            close(Outcome::Failed(FailKind::RollbackUnverified))
-        }
-        (S::SettlingPins { outcome, .. }, E::PinsSaved(Ok(()))) => close(outcome),
+        (S::SettlingPins(o), E::PinsSaved(Ok(()))) => close(o),
         // The pin book still says pending: unknown, which only costs a write next time.
-        (
-            S::SettlingPins {
-                outcome:
-                    Outcome::Verified {
-                        tolerated,
-                        unverified,
-                        ..
-                    },
-                pins,
-            },
-            E::PinsSaved(Err(_)),
-        ) => close(Outcome::Verified {
-            tolerated,
-            unverified,
-            pins: if pins == PinStatus::Unchanged {
-                pins
-            } else {
-                PinStatus::Unknown
-            },
-        }),
+        (S::SettlingPins(o), E::PinsSaved(Err(_))) => close(pins_unknown(o)),
         (S::Closing(o), E::Journaled(_)) => release(o),
         (S::Releasing(o), E::Released) | (S::Done(o), _) => (S::Done(o.clone()), Effect::Done(o)),
         // The runner never feeds anything else. Fail safe: no send, and no journal line, so a
@@ -555,34 +460,6 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
         (_, _) => release(Outcome::Failed(FailKind::RecoveryRequired(
             Recovery::Changed,
         ))),
-    }
-}
-
-/// The re-read before a rollback decides (G10).
-fn precheck(w: Write, p: Precheck) -> (ApplyState, Effect) {
-    if !p.same_phone {
-        return close(Outcome::Failed(FailKind::DeviceChanged));
-    }
-    match p.seen {
-        // The write landed late: the precheck is a readback like the others.
-        Seen::Match {
-            tolerated,
-            unverified,
-        } => verified(w, tolerated, unverified),
-        Seen::Unchanged => close(Outcome::NotApplied),
-        Seen::Inconclusive(why) => close(Outcome::Failed(FailKind::Inconclusive(why))),
-        Seen::Unreadable => close(Outcome::Failed(FailKind::RecoveryRequired(
-            Recovery::Unreadable,
-        ))),
-        Seen::Mismatch { known } => {
-            if known && p.stable && p.inventory_same {
-                (ApplyState::PreparingRollback, Effect::PrepareRollback)
-            } else {
-                close(Outcome::Failed(FailKind::RecoveryRequired(
-                    Recovery::Changed,
-                )))
-            }
-        }
     }
 }
 
@@ -604,20 +481,62 @@ fn verified(
     } else {
         PinMark::Unknown
     };
-    (
-        ApplyState::SettlingPins {
-            outcome: Outcome::Verified {
-                tolerated,
-                unverified,
-                pins,
-            },
+    let outcome = match w.kind {
+        WriteKind::Apply => Outcome::Verified {
+            tolerated,
+            unverified,
             pins,
         },
-        Effect::MarkPins(mark),
-    )
+        WriteKind::Restore => Outcome::Restored {
+            tolerated,
+            unverified,
+            pins,
+        },
+    };
+    (ApplyState::SettlingPins(outcome), Effect::MarkPins(mark))
 }
 
-/// End without a journal (nothing was journaled yet): release the lock.
+/// The pin book could not take what a verified write sent: its pins are unknown.
+fn pins_unknown(o: Outcome) -> Outcome {
+    let unknown = |pins| {
+        if pins == PinStatus::Unchanged {
+            pins
+        } else {
+            PinStatus::Unknown
+        }
+    };
+    match o {
+        Outcome::Verified {
+            tolerated,
+            unverified,
+            pins,
+        } => Outcome::Verified {
+            tolerated,
+            unverified,
+            pins: unknown(pins),
+        },
+        Outcome::Restored {
+            tolerated,
+            unverified,
+            pins,
+        } => Outcome::Restored {
+            tolerated,
+            unverified,
+            pins: unknown(pins),
+        },
+        other => other,
+    }
+}
+
+/// The phone could not be read after the send. No end line: the journal stays pending, new
+/// writes stay blocked, and recovery reads the phone later.
+fn left_open() -> (ApplyState, Effect) {
+    release(Outcome::Failed(FailKind::RecoveryRequired(
+        Recovery::Unreadable,
+    )))
+}
+
+/// End without a journal end line: release the lock.
 fn release(o: Outcome) -> (ApplyState, Effect) {
     (ApplyState::Releasing(o), Effect::ReleaseLock)
 }

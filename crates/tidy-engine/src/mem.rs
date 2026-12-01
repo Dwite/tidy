@@ -1,24 +1,45 @@
 //! In-memory stores, for tests. Clones share one state, so a test can drop a runner (a crash)
 //! and start another on what it left. Journals and pin books are kept as the same text the file
-//! store writes, so their decoders run too.
+//! store writes, and follow the same rules (an exclusive `begin`, a torn tail cut off before an
+//! `append`), so their decoders run too.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tidy_core::{PinBook, Record, Udid, decode_journal};
+use tidy_core::{PinBook, Record, Udid, append_point, decode_journal};
 
-use crate::store::{ApplyId, Journals, Locks, PinLedger, StoreError, WriteLock, phone_key};
+use crate::store::{ApplyId, Journals, Locks, PinLedger, StoreError, WriteLock, confirm};
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct State {
     locks: HashSet<String>,
     journals: BTreeMap<(String, ApplyId), Vec<u8>>,
     pins: BTreeMap<String, String>,
 }
 
-/// All three stores in memory. See the module docs.
-#[derive(Clone, Debug, Default)]
+/// All three stores in memory. See the module docs. `Debug` shows counts only: the keys are
+/// UDIDs and the pin books hold app ids.
+#[derive(Clone, Default)]
 pub struct MemStore(Arc<Mutex<State>>);
+
+impl fmt::Debug for MemStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = self.state();
+        write!(
+            f,
+            "MemStore {{ locks: {}, journals: {}, pin books: {} }}",
+            s.locks.len(),
+            s.journals.len(),
+            s.pins.len()
+        )
+    }
+}
+
+/// The key a phone is kept under in memory: its UDID in lowercase. Never on disk.
+fn phone_key(udid: &Udid) -> String {
+    udid.as_str().to_ascii_lowercase()
+}
 
 impl MemStore {
     pub fn new() -> Self {
@@ -78,13 +99,29 @@ impl Locks for MemStore {
 }
 
 impl Journals for MemStore {
-    fn append(&self, udid: &Udid, apply: &ApplyId, record: &Record) -> Result<(), StoreError> {
-        self.state()
-            .journals
-            .entry((phone_key(udid), apply.clone()))
-            .or_default()
-            .extend_from_slice(record.encode().as_bytes());
+    fn begin(&self, udid: &Udid, apply: &ApplyId, record: &Record) -> Result<(), StoreError> {
+        append_point(&[], record)?;
+        let mut s = self.state();
+        let key = (phone_key(udid), apply.clone());
+        if s.journals.contains_key(&key) {
+            return Err(StoreError::Exists);
+        }
+        let bytes = record.encode().into_bytes();
+        confirm(&bytes, record)?;
+        s.journals.insert(key, bytes);
         Ok(())
+    }
+
+    fn append(&self, udid: &Udid, apply: &ApplyId, record: &Record) -> Result<(), StoreError> {
+        let mut s = self.state();
+        let bytes = s
+            .journals
+            .get_mut(&(phone_key(udid), apply.clone()))
+            .ok_or(StoreError::Io(std::io::ErrorKind::NotFound))?;
+        let at = append_point(bytes, record)?;
+        bytes.truncate(at);
+        bytes.extend_from_slice(record.encode().as_bytes());
+        confirm(bytes, record)
     }
 
     fn records(&self, udid: &Udid, apply: &ApplyId) -> Result<Vec<Record>, StoreError> {

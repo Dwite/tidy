@@ -116,7 +116,7 @@ fn a_changed_page_loses_its_pins_and_settle_drops_gone_pages() {
 }
 
 #[test]
-fn pending_keeps_entries_of_pages_the_write_does_not_touch() {
+fn pending_makes_every_entry_unknown() {
     let spec = Spec::new(
         apps(&["d1"]),
         vec![apps(&["a1", "a2"]), apps(&["b1", "b2"])],
@@ -134,6 +134,42 @@ fn pending_keeps_entries_of_pages_the_write_does_not_touch() {
     // Page 2 of the draft has no pins but an entry: unpinning it is pending, so it is unknown.
     assert_eq!(book.reattach(&read(&spec)), vec![]);
     assert!(!book.settled(&read(&other)));
+}
+
+/// Review round 1 (PR 14): an unpin whose send was uncertain left no entry, so the book said
+/// the page was settled and a retry was `AlreadyApplied` while the pin may still be there.
+#[test]
+fn an_unpin_with_an_uncertain_send_stays_unknown_across_a_reload() {
+    let mut book = PinBook::new(udid());
+    book.settle(pinned().layout(), true);
+    let unpinned = read(&phone());
+    assert!(!book.settled(&unpinned), "unpinning is a change");
+    book.mark_pending(&unpinned);
+    // G13: the readback matched, the send was uncertain.
+    book.settle(&unpinned, false);
+    let back = PinBook::decode(&udid(), &book.encode()).unwrap();
+    assert!(
+        !back.settled(&unpinned),
+        "the unpin may not have landed: not settled"
+    );
+    assert_eq!(back.reattach(&unpinned), vec![]);
+}
+
+/// Review round 1 (PR 14): a full-layout write may close the gaps of any page. A page the write
+/// removed and that later comes back with its old signature must not get its old pins.
+#[test]
+fn an_old_signature_that_comes_back_gets_no_pins_after_a_write() {
+    let mut book = PinBook::new(udid());
+    book.settle(pinned().layout(), true);
+    // A write that moves `a3` off the pinned page, cut short before its readback.
+    let moved = Spec::new(
+        apps(&["d1"]),
+        vec![apps(&["a1", "a2"]), apps(&["b1", "a3"])],
+    );
+    book.mark_pending(&read(&moved));
+    // The phone shows the old page again (the write never landed, or someone moved `a3` back).
+    assert_eq!(book.reattach(&read(&phone())), vec![]);
+    assert!(!book.settled(pinned().layout()));
 }
 
 #[test]

@@ -53,11 +53,20 @@ pub enum StoreError {
     Io(std::io::ErrorKind),
     #[error(transparent)]
     Journal(#[from] JournalError),
+    /// A journal of this apply exists already: an apply id is used once.
+    #[error("the apply already has a journal")]
+    Exists,
+    /// The record did not read back as the journal's last record after its sync.
+    #[error("the journal did not read back")]
+    Unconfirmed,
     #[error(transparent)]
     Pins(#[from] PinBookError),
     /// A file is larger than any the store writes.
     #[error("a store file is too large")]
     TooLarge,
+    /// The root's device key is not 32 bytes.
+    #[error("the store's device key is damaged")]
+    BadKey,
 }
 
 impl From<std::io::Error> for StoreError {
@@ -91,9 +100,17 @@ pub trait Locks: Send + Sync {
     fn try_lock(&self, udid: &Udid) -> Result<Option<WriteLock>, StoreError>;
 }
 
-/// The journals of every apply, per phone.
+/// The journals of every apply, per phone. The caller holds the phone's write lock.
 pub trait Journals: Send + Sync {
-    /// Append one record and make it durable before returning.
+    /// Start the journal of `apply` with its first record, the intent, and make it durable
+    /// before returning. Exclusive: [`StoreError::Exists`] when `apply` has a journal, so a
+    /// reused apply id never sends on another apply's journal.
+    fn begin(&self, udid: &Udid, apply: &ApplyId, record: &Record) -> Result<(), StoreError>;
+
+    /// Append one record to the journal `begin` started, and make it durable before returning.
+    /// A torn last line (a crash cut it short) is cut off first, so the record starts a line of
+    /// its own ([`tidy_core::append_point`]). The journal is read back to confirm the record is
+    /// its last one.
     fn append(&self, udid: &Udid, apply: &ApplyId, record: &Record) -> Result<(), StoreError>;
 
     /// Every whole record of one journal, in order. A journal that does not exist has none.
@@ -113,7 +130,12 @@ pub trait PinLedger: Send + Sync {
     fn save(&self, book: &PinBook) -> Result<(), StoreError>;
 }
 
-/// The key a store files a phone under: the UDID in lowercase.
-pub(crate) fn phone_key(udid: &Udid) -> String {
-    udid.as_str().to_ascii_lowercase()
+/// Whether `bytes` now end with `record` as their last whole record.
+pub(crate) fn confirm(bytes: &[u8], record: &Record) -> Result<(), StoreError> {
+    let records = tidy_core::decode_journal(bytes)?;
+    if records.last() == Some(record) && bytes.ends_with(record.encode().as_bytes()) {
+        Ok(())
+    } else {
+        Err(StoreError::Unconfirmed)
+    }
 }

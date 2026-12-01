@@ -49,8 +49,7 @@ pub mod wire;
 
 pub use apply::{
     AbortReason, ApplyConfig, ApplyState, Effect, Event, FailKind, Identity, Lock, Looked, Mark,
-    Outcome, PinChange, PinMark, PinStatus, Plan, Precheck, ROLLBACK_TRIES, Recovery, Seen, Sent,
-    Storage, Write, step,
+    Outcome, PinChange, PinMark, PinStatus, Plan, Recovery, Seen, Sent, Storage, Write, step,
 };
 pub use backup::Backups;
 pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};
@@ -80,8 +79,8 @@ pub use item::{
     WidgetBody, WidgetSize,
 };
 pub use journal::{
-    BackupId, BadBackupId, Ended, JournalError, Observed, Pending, Record, decode_journal, pending,
-    reconcile,
+    BackupId, BadBackupId, Ended, JournalError, Observed, Pending, Record, WriteKind, append_point,
+    decode_journal, pending, reconcile,
 };
 pub use layout::{
     DEVICE_MAX_PAGES, Grid, GridSource, Layout, LayoutError, MAX_PLACES, Page, PageLock, Pins,
@@ -94,7 +93,7 @@ pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payloa
 pub use payload::{KeepRule, SelfCheckError};
 pub use pins::{PagePins, PinBook, PinBookError};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
-pub use raw::{DecodeLimits, RawDict, RawError, RawMessage, RawReply};
+pub use raw::{ContentDigest, DecodeLimits, RawDict, RawError, RawMessage, RawReply};
 pub use session::Session;
 pub use untrusted::{Shown, shown};
 pub use validate::{

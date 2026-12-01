@@ -1,10 +1,13 @@
 //! One contract for both stores (memory and files): the write lock is exclusive per phone, a
-//! journal keeps whole records and refuses a corrupt one, and a pin book is empty, kept, or
-//! refused. Fake UDIDs only.
+//! journal is begun once, keeps whole records, cuts a torn tail before it appends and refuses a
+//! corrupt one, a pin book is empty, kept, or refused, and no path or `Debug` shows a UDID. Fake
+//! UDIDs only.
 
 use std::path::PathBuf;
 
-use tidy_core::{BackupId, Ended, Fingerprint, JournalError, PinBook, PinBookError, Record, Udid};
+use tidy_core::{
+    BackupId, ContentDigest, Ended, JournalError, PinBook, PinBookError, Record, Udid, WriteKind,
+};
 use tidy_engine::{ApplyId, FileStore, Journals, Locks, MemStore, PinLedger, StoreError};
 
 fn udid() -> Udid {
@@ -25,12 +28,24 @@ fn apply(n: &str) -> ApplyId {
 
 fn intent() -> Record {
     Record::Intent {
+        kind: WriteKind::Apply,
         backup: BackupId::parse("icon-state-1.plist").unwrap(),
         payload: [3; 32],
-        before: Fingerprint::from_hex(&"01".repeat(32)).unwrap(),
-        target: Fingerprint::from_hex(&"02".repeat(32)).unwrap(),
+        before: ContentDigest::from_hex(&"01".repeat(32)).unwrap(),
+        target: ContentDigest::from_hex(&"02".repeat(32)).unwrap(),
         pins_only: false,
     }
+}
+
+/// The one phone directory under `root`: its name is opaque.
+fn phone_dir(root: &std::path::Path) -> PathBuf {
+    let dirs: Vec<PathBuf> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    dirs[0].clone()
 }
 
 /// A fresh directory under the user's temp folder, removed on drop.
@@ -68,16 +83,41 @@ fn lock_contract(a: &dyn Locks, b: &dyn Locks) {
 fn journal_contract(j: &dyn Journals) {
     assert_eq!(j.applies(&udid()).unwrap(), vec![]);
     assert_eq!(j.records(&udid(), &apply("a1")).unwrap(), vec![]);
-    j.append(&udid(), &apply("a1"), &intent()).unwrap();
+    assert!(
+        j.append(&udid(), &apply("a1"), &Record::End(Ended::Failed))
+            .is_err(),
+        "no journal to append to"
+    );
+    j.begin(&udid(), &apply("a1"), &intent()).unwrap();
     j.append(&udid(), &apply("a1"), &Record::End(Ended::Verified))
         .unwrap();
-    j.append(&upper(), &apply("a2"), &intent()).unwrap();
+    j.begin(&upper(), &apply("a2"), &intent()).unwrap();
     assert_eq!(
         j.records(&udid(), &apply("a1")).unwrap(),
         vec![intent(), Record::End(Ended::Verified)]
     );
     assert_eq!(j.applies(&udid()).unwrap(), vec![apply("a1"), apply("a2")]);
     assert_eq!(j.applies(&other()).unwrap(), vec![]);
+    // Review round 1 (PR 15): an apply id is used once. A second intent never lands on a
+    // journal, ended or not, and the journal stays readable.
+    for id in ["a1", "a2"] {
+        assert!(matches!(
+            j.begin(&upper(), &apply(id), &intent()),
+            Err(StoreError::Exists)
+        ));
+    }
+    assert!(matches!(
+        j.append(&udid(), &apply("a1"), &Record::End(Ended::Failed)),
+        Err(StoreError::Journal(JournalError::OutOfOrder))
+    ));
+    assert!(matches!(
+        j.begin(&udid(), &apply("a3"), &Record::End(Ended::Failed)),
+        Err(StoreError::Journal(JournalError::OutOfOrder))
+    ));
+    assert_eq!(
+        j.records(&udid(), &apply("a1")).unwrap(),
+        vec![intent(), Record::End(Ended::Verified)]
+    );
 }
 
 fn pins_contract(p: &dyn PinLedger) {
@@ -108,8 +148,8 @@ fn a_torn_journal_line_is_left_out_and_a_corrupt_one_refused() {
     let f = FileStore::new(&d.0);
     let m = MemStore::new();
     let id = apply("t1");
-    f.append(&udid(), &id, &intent()).unwrap();
-    let path = d.0.join("0000000a-000000000000000b/journal/t1.log");
+    f.begin(&udid(), &id, &intent()).unwrap();
+    let path = phone_dir(&d.0).join("journal/t1.log");
     let whole = std::fs::read(&path).unwrap();
     let end = Record::End(Ended::Failed).encode();
     let torn = [whole.clone(), end.as_bytes()[..10].to_vec()].concat();
@@ -130,14 +170,92 @@ fn a_torn_journal_line_is_left_out_and_a_corrupt_one_refused() {
     }
 }
 
+/// Review round 1 (PR 14): a durable intent and a torn end line read as pending; recovery
+/// appended its end after the torn bytes, and the next load said `Corrupt`. The store cuts the
+/// torn tail off first, for every cut point.
+#[test]
+fn an_append_after_a_torn_line_cuts_it_off() {
+    let d = Dir::new("torn-append");
+    let f = FileStore::new(&d.0);
+    let m = MemStore::new();
+    let end = Record::End(Ended::Failed).encode();
+    for cut in 1..end.len() {
+        let id = apply(&format!("c{cut}"));
+        f.begin(&udid(), &id, &intent()).unwrap();
+        let path = phone_dir(&d.0).join(format!("journal/{}.log", id.as_str()));
+        let torn = [
+            std::fs::read(&path).unwrap(),
+            end.as_bytes()[..cut].to_vec(),
+        ]
+        .concat();
+        std::fs::write(&path, &torn).unwrap();
+        m.begin(&udid(), &id, &intent()).unwrap();
+        m.set_journal_bytes(&udid(), &id, torn);
+        for j in [&f as &dyn Journals, &m] {
+            j.append(&udid(), &id, &Record::End(Ended::NotApplied))
+                .unwrap();
+            assert_eq!(
+                j.records(&udid(), &id).unwrap(),
+                vec![intent(), Record::End(Ended::NotApplied)],
+                "cut {cut}"
+            );
+        }
+    }
+}
+
+/// Follow-up of review round 1 (PR 14): no store path names a phone by its UDID, and the
+/// memory store's `Debug` shows counts only.
+#[test]
+fn no_path_or_debug_shows_the_udid() {
+    let d = Dir::new("opaque");
+    let f = FileStore::new(&d.0);
+    let m = MemStore::new();
+    for s in [&f as &dyn Journals, &m] {
+        s.begin(&udid(), &apply("o1"), &intent()).unwrap();
+    }
+    f.save(&PinBook::new(udid())).unwrap();
+    m.save(&PinBook::new(udid())).unwrap();
+    let _lock = f.try_lock(&udid()).unwrap().unwrap();
+    let _held = m.try_lock(&udid()).unwrap().unwrap();
+    let mut names = Vec::new();
+    let mut todo = vec![d.0.clone()];
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            names.push(
+                p.strip_prefix(&d.0)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_lowercase(),
+            );
+            if p.is_dir() {
+                todo.push(p);
+            }
+        }
+    }
+    let shown = format!("{m:?} {f:?}");
+    for part in ["0000000a", "000000000000000b"] {
+        assert!(names.iter().all(|n| !n.contains(part)), "{names:?}");
+        assert!(!shown.to_lowercase().contains(part), "{shown}");
+    }
+    // Another root names the same phone otherwise: its key is its own.
+    let d2 = Dir::new("opaque-2");
+    let f2 = FileStore::new(&d2.0);
+    f2.save(&PinBook::new(upper())).unwrap();
+    assert_ne!(phone_dir(&d.0).file_name(), phone_dir(&d2.0).file_name());
+    // One phone, whatever the case of its UDID.
+    f.save(&PinBook::new(upper())).unwrap();
+    phone_dir(&d.0);
+}
+
 #[test]
 fn a_corrupt_or_foreign_pin_book_is_refused() {
     let d = Dir::new("pins");
     let f = FileStore::new(&d.0);
     let m = MemStore::new();
     let text = PinBook::new(udid()).encode();
-    let path = d.0.join("0000000a-000000000000000b/pins.ledger");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    f.save(&PinBook::new(udid())).unwrap();
+    let path = phone_dir(&d.0).join("pins.ledger");
     let corrupt = text.replace("tidy-pins-1", "tidy-pins-2");
     std::fs::write(&path, &corrupt).unwrap();
     m.set_pins_text(&udid(), &corrupt);
@@ -166,7 +284,7 @@ fn a_saved_pin_book_leaves_no_temp_file() {
     let f = FileStore::new(&d.0);
     f.save(&PinBook::new(udid())).unwrap();
     f.save(&PinBook::new(udid())).unwrap();
-    let names: Vec<String> = std::fs::read_dir(d.0.join("0000000a-000000000000000b"))
+    let names: Vec<String> = std::fs::read_dir(phone_dir(&d.0))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -180,10 +298,12 @@ fn files_are_private() {
     let d = Dir::new("modes");
     let f = FileStore::new(&d.0);
     let _lock = f.try_lock(&udid()).unwrap().unwrap();
-    f.append(&udid(), &apply("m1"), &intent()).unwrap();
+    f.begin(&udid(), &apply("m1"), &intent()).unwrap();
     f.save(&PinBook::new(udid())).unwrap();
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    let phone = d.0.join("0000000a-000000000000000b");
+    let phone = phone_dir(&d.0);
+    assert_eq!(mode(&d.0), 0o700);
+    assert_eq!(mode(&d.0.join("device-key")), 0o600);
     assert_eq!(mode(&phone), 0o700);
     assert_eq!(mode(&phone.join("journal")), 0o700);
     for file in ["write.lock", "pins.ledger", "journal/m1.log"] {

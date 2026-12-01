@@ -1,6 +1,7 @@
 //! The pure apply machine (O§7): every transition, the safety guards (G9, G10, G11, G13), and a
-//! property over random event streams: nothing is sent outside the two send states, a write is
-//! sent at most once, and an uncertain send is never followed by another send of the same kind.
+//! property over random event streams: a write is sent at most once, never before its backup,
+//! journal intent and pin book, and nothing is sent after it on any path (no automatic rollback,
+//! user decision 2026-12-01).
 
 mod common;
 
@@ -9,8 +10,8 @@ use std::time::Duration;
 use proptest::prelude::*;
 use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, DeviceError, Effect, Ended, Event, FailKind, Identity,
-    Lock, Looked, Mark, Outcome, PinChange, PinMark, PinStatus, Plan, Precheck, Recovery, Seen,
-    Sent, Storage, Tolerance, Unproven, Unverifiable, step,
+    Lock, Looked, Mark, Outcome, PinChange, PinMark, PinStatus, Plan, Recovery, Seen, Sent,
+    Storage, Tolerance, Unproven, Unverifiable, WriteKind, step,
 };
 
 fn cfg() -> ApplyConfig {
@@ -51,27 +52,31 @@ fn sends(effects: &[Effect]) -> usize {
     effects.iter().filter(|e| matches!(e, Effect::Send)).count()
 }
 
-fn rollback_sends(effects: &[Effect]) -> usize {
-    effects
-        .iter()
-        .filter(|e| matches!(e, Effect::SendRollback))
-        .count()
+fn plan(pins: PinChange) -> Plan {
+    Plan {
+        pins,
+        kind: WriteKind::Apply,
+    }
 }
 
-fn ready(pins: PinChange) -> Event {
+fn ready_of(p: Plan) -> Event {
     Event::Looked(Looked {
         already: false,
         drift: false,
-        plan: Ok(Plan { pins }),
+        plan: Ok(p),
     })
 }
 
 /// Lock, identify, look (ready), backup, journal, pins: up to the send.
 fn to_send(pins: PinChange) -> Vec<Event> {
+    to_send_of(plan(pins))
+}
+
+fn to_send_of(p: Plan) -> Vec<Event> {
     vec![
         Event::Lock(Lock::Taken),
         Event::Identity(Identity::Same),
-        ready(pins),
+        ready_of(p),
         Event::BackupSaved(Ok(())),
         Event::Journaled(Ok(())),
         Event::PinsSaved(Ok(())),
@@ -211,9 +216,7 @@ fn look(already: bool, drift: bool, plan: Result<Plan, AbortReason>) -> Vec<Even
 
 #[test]
 fn the_look_decides_already_applied_then_drift_then_the_plan() {
-    let ok = Ok(Plan {
-        pins: PinChange::None,
-    });
+    let ok = Ok(plan(PinChange::None));
     let (eff, _) = run(look(true, true, Err(AbortReason::PlanChanged)));
     assert_eq!(outcome(&eff), &Outcome::AlreadyApplied);
     assert!(!eff.contains(&Effect::SaveBackup));
@@ -324,12 +327,20 @@ fn readbacks_are_spaced_by_the_interval_and_counted() {
     assert_eq!(outcome(&eff), &Outcome::NotApplied);
 }
 
+fn end_lines(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|e| matches!(e, Effect::Journal(Mark::End(_))))
+        .count()
+}
+
+/// A phone that cannot be read after the send leaves the journal open: recovery reads it later.
 #[test]
-fn reconnect_failures_retry_then_need_a_human() {
+fn reconnect_failures_retry_then_leave_the_journal_open() {
     let mut ev = to_send(PinChange::None);
     ev.push(Event::Sent(Sent::Flushed));
     ev.extend((0..3).map(|_| Event::Reopened(Identity::Failed(DeviceError::Gone))));
-    ev.extend(closing());
+    ev.push(Event::Released);
     let (eff, _) = run(ev);
     assert_eq!(
         eff.iter()
@@ -341,12 +352,31 @@ fn reconnect_failures_retry_then_need_a_human() {
         outcome(&eff),
         &Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable))
     );
+    assert_eq!(end_lines(&eff), 0, "the journal stays pending");
+    assert_eq!(sends(&eff), 1);
     let mut ev = to_send(PinChange::None);
     ev.extend([Event::Sent(Sent::Flushed), Event::Reopened(Identity::Other)]);
     ev.extend(closing());
     let (eff, _) = run(ev);
     assert_eq!(outcome(&eff), &Outcome::Failed(FailKind::DeviceChanged));
-    assert_eq!(rollback_sends(&eff), 0, "no rollback to an unknown phone");
+    assert_eq!(sends(&eff), 1, "nothing to an unknown phone");
+}
+
+#[test]
+fn readbacks_that_all_fail_leave_the_journal_open() {
+    let (eff, _) = run(script(&[
+        to_send(PinChange::None),
+        after_send(
+            Sent::Uncertain,
+            vec![Seen::Unchanged, Seen::Mismatch, Seen::Unreadable],
+        ),
+        vec![Event::Released],
+    ]));
+    assert_eq!(
+        outcome(&eff),
+        &Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable))
+    );
+    assert_eq!(end_lines(&eff), 0);
 }
 
 /// G9: a tolerance that `before` meets too is no evidence. Polling goes on; at the end the
@@ -369,205 +399,124 @@ fn g9_inconclusive_keeps_polling_and_never_verifies() {
         outcome(&eff),
         &Outcome::Failed(FailKind::Inconclusive(Unproven::BeforeToo))
     );
-    assert!(!eff.contains(&Effect::Precheck));
-    assert_eq!(rollback_sends(&eff), 0);
+    assert_eq!(sends(&eff), 1);
 }
 
-fn mismatch_to_precheck() -> Vec<Event> {
-    script(&[
-        to_send(PinChange::None),
-        after_send(
-            Sent::Flushed,
-            vec![
-                Seen::Mismatch { known: true },
-                Seen::Mismatch { known: true },
-                Seen::Mismatch { known: true },
-            ],
-        ),
-    ])
-}
-
-fn precheck(same_phone: bool, inventory_same: bool, stable: bool, seen: Seen) -> Event {
-    Event::Prechecked(Precheck {
-        same_phone,
-        inventory_same,
-        stable,
-        seen,
-    })
-}
-
-fn rollback(sent: Sent, readbacks: Vec<Seen>) -> Vec<Event> {
-    let mut v = vec![
-        Event::RollbackReady(Ok(())),
-        Event::Journaled(Ok(())),
-        Event::Sent(sent),
-        Event::Reopened(Identity::Same),
-    ];
-    v.extend(readbacks.into_iter().map(Event::ReadBack));
-    v
-}
-
+/// G10, user decision 2026-12-01: a write that leaves the phone in neither state is never
+/// rolled back on its own. It ends `RecoveryRequired(Changed)` with its end line, and nothing is
+/// sent after the write, whatever the mismatch looks like and however the send went.
 #[test]
-fn a_settled_known_mismatch_is_rolled_back_once_and_restored() {
-    let mut ev = mismatch_to_precheck();
-    ev.push(precheck(true, true, true, Seen::Mismatch { known: true }));
-    ev.extend(rollback(
-        Sent::Flushed,
-        vec![Seen::Mismatch { known: true }, matched()],
-    ));
-    ev.extend(closing());
-    let (eff, _) = run(ev);
-    assert!(eff.contains(&Effect::Journal(Mark::RollbackIntent)));
-    let intent = eff
-        .iter()
-        .position(|e| *e == Effect::Journal(Mark::RollbackIntent))
-        .unwrap();
-    let send = eff.iter().position(|e| *e == Effect::SendRollback).unwrap();
-    assert!(intent < send, "the rollback intent is journaled first");
-    assert_eq!((sends(&eff), rollback_sends(&eff)), (1, 1));
-    assert_eq!(outcome(&eff), &Outcome::Restored);
-}
-
-/// G10: the precheck rolls back only a mismatch that is stable, with the same inventory, and a
-/// known side effect. Anything else could be someone else's edit.
-#[test]
-fn g10_another_writer_gets_no_automatic_rollback() {
-    for (inv, stable, known) in [
-        (true, false, true),
-        (false, true, true),
-        (true, true, false),
-        (false, false, false),
-    ] {
-        let mut ev = mismatch_to_precheck();
-        ev.push(precheck(true, inv, stable, Seen::Mismatch { known }));
-        ev.extend(closing());
-        let (eff, _) = run(ev);
-        assert!(
-            !eff.contains(&Effect::PrepareRollback),
-            "{inv} {stable} {known}"
-        );
-        assert_eq!(
-            eff[eff.len() - 3],
-            Effect::Journal(Mark::End(Ended::Failed))
-        );
-        assert_eq!(
-            outcome(&eff),
-            &Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
-        );
-    }
-}
-
-#[test]
-fn the_precheck_can_find_the_target_the_state_before_or_nothing() {
-    let cases = [
-        (
-            precheck(false, true, true, matched()),
-            Outcome::Failed(FailKind::DeviceChanged),
-        ),
-        (
-            precheck(true, true, true, matched()),
-            Outcome::Verified {
-                tolerated: vec![],
-                unverified: vec![],
-                pins: PinStatus::Unchanged,
-            },
-        ),
-        (
-            precheck(true, true, true, Seen::Unchanged),
-            Outcome::NotApplied,
-        ),
-        (
-            precheck(true, true, true, Seen::Unreadable),
-            Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
-        ),
-        (
-            precheck(true, true, true, Seen::Inconclusive(Unproven::WidgetsMoved)),
-            Outcome::Failed(FailKind::Inconclusive(Unproven::WidgetsMoved)),
-        ),
-    ];
-    for (p, want) in cases {
-        let mut ev = mismatch_to_precheck();
-        ev.push(p);
-        if matches!(want, Outcome::Verified { .. }) {
-            ev.push(Event::PinsSaved(Ok(())));
+fn g10_a_mismatch_is_never_rolled_back_automatically() {
+    for sent in [Sent::Flushed, Sent::Uncertain] {
+        for last in [Seen::Mismatch, Seen::Unchanged] {
+            let (eff, _) = run(script(&[
+                to_send(PinChange::None),
+                after_send(sent, vec![Seen::Mismatch, Seen::Mismatch, last.clone()]),
+                closing(),
+            ]));
+            assert_eq!(sends(&eff), 1, "{sent:?} {last:?}");
+            let after_send = eff
+                .iter()
+                .skip_while(|e| **e != Effect::Send)
+                .skip(1)
+                .collect::<Vec<_>>();
+            assert!(
+                after_send.iter().all(|e| !matches!(e, Effect::Send)),
+                "a second send"
+            );
+            let want = if last == Seen::Unchanged {
+                Outcome::NotApplied
+            } else {
+                Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+            };
+            assert_eq!(outcome(&eff), &want);
+            assert!(eff.contains(&Effect::Journal(Mark::End(Ended::of(&want)))));
         }
-        ev.extend(closing());
-        let (eff, _) = run(ev);
-        assert_eq!(outcome(&eff), &want);
-        assert_eq!(rollback_sends(&eff), 0);
     }
 }
 
-/// G11: an uncertain rollback is read back, never sent again; a rollback that never left is
-/// tried once more.
+/// A Restore is a write like any other: its own look, backup, intent, one send, readbacks. A
+/// match ends `Restored`, with its tolerances and what no read can check.
 #[test]
-fn g11_an_uncertain_rollback_is_not_sent_again() {
-    let mut ev = mismatch_to_precheck();
-    ev.push(precheck(true, true, true, Seen::Mismatch { known: true }));
-    ev.extend(rollback(
-        Sent::Uncertain,
-        vec![Seen::Unchanged, Seen::Unchanged, Seen::Unchanged],
+fn a_restore_runs_the_same_machine_and_ends_restored() {
+    let seen = Seen::Match {
+        tolerated: vec![Tolerance::EmptyPagesDropped(1)],
+        unverified: vec![Unverifiable::HiddenPages],
+    };
+    let restore = Plan {
+        pins: PinChange::WithLayout,
+        kind: WriteKind::Restore,
+    };
+    let (eff, _) = run(script(&[
+        to_send_of(restore),
+        after_send(Sent::Flushed, vec![Seen::Unchanged, seen]),
+        vec![Event::PinsSaved(Ok(()))],
+        closing(),
+    ]));
+    assert_eq!(sends(&eff), 1);
+    assert!(eff.contains(&Effect::Journal(Mark::End(Ended::Restored))));
+    assert_eq!(
+        outcome(&eff),
+        &Outcome::Restored {
+            tolerated: vec![Tolerance::EmptyPagesDropped(1)],
+            unverified: vec![Unverifiable::HiddenPages],
+            pins: PinStatus::Sent,
+        }
+    );
+    // A pin book that fails after the restore leaves its pins unknown, the details kept.
+    let (eff, _) = run(script(&[
+        to_send_of(restore),
+        after_send(Sent::Flushed, vec![matched()]),
+        vec![Event::PinsSaved(Err(Storage("pins")))],
+        closing(),
+    ]));
+    assert!(matches!(
+        outcome(&eff),
+        Outcome::Restored {
+            pins: PinStatus::Unknown,
+            ..
+        }
     ));
-    ev.extend(closing());
-    let (eff, _) = run(ev);
-    assert_eq!(rollback_sends(&eff), 1);
+    // A restore that does not match is never sent again either.
+    let (eff, _) = run(script(&[
+        to_send_of(restore),
+        after_send(Sent::Uncertain, vec![Seen::Mismatch; 3]),
+        closing(),
+    ]));
+    assert_eq!(sends(&eff), 1);
     assert_eq!(
         outcome(&eff),
-        &Outcome::Failed(FailKind::RollbackUnverified)
-    );
-
-    let mut ev = mismatch_to_precheck();
-    ev.push(precheck(true, true, true, Seen::Mismatch { known: true }));
-    ev.extend([
-        Event::RollbackReady(Ok(())),
-        Event::Journaled(Ok(())),
-        Event::Sent(Sent::NotSent),
-        Event::Sent(Sent::NotSent),
-    ]);
-    ev.extend(closing());
-    let (eff, _) = run(ev);
-    assert_eq!(rollback_sends(&eff), 2);
-    assert_eq!(
-        outcome(&eff),
-        &Outcome::Failed(FailKind::RecoveryRequired(Recovery::RollbackNotSent))
+        &Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
     );
 }
 
+/// A Restore must not write over a phone that changed since the human saw it: `force` does not
+/// apply to it.
 #[test]
-fn a_rollback_that_cannot_be_prepared_or_journaled_is_not_sent() {
-    for ev_tail in [
-        vec![Event::RollbackReady(Err(Storage("payload")))],
+fn a_restore_never_forces_over_drift() {
+    let forced = ApplyConfig {
+        force: true,
+        ..cfg()
+    };
+    let restore = Plan {
+        pins: PinChange::None,
+        kind: WriteKind::Restore,
+    };
+    let (eff, _) = run_with(
+        &forced,
         vec![
-            Event::RollbackReady(Ok(())),
-            Event::Journaled(Err(Storage("journal"))),
+            Event::Lock(Lock::Taken),
+            Event::Identity(Identity::Same),
+            Event::Looked(Looked {
+                already: false,
+                drift: true,
+                plan: Ok(restore),
+            }),
+            Event::Released,
         ],
-    ] {
-        let mut ev = mismatch_to_precheck();
-        ev.push(precheck(true, true, true, Seen::Mismatch { known: true }));
-        ev.extend(ev_tail);
-        ev.extend(closing());
-        let (eff, _) = run(ev);
-        assert_eq!(rollback_sends(&eff), 0);
-        assert_eq!(
-            outcome(&eff),
-            &Outcome::Failed(FailKind::RecoveryRequired(Recovery::RollbackRefused))
-        );
-    }
-}
-
-#[test]
-fn a_rollback_to_another_phone_stops() {
-    let mut ev = mismatch_to_precheck();
-    ev.push(precheck(true, true, true, Seen::Mismatch { known: true }));
-    ev.extend([
-        Event::RollbackReady(Ok(())),
-        Event::Journaled(Ok(())),
-        Event::Sent(Sent::Flushed),
-        Event::Reopened(Identity::Other),
-    ]);
-    ev.extend(closing());
-    let (eff, _) = run(ev);
-    assert_eq!(outcome(&eff), &Outcome::Failed(FailKind::DeviceChanged));
+    );
+    assert_eq!(outcome(&eff), &Outcome::Aborted(AbortReason::Drift));
+    assert_eq!(sends(&eff), 0);
 }
 
 /// G13: a pin-only change proves its pins by a clean send only.
@@ -655,7 +604,7 @@ fn arb_seen() -> impl Strategy<Value = Seen> {
         Just(matched()),
         Just(Seen::Unchanged),
         Just(Seen::Inconclusive(Unproven::BeforeToo)),
-        any::<bool>().prop_map(|known| Seen::Mismatch { known }),
+        Just(Seen::Mismatch),
         Just(Seen::Unreadable),
     ]
 }
@@ -685,11 +634,11 @@ fn arb_event() -> impl Strategy<Value = Event> {
             any::<bool>(),
             any::<bool>(),
             prop_oneof![
+                Just(Ok(plan(PinChange::None))),
+                Just(Ok(plan(PinChange::Only))),
                 Just(Ok(Plan {
-                    pins: PinChange::None
-                })),
-                Just(Ok(Plan {
-                    pins: PinChange::Only
+                    pins: PinChange::WithLayout,
+                    kind: WriteKind::Restore
                 })),
                 Just(Err(AbortReason::PlanChanged)),
             ]
@@ -705,15 +654,6 @@ fn arb_event() -> impl Strategy<Value = Event> {
         arb_sent().prop_map(Event::Sent),
         arb_identity().prop_map(Event::Reopened),
         arb_seen().prop_map(Event::ReadBack),
-        (any::<bool>(), any::<bool>(), any::<bool>(), arb_seen()).prop_map(|(a, b, c, seen)| {
-            Event::Prechecked(Precheck {
-                same_phone: a,
-                inventory_same: b,
-                stable: c,
-                seen,
-            })
-        }),
-        st().prop_map(Event::RollbackReady),
         Just(Event::Released),
     ]
 }
@@ -727,11 +667,9 @@ fn answer(eff: &Effect, pick: &Event) -> Option<Event> {
         Effect::SaveBackup => matches!(pick, Event::BackupSaved(_)),
         Effect::Journal(_) => matches!(pick, Event::Journaled(_)),
         Effect::MarkPins(_) => matches!(pick, Event::PinsSaved(_)),
-        Effect::Send | Effect::SendRollback => matches!(pick, Event::Sent(_)),
+        Effect::Send => matches!(pick, Event::Sent(_)),
         Effect::Reopen { .. } => matches!(pick, Event::Reopened(_)),
         Effect::ReadBack { .. } => matches!(pick, Event::ReadBack(_)),
-        Effect::Precheck => matches!(pick, Event::Prechecked(_)),
-        Effect::PrepareRollback => matches!(pick, Event::RollbackReady(_)),
         Effect::ReleaseLock => matches!(pick, Event::Released),
         Effect::Done(_) => return None,
     };
@@ -741,10 +679,10 @@ fn answer(eff: &Effect, pick: &Event) -> Option<Event> {
 proptest! {
     #![proptest_config(common::env::fixed_config(512, 0x7a11_0007))]
 
-    /// Any stream of answers a runner could give: every run ends, a write and a rollback are
-    /// each sent at most once except a rollback that never left, nothing is sent after an
-    /// uncertain rollback, the journal intent precedes every send, and a send is followed by an
-    /// end line or a pending journal, never by a second write.
+    /// Any stream of answers a runner could give: every run ends, a write is sent at most once
+    /// and nothing after it (no automatic rollback), the backup, the journal intent and the
+    /// pending pin book precede the send, a match is the only way to `Verified` or `Restored`,
+    /// and an unreadable phone leaves the journal open.
     #[test]
     fn random_answers_keep_the_send_rules(picks in proptest::collection::vec(arb_event(), 1..200)) {
         let c = cfg();
@@ -752,6 +690,7 @@ proptest! {
         let (next, mut eff) = step(s, Event::Start, &c);
         s = next;
         let mut effects = vec![eff.clone()];
+        let mut fed = Vec::new();
         let mut i = 0;
         let mut guard = 0;
         while !matches!(eff, Effect::Done(_)) {
@@ -768,24 +707,42 @@ proptest! {
                     break e;
                 }
             };
+            fed.push(ev.clone());
             let (next, e) = step(s, ev, &c);
             s = next;
             eff = e;
             effects.push(eff.clone());
         }
         prop_assert!(sends(&effects) <= 1);
-        prop_assert!(rollback_sends(&effects) <= usize::from(tidy_core::ROLLBACK_TRIES));
-        let first_send = effects.iter().position(|e| matches!(e, Effect::Send | Effect::SendRollback));
-        if let Some(at) = first_send {
-            let intent = effects.iter().position(|e| *e == Effect::Journal(Mark::Intent));
-            prop_assert!(intent.is_some_and(|j| j < at), "send before the intent");
-            let backup = effects.iter().position(|e| *e == Effect::SaveBackup);
-            prop_assert!(backup.is_some_and(|b| b < at), "send before the backup");
+        if let Some(at) = effects.iter().position(|e| *e == Effect::Send) {
+            let before = &effects[..at];
+            prop_assert!(before.contains(&Effect::SaveBackup), "send before the backup");
+            prop_assert!(before.contains(&Effect::Journal(Mark::Intent)), "send before the intent");
+            prop_assert!(
+                before.contains(&Effect::MarkPins(PinMark::Pending)),
+                "send before the pin book"
+            );
         }
-        if let Some(at) = effects.iter().position(|e| *e == Effect::SendRollback) {
-            let intent = effects.iter().position(|e| *e == Effect::Journal(Mark::RollbackIntent));
-            prop_assert!(intent.is_some_and(|j| j < at), "rollback before its intent");
-            prop_assert!(effects.contains(&Effect::Precheck), "rollback without a precheck");
+        let end = match effects.last() {
+            Some(Effect::Done(o)) => o.clone(),
+            other => panic!("{other:?}"),
+        };
+        if matches!(end, Outcome::Verified { .. } | Outcome::Restored { .. }) {
+            prop_assert!(sends(&effects) == 1, "verified without a send");
+        }
+        let kind = fed.iter().find_map(|e| match e {
+            Event::Looked(Looked { plan: Ok(p), .. }) => Some(p.kind),
+            _ => None,
+        });
+        match end {
+            Outcome::Verified { .. } => prop_assert_eq!(kind, Some(WriteKind::Apply)),
+            Outcome::Restored { .. } => prop_assert_eq!(kind, Some(WriteKind::Restore)),
+            _ => {}
+        }
+        if end == Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable))
+            && sends(&effects) == 1
+        {
+            prop_assert_eq!(end_lines(&effects), 0, "an unreadable phone closed the journal");
         }
     }
 }

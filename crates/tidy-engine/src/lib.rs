@@ -9,7 +9,7 @@
 //!
 //! - [`Locks`]: one writer per phone. The file lock is an OS advisory lock, so a dead process
 //!   holds nothing and staleness is never a guess (P27).
-//! - [`Journals`]: one journal per apply, appended and synced line by line
+//! - [`Journals`]: one journal per apply, begun exclusively and appended and synced line by line
 //!   ([`tidy_core::Record`]), so an apply cut short can be closed by reading the phone.
 //! - [`PinLedger`]: the pin book of each phone (G12), replaced atomically. A corrupt book is an
 //!   error, and the runner blocks writes on it.
