@@ -29,20 +29,40 @@ use tidy_sim::{Quirks, SetNote, SimDevice};
 // ---- projection: a layout as comparable data --------------------------------------------------
 
 /// One tile as the payload sends it: only the `iconModDate` of an app-like icon is cut to a whole
-/// second, every other date is exact. Dictionaries compare without key order: a read puts folder
-/// and widget keys in the sim's order.
+/// second, every other date is exact. Key order counts at every depth, with two exceptions, the
+/// documented limit of the sim: the top-level keys of a folder (`listType` and `iconLists` are
+/// set again on write) and of a widget-like item (its settings keys are removed and set again,
+/// `tidy-sim` `device.rs` `icon_value`). Their nested dictionaries keep their order.
+///
+/// A widget's settings keys follow the REWRITES table of `payload_round5.rs` (round 5,
+/// finding 3), per profile: a single widget's `uniqueIdentifier` reads back absent on every
+/// profile; a stack keeps its `uniqueIdentifier` on every profile and its chosen element
+/// (`userSelectedElementIdentifier`) on the profiles that do not drop it (P14). The draft side
+/// takes the rewrite ([`Side::Draft`]); the read side is compared as it is.
 #[derive(Clone, Debug, PartialEq)]
 enum P {
     Leaf {
         id: String,
         widget: bool,
         raw: Dictionary,
+        /// The key order of every dictionary in `raw`, depth first. A widget's own top level
+        /// is left out.
+        order: Vec<Vec<String>>,
     },
     Folder {
         name: String,
         rest: Dictionary,
+        /// As `Leaf::order`, for the dictionaries nested in `rest`: its top level is left out.
+        order: Vec<Vec<String>>,
         pages: Vec<Vec<P>>,
     },
+}
+
+/// Which side a projection is for: the draft, with the rewrite the profile makes, or the read.
+#[derive(Clone, Copy)]
+enum Side {
+    Draft { drops_stack_selection: bool },
+    Read,
 }
 
 fn normalized(d: &Dictionary, strip: &[&str]) -> Dictionary {
@@ -51,6 +71,28 @@ fn normalized(d: &Dictionary, strip: &[&str]) -> Dictionary {
         d.remove(k);
     }
     d
+}
+
+/// The key order of every dictionary in `v`, depth first; the top level only when `top`.
+fn key_orders(v: &Value, top: bool, out: &mut Vec<Vec<String>>) {
+    match v {
+        Value::Dictionary(d) => {
+            if top {
+                out.push(d.keys().cloned().collect());
+            }
+            for x in d.values() {
+                key_orders(x, true, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| key_orders(x, true, out)),
+        _ => {}
+    }
+}
+
+fn orders(d: &Dictionary, top: bool) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    key_orders(&Value::Dictionary(d.clone()), top, &mut out);
+    out
 }
 
 /// The id an item has on the wire: its display or bundle id. Decode gives a repeated id an
@@ -64,7 +106,7 @@ fn wire_id(id: &ItemId, raw: &Dictionary) -> String {
 }
 
 fn leaf(i: &Icon) -> P {
-    let mut raw = Value::Dictionary(normalized(i.raw().as_dictionary(), &[]));
+    let mut raw = Value::Dictionary(i.raw().as_dictionary().clone());
     if !matches!(i.kind(), IconKind::Unknown) {
         cut_icon_dates(&mut raw);
     }
@@ -72,14 +114,17 @@ fn leaf(i: &Icon) -> P {
     P::Leaf {
         id: wire_id(i.id(), &raw),
         widget: false,
+        order: orders(&raw, true),
         raw,
     }
 }
 
 fn folder(f: &Folder) -> P {
+    let rest = f.rest().as_dictionary().clone();
     P::Folder {
         name: format!("{:?}", f.name()),
-        rest: normalized(f.rest().as_dictionary(), &[]),
+        order: orders(&rest, false),
+        rest,
         pages: f
             .pages()
             .iter()
@@ -88,29 +133,39 @@ fn folder(f: &Folder) -> P {
     }
 }
 
-fn tile(t: &Tile) -> P {
+fn tile(t: &Tile, side: Side) -> P {
     match t {
         Tile::Icon(i) => leaf(i),
         Tile::Folder(f) => folder(f),
         Tile::Widget(w) => {
-            // A single widget reads back with its settings id as `userSelectedElementIdentifier`
-            // and without `uniqueIdentifier`. A stack loses its chosen element on some profiles
-            // (P14): the choice is not compared.
-            let mut strip = vec!["uniqueIdentifier"];
-            if matches!(w.body(), WidgetBody::Stack { .. }) {
-                strip.push("userSelectedElementIdentifier");
-            }
+            let stack = matches!(w.body(), WidgetBody::Stack { .. });
+            let strip: &[&str] = match (side, stack) {
+                (Side::Draft { .. }, false) => &["uniqueIdentifier"],
+                (
+                    Side::Draft {
+                        drops_stack_selection: true,
+                    },
+                    true,
+                ) => &["userSelectedElementIdentifier"],
+                _ => &[],
+            };
+            let raw = normalized(w.raw().as_dictionary(), strip);
             P::Leaf {
                 id: wire_id(w.id(), w.raw().as_dictionary()),
                 widget: true,
-                raw: normalized(w.raw().as_dictionary(), &strip),
+                order: orders(&raw, false),
+                raw,
             }
         }
-        Tile::Opaque(o) => P::Leaf {
-            id: wire_id(o.id(), o.raw().as_dictionary()),
-            widget: true,
-            raw: normalized(o.raw().as_dictionary(), &[]),
-        },
+        Tile::Opaque(o) => {
+            let raw = o.raw().as_dictionary().clone();
+            P::Leaf {
+                id: wire_id(o.id(), &raw),
+                widget: true,
+                order: orders(&raw, true),
+                raw,
+            }
+        }
     }
 }
 
@@ -129,13 +184,15 @@ fn sorted(mut v: Vec<P>) -> Vec<String> {
 
 /// What the sim must have read back for `expected`, modulo the documented tolerances:
 ///
-/// - dates are whole seconds, folder and widget key order is the sim's;
+/// - dates are whole seconds; the top-level key order of a folder or a widget is the sim's, every
+///   other key order counts (see [`P`]);
+/// - a widget's settings keys read back as the profile rewrites them (see [`P`]);
 /// - a pinned page keeps its items (P19);
 /// - the sim put every item, pinned or not, on the cell the draft gives it, except on a page
 ///   the documented limit covers (see [`kept_cells`]): there it holds exactly the old cells;
 /// - round 3: no reorder is tolerated, `WidgetsReflowed` (P25) included: K8 refuses a page the
 ///   sim would reorder, so an accepted page reads back in the order sent;
-/// - a stack's chosen element is not compared (P14).
+/// - a stack's chosen element is absent on a profile that drops it (P14), and kept otherwise.
 fn same_layout(
     expected: &Layout,
     actual: &Layout,
@@ -173,12 +230,15 @@ fn same_layout_with(
         ));
     }
     for (i, (e, a)) in expected.pages().iter().zip(actual.pages()).enumerate() {
+        // A locked page went out as read: its raw entries are checked, then everything below.
         if e.lock().is_some() {
             locked(i)?;
-            continue;
         }
-        let ep: Vec<P> = e.tiles().iter().map(tile).collect();
-        let ap: Vec<P> = a.tiles().iter().map(tile).collect();
+        let draft = Side::Draft {
+            drops_stack_selection: dev.quirks().stack_selection_dropped,
+        };
+        let ep: Vec<P> = e.tiles().iter().map(|t| tile(t, draft)).collect();
+        let ap: Vec<P> = a.tiles().iter().map(|t| tile(t, Side::Read)).collect();
         if !e.pins().is_empty() {
             if sorted(ep) != sorted(ap) {
                 return Err(format!("pinned page {i} has other items"));
@@ -980,6 +1040,17 @@ struct Twist {
     /// Round 5: the phone holds a web clip that no read shows (P25). The 27.x profiles put it on
     /// the first page with a free cell after a write.
     unreported_clip: bool,
+    /// The phone holds a page of 1x1 items with a gap: from item `k` on, every item sits this
+    /// many cells later. A read shows the order only (P18).
+    gaps: Option<(u16, u8)>,
+    /// The phone holds a pin (`fixedLocations`) on an app at its cell. No read shows it (P18).
+    phone_pin: Option<u16>,
+    /// The session decodes with a smaller grid than the phone's metrics give (Display Zoom, say):
+    /// 0 folder pages of 4, 1 five rows, 2 four rows. A page or a folder page over it is locked
+    /// (P16) and goes out as read; validation checks the phone's grid, so it may land. Every
+    /// other lock reason is one the self-check refuses under any grid (see
+    /// `refuse_or_land_on_every_profile`).
+    tight: Option<u8>,
 }
 
 fn rare<T: std::fmt::Debug>(s: impl Strategy<Value = T>) -> impl Strategy<Value = Option<T>> {
@@ -1010,12 +1081,18 @@ fn arb_twist() -> impl Strategy<Value = Twist> {
             rare((any::<u16>(), 1..26u8, any::<bool>())),
             prop::bool::weighted(0.12),
         ),
+        (
+            prop::option::weighted(0.25, (any::<u16>(), 1..9u8)),
+            prop::option::weighted(0.25, any::<u16>()),
+            prop::option::weighted(0.4, 0..3u8),
+        ),
     )
         .prop_map(
             |(
                 (bare, legacy, future, drop_page, drop_opaque),
                 (dup, no_id, empty_subpage, icon_type, unique, drift, app_type),
                 (id_less_widget, crowd, unreported_clip),
+                (gaps, phone_pin, tight),
             )| Twist {
                 bare,
                 legacy,
@@ -1032,8 +1109,72 @@ fn arb_twist() -> impl Strategy<Value = Twist> {
                 id_less_widget,
                 crowd,
                 unreported_clip,
+                gaps,
+                phone_pin,
+                tight,
             },
         )
+}
+
+/// The grid the session decodes with under `t` (see `Twist::tight`).
+fn decode_grid(t: Twist) -> tidy_core::Grid {
+    let g = tidy_core::Grid::default();
+    match t.tight {
+        Some(0) => tidy_core::Grid {
+            folder_page_slots: 4,
+            ..g
+        },
+        Some(1) => tidy_core::Grid { rows: 5, ..g },
+        Some(_) => tidy_core::Grid { rows: 4, ..g },
+        None => g,
+    }
+}
+
+/// `gaps` and `phone_pin`, on the phone before the read.
+fn twist_cells(dev: &mut SimDevice, t: Twist) {
+    let cells = dev.state().grid.cells();
+    let state = dev.state_mut();
+    if let Some((k, shift)) = t.gaps {
+        let flat: Vec<usize> = (0..state.pages.len())
+            .filter(|&i| {
+                let p = &state.pages[i];
+                !p.slots.is_empty()
+                    && p.slots.iter().all(|s| {
+                        let f = s.icon.footprint();
+                        (f.w, f.h) == (1, 1)
+                    })
+            })
+            .collect();
+        if let Some(i) = pick(&flat, k) {
+            let page = &mut state.pages[i];
+            let from = usize::from(k) % page.slots.len();
+            let last = usize::from(page.slots.last().expect("not empty").cell);
+            if last + usize::from(shift) < cells {
+                for slot in &mut page.slots[from..] {
+                    slot.cell += shift;
+                }
+            }
+        }
+    }
+    if let Some(k) = t.phone_pin {
+        let apps: Vec<(usize, usize)> = state
+            .pages
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                p.slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.icon.is_app_like())
+                    .map(move |(j, _)| (i, j))
+            })
+            .collect();
+        if let Some((i, j)) = pick(&apps, k) {
+            let page = &mut state.pages[i];
+            let slot = &page.slots[j];
+            page.pins.insert(slot.icon.id.clone(), slot.cell);
+        }
+    }
 }
 
 fn str_of<'a>(d: &'a Dictionary, k: &str) -> Option<&'a str> {
@@ -1091,6 +1232,7 @@ fn plain_app_ids(lists: &[Value]) -> Vec<String> {
 /// The sim's read with `t` applied, as a fresh read. The phone changes of `t` (`drift`,
 /// `app_type`) are made on `dev` after the read, before the inventory lookup.
 fn twisted(dev: &mut SimDevice, t: Twist) -> sim_kit::Read {
+    twist_cells(dev, t);
     let mut value = sim_kit::read(dev).reply.value().clone();
     let lists = value.as_array_mut().expect("the sim reads the list form");
     let locked_page = twist_bare(lists, t);
@@ -1102,7 +1244,7 @@ fn twisted(dev: &mut SimDevice, t: Twist) -> sim_kit::Read {
     let reply = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).unwrap();
     let session = Session::read(
         &reply,
-        std::sync::Arc::new(tidy_core::Grid::default()),
+        std::sync::Arc::new(decode_grid(t)),
         &tidy_core::Looks::new(),
     )
     .unwrap()
@@ -1400,10 +1542,24 @@ enum Ended {
     /// `validate` or `build_payload` refused.
     Refused,
     /// The self-check passed and the sim's next read is the target.
-    Landed,
+    Landed(Shapes),
     /// As `Landed`, after the one exclusion: the phone put the unreported clip on a page (P25).
     /// The clip is taken out of the result and every other check ran.
-    LandedWithClip,
+    LandedWithClip(Shapes),
+}
+
+/// What a landed write held, so the property can show each branch of its oracle ran.
+#[derive(Clone, Copy, PartialEq, Default)]
+#[allow(clippy::struct_excessive_bools)] // four independent facts, counted one by one
+struct Shapes {
+    /// The target has a locked page (sent as read).
+    locked: bool,
+    /// A page of the phone had a gap before the write.
+    gaps: bool,
+    /// A page of the phone had a pin before the write.
+    phone_pins: bool,
+    /// The draft has a pin.
+    draft_pins: bool,
 }
 
 /// One case on one profile: tidy refuses, or the self-check passed and the sim's next read is
@@ -1422,7 +1578,7 @@ fn refuse_or_land(
     };
     let mut session = Session::read(
         &src.reply,
-        std::sync::Arc::new(tidy_core::Grid::default()),
+        std::sync::Arc::new(decode_grid(t)),
         &tidy_core::Looks::new(),
     )
     .unwrap()
@@ -1444,6 +1600,13 @@ fn refuse_or_land(
         .find(|d| str_of(d, "displayIdentifier") == Some(UNREPORTED_CLIP))
         .cloned();
     let before = dev.state().pages.clone();
+    let cols = dev.state().grid.cols();
+    let shapes = Shapes {
+        locked: target.pages().iter().any(|p| p.lock().is_some()),
+        gaps: before.iter().any(|p| p.has_gap(cols)),
+        phone_pins: before.iter().any(|p| !p.pins.is_empty()),
+        draft_pins: target.pages().iter().any(|p| !p.pins().is_empty()),
+    };
     let mut notes = send(&mut dev, &built);
     let is_clip =
         |n: &SetNote| matches!(n, SetNote::StrayWebClipPlaced(id) if id == UNREPORTED_CLIP);
@@ -1488,9 +1651,9 @@ fn refuse_or_land(
     let same = same_layout_with(&target, back.layout(), &dev, &before, &locked);
     prop_assert!(same.is_ok(), "{}\n{:?}", same.unwrap_err(), t);
     Ok(if clip {
-        Ended::LandedWithClip
+        Ended::LandedWithClip(shapes)
     } else {
-        Ended::Landed
+        Ended::Landed(shapes)
     })
 }
 
@@ -1616,7 +1779,8 @@ const UNREPORTED_CLIP: &str = "5EC10000-0000-4000-8000-0000000000C9";
 /// The comparator is crate-private: a session judges, its draft the target. The target here is
 /// made through `Layout::new` ([`dropped`]), which no session edit reaches, so the session reads
 /// the payload's own tree instead: its dock and pages in the list form a read returns. The
-/// self-check proved that tree decodes to `target`; the canonical forms must match here too.
+/// self-check proved that tree decodes to `target`; here every tile must project the same
+/// ([`P`], by wire id), and every pin of the target is put on the session's draft.
 fn readback(
     back: &sim_kit::Read,
     target: &Layout,
@@ -1641,7 +1805,8 @@ fn readback(
     let mut bytes = Vec::new();
     Value::Array(top).to_writer_binary(&mut bytes).unwrap();
     let expect = tidy_core::RawReply::parse(bytes::Bytes::from(bytes)).unwrap();
-    let mut j = judge::Judge::new(&expect);
+    // The draft's own grid: the session decoded with it (`Twist::tight`), and so does the judge.
+    let mut j = judge::Judge::with_grid(&expect, target.grid().clone());
     // The tree is the payload's dock and pages only: a read never shows pins (P18), so the
     // draft takes the target's pins by edit, and then holds every pin the target holds.
     for page in target.pages() {
@@ -1649,14 +1814,51 @@ fn readback(
             j.session.pin(id, *cell).expect("the target's pin is valid");
         }
     }
-    for (i, (got, want)) in j.session.layout().pages().iter().zip(target.pages()).enumerate() {
+    for (i, (got, want)) in j
+        .session
+        .layout()
+        .pages()
+        .iter()
+        .zip(target.pages())
+        .enumerate()
+    {
         assert_eq!(got.pins(), want.pins(), "page {i}: the judge's draft pins");
     }
-    assert_eq!(
-        tidy_core::canon(j.session.layout()),
-        tidy_core::canon(target),
-        "the payload's tree is the target"
-    );
+    // The payload's tree is the target, by wire id: an item whose id repeated in the source read
+    // decodes as `Anon` in the target and by its display id here, once one copy is left (core
+    // §2.5), so model ids and `canon` differ while the content does not. A single widget's
+    // `uniqueIdentifier` is the one key the encoder adds (P12), so neither side shows it.
+    let encoded = Side::Draft {
+        drops_stack_selection: false,
+    };
+    let (got, want) = (j.session.layout(), target);
+    assert_eq!(got.dock().len(), want.dock().len(), "the payload's dock");
+    for (x, y) in got.dock().iter().zip(want.dock()) {
+        assert_eq!(dock(x), dock(y), "the payload's dock");
+    }
+    assert_eq!(got.pages().len(), want.pages().len(), "the payload's pages");
+    for (i, (x, y)) in got.pages().iter().zip(want.pages()).enumerate() {
+        // A page with pins goes out in cell order (P19); the target holds it in model order.
+        let side = |l: &Layout, p: &tidy_core::Page| -> Vec<P> {
+            let order: Vec<usize> = match place_page(l.grid(), p.tiles(), p.pins()) {
+                Ok(cells) if !p.pins().is_empty() => {
+                    cells.iter().map(|c| usize::from(c.get())).collect()
+                }
+                _ => (0..p.tiles().len()).collect(),
+            };
+            let mut tiles: Vec<(usize, P)> = order
+                .into_iter()
+                .zip(p.tiles().iter().map(|t| tile(t, encoded)))
+                .collect();
+            tiles.sort_by_key(|(c, _)| *c);
+            tiles.into_iter().map(|(_, t)| t).collect()
+        };
+        assert_eq!(
+            side(got, x),
+            side(want, y),
+            "page {i} of the payload's tree"
+        );
+    }
     j.judge(&back.reply, &src.reply, &facts, &ReadbackPolicy::strict())
 }
 
@@ -1679,7 +1881,14 @@ fn readback(
 ///
 /// Runs `PROPTEST_CASES` cases (64 by default) from `PROPTEST_RNG_SEED` when set. Prints how
 /// many profile runs landed a write, and fails if none did: a property that only refuses
-/// proves nothing.
+/// proves nothing. From 256 cases it also fails if no run landed with the unreported clip, a
+/// gap or a pin on the phone, or a pin in the draft; from 1024, with a locked page.
+///
+/// A locked page lands only when the write's grid is larger than the one the session decoded
+/// with (`Twist::tight`): every other reason decode locks a page is one the self-check refuses
+/// under any grid. An item with no known footprint fails K8; an entry that is not a dictionary
+/// fails K1; a folder with no pages, an empty folder page, or a folder or widget-like item in a
+/// folder fails K5; a page or a folder page over the grid fails K8 or K5 under the same grid.
 #[test]
 fn refuse_or_land_on_every_profile() {
     use proptest::test_runner::{TestRunner, contextualize_config};
@@ -1690,6 +1899,17 @@ fn refuse_or_land_on_every_profile() {
         ..ProptestConfig::with_cases(64)
     });
     let (runs, landed, clipped) = (Cell::new(0u32), Cell::new(0u32), Cell::new(0u32));
+    let seen = Cell::new([0u32; 4]);
+    let count = |sh: Shapes| {
+        let mut n = seen.get();
+        for (i, on) in [sh.locked, sh.gaps, sh.phone_pins, sh.draft_pins]
+            .into_iter()
+            .enumerate()
+        {
+            n[i] += u32::from(on);
+        }
+        seen.set(n);
+    };
     let mut runner = TestRunner::new(config.clone());
     let result = runner.run(
         &(arb_case(), arb_twist(), any::<bool>()),
@@ -1703,8 +1923,14 @@ fn refuse_or_land_on_every_profile() {
                 runs.set(runs.get() + 1);
                 match refuse_or_land(&quirks, &case, t, format)? {
                     Ended::Refused => {}
-                    Ended::Landed => landed.set(landed.get() + 1),
-                    Ended::LandedWithClip => clipped.set(clipped.get() + 1),
+                    Ended::Landed(sh) => {
+                        landed.set(landed.get() + 1);
+                        count(sh);
+                    }
+                    Ended::LandedWithClip(sh) => {
+                        clipped.set(clipped.get() + 1);
+                        count(sh);
+                    }
                 }
             }
             Ok(())
@@ -1721,7 +1947,28 @@ fn refuse_or_land_on_every_profile() {
         landed.get(),
         clipped.get()
     );
+    let [locked, gaps, phone_pins, draft_pins] = seen.get();
+    eprintln!(
+        "  of those: {locked} with a locked page, {gaps} with a gap on the phone, {phone_pins} \
+         with a pin on the phone, {draft_pins} with a pin in the draft"
+    );
     assert!(landed.get() > 0, "no case landed a write");
+    // The P25 exclusion must have run, or its checks prove nothing. About one case in 20 lands
+    // with the clip (10 to 16 in 256 on three seeds), so the check needs 256 cases or more.
+    if config.cases >= 256 {
+        assert!(clipped.get() > 0, "no case landed with the unreported clip");
+        for (n, what) in [
+            (gaps, "a gap on the phone"),
+            (phone_pins, "a pin on the phone"),
+            (draft_pins, "a pin in the draft"),
+        ] {
+            assert!(n > 0, "no case landed with {what}");
+        }
+    }
+    // A locked page lands only under `Twist::tight`: 3 to 35 runs in 256 cases on eight seeds.
+    if config.cases >= 1024 {
+        assert!(locked > 0, "no case landed with a locked page");
+    }
 }
 
 /// Round 6, finding 1: on `ideal` a page the phone held with a gap keeps its cells only while
