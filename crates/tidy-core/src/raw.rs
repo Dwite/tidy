@@ -186,7 +186,12 @@ impl RawReply {
 ///   reference anywhere else;
 /// - `integer` is `-?[0-9]+`; `real` is `-?[0-9]+(.[0-9]+)?([eE][-+]?[0-9]+)?`, finite, and zero
 ///   only when written as zero; `date` is the strict form of [`RawError::XmlDate`]; `true` and
-///   `false` are empty.
+///   `false` are empty;
+/// - a `real` that is not zero is the shortest decimal that reads back as its `f64` (the one
+///   Rust's `{:e}` prints; leading and trailing zeros and the exponent form are free). A real
+///   reads as the nearest `f64`, so `0.1` and `0.10000000000000001` would read as one value: the
+///   second is refused. This also refuses the 17-digit `%.17g` form some writers use. No field
+///   of a protocol message that tidy reads is a real.
 ///
 /// Everything else is refused: CDATA ([`RawError::XmlCdata`]), comments and processing
 /// instructions anywhere, prefixes, other attributes, unknown entities, another DOCTYPE
@@ -601,6 +606,14 @@ fn check_xml_scalar(kind: XmlScalar, text: &str) -> Result<(), RawError> {
             if !shape || value.is_none_or(|v| (v == 0.0) != zero_as_written) {
                 return Err(RawError::XmlForm("a real outside the strict form"));
             }
+            // A real reads as the nearest f64, so two decimals that round to one f64 would read
+            // as one value. Only the shortest decimal that reads back as its f64 is accepted.
+            if let Some(v) = value
+                && v != 0.0
+                && decimal(whole, frac, exponent) != decimal_of_shortest(v)
+            {
+                return Err(RawError::XmlForm("a real not in its shortest form"));
+            }
         }
         XmlScalar::Date => {
             // In range before `xml_date_kept` reads it: `plist` panics on a date whose offset
@@ -617,6 +630,34 @@ fn check_xml_scalar(kind: XmlScalar, text: &str) -> Result<(), RawError> {
         XmlScalar::Data => {}
     }
     Ok(())
+}
+
+/// A decimal as its significant digits, with no leading or trailing zero, and the power of ten
+/// of the last digit. Takes the parts of a strict `real` (shape already checked); `None` for
+/// zero. `1.50`, `15e-1` and `0.0015e3` are all `("15", -1)`.
+fn decimal(whole: &str, frac: Option<&str>, exponent: Option<&str>) -> Option<(String, i64)> {
+    let frac = frac.unwrap_or("");
+    let mut exp = exponent.map_or(Some(0), |e| e.parse::<i64>().ok())?;
+    exp = exp.checked_sub(i64::try_from(frac.len()).ok()?)?;
+    let all: String = whole.chars().chain(frac.chars()).collect();
+    let digits = all.trim_start_matches('0');
+    let trimmed = digits.trim_end_matches('0');
+    if trimmed.is_empty() {
+        return None;
+    }
+    exp = exp.checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
+    Some((trimmed.to_owned(), exp))
+}
+
+/// [`decimal`] of the shortest decimal that reads back as `v` (Rust's `{:e}`, which picks the
+/// nearest of the shortest). `v` is finite and not zero.
+fn decimal_of_shortest(v: f64) -> Option<(String, i64)> {
+    let text = format!("{:e}", v.abs());
+    let (mantissa, exponent) = text.split_once('e')?;
+    let (whole, frac) = mantissa
+        .split_once('.')
+        .map_or((mantissa, None), |(w, f)| (w, Some(f)));
+    decimal(whole, frac, Some(exponent))
 }
 
 /// The fraction of a strict XML date is the one `SystemTime` keeps here (100 ns ticks on
@@ -1712,6 +1753,15 @@ mod tests {
             ("<real>1e-400</real>", "a real outside the strict form"),
             ("<real>nan</real>", "a real outside the strict form"),
             ("<real>.5</real>", "a real outside the strict form"),
+            (
+                "<real>0.10000000000000001</real>",
+                "a real not in its shortest form",
+            ),
+            (
+                "<real>1.0000000000000001</real>",
+                "a real not in its shortest form",
+            ),
+            ("<real>4.9e-324</real>", "a real not in its shortest form"),
             ("", "an empty plist"),
         ] {
             assert_eq!(
@@ -1749,6 +1799,51 @@ mod tests {
             assert_eq!(
                 RawMessage::parse(Bytes::from(bad.clone())),
                 Err(RawError::XmlForm(what)),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A real reads as the nearest `f64`. `0.1` and `0.10000000000000001` round to one `f64`:
+    /// only the shortest form reads, so two texts that read as one value are one decimal.
+    #[test]
+    fn a_real_reads_only_in_its_shortest_form() {
+        let real = |t: &str| {
+            RawMessage::parse(Bytes::from(format!("<plist><real>{t}</real></plist>")))
+                .map(|m| m.value().as_real().map(f64::to_bits))
+        };
+        assert_eq!(
+            "0.1".parse::<f64>().unwrap(),
+            "0.10000000000000001".parse::<f64>().unwrap()
+        );
+        for (ok, v) in [
+            ("0.1", 0.1_f64),
+            ("1.50", 1.5),
+            ("15e-1", 1.5),
+            ("0.0015E3", 1.5),
+            ("-2.5", -2.5),
+            ("5e-324", 5e-324),
+            ("1e300", 1e300),
+            ("0.0", 0.0),
+            ("-0.0", -0.0),
+            ("0e5", 0.0),
+        ] {
+            assert_eq!(real(ok), Ok(Some(v.to_bits())), "{ok}");
+        }
+        // `0.30000000000000004` is the shortest form of `0.1 + 0.2`, so it reads; one more
+        // digit does not.
+        assert_eq!(
+            real("0.30000000000000004"),
+            Ok(Some((0.1_f64 + 0.2).to_bits()))
+        );
+        for bad in [
+            "0.10000000000000001",
+            "1.00000000000000001",
+            "0.300000000000000044",
+        ] {
+            assert_eq!(
+                real(bad),
+                Err(RawError::XmlForm("a real not in its shortest form")),
                 "{bad}"
             );
         }
