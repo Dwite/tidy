@@ -1,4 +1,4 @@
-//! The runner (O§7): drives [`tidy_core::step`] over a [`WriteDevice`] and the stores.
+//! The runner (O§7): drives [`tidy_core::step`] over a `WriteDevice` and the stores.
 //!
 //! Each effect of the step is done here and answered with one event. The runner owns the I/O and
 //! the judging; the step owns every decision. What the runner holds to that:
@@ -47,11 +47,11 @@
 //!
 //! Waits use `tokio::time`, so tests run on tokio's paused clock with no real sleep.
 //!
-//! The entry points that send (`apply`, `restore`), `keep_current` and
-//! `Approval::of` exist only with the feature `human-gate` (O§9). Without it the runner is
-//! built but nothing outside this crate can start it, so its code is dead there.
+//! The entry points that send (`apply`, `restore`), `keep_current`, `Approval::of`, the
+//! `WriteDevice` port and the runner's send loop exist only with the feature `human-gate`
+//! (O§9). Without it nothing in this crate can send, and the runner's other parts are dead.
 
-#![cfg_attr(not(feature = "human-gate"), allow(dead_code))]
+#![cfg_attr(not(feature = "human-gate"), allow(dead_code, unused_imports))]
 
 use std::fmt;
 use std::future::Future;
@@ -74,6 +74,7 @@ use tidy_core::{
     error_envelope, judge, pending, reconcile, step, validate,
 };
 
+#[cfg(feature = "human-gate")]
 use crate::port::{SendError, WriteDevice};
 use crate::store::{ApplyId, Journals, Locks, PinLedger, StoreError, WriteLock};
 
@@ -439,6 +440,7 @@ pub async fn restore<D: WriteDevice, B: Backups>(
     drive(dev, stores, p, job, host).await
 }
 
+#[cfg(feature = "human-gate")]
 async fn drive<'r, D: WriteDevice, B: Backups>(
     dev: &D,
     stores: &Stores<'_, B>,
@@ -654,6 +656,7 @@ fn refuse(r: AbortReason) -> Looked {
     }
 }
 
+#[cfg(feature = "human-gate")]
 impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
     fn udid(&self) -> &Udid {
         &self.p.udid

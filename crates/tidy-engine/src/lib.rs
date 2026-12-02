@@ -1,7 +1,7 @@
 //! tidy engine: the side effects of an apply (O§1, O§7).
 //!
 //! `apply` runs one approved write: it drives the pure `tidy_core::step` over a
-//! [`WriteDevice`] and the stores, and [`recover`] closes an apply a crash cut short. Backups go
+//! `WriteDevice` and the stores, and [`recover`] closes an apply a crash cut short. Backups go
 //! through the core port `tidy_core::Backups` (files in `tidy-device`, [`MemBackups`] here).
 //!
 //! The three local stores, each a trait with an in-memory implementation for tests and a file
@@ -17,10 +17,11 @@
 //! The [`tools`] layer (O§9) is the one surface of the CLI, MCP, chat and the app:
 //! [`ModelTools`] for a model, which reads, plans and files requests in an [`ApprovalQueue`],
 //! and `HumanTools` for a person, which approves and writes. The feature `human-gate` holds
-//! everything that can lead to a send: `HumanTools`, `Approval::of`, `apply`, `restore` and
-//! `keep_current`. Model surfaces build without it.
+//! everything that can lead to a send: `HumanTools`, `Approval::of`, `apply`, `restore`,
+//! `keep_current`, and the write port `WriteDevice` with its `SendError`. Model surfaces build
+//! without it.
 //!
-//! No real phone takes a write yet: `tidy-device` does not implement [`WriteDevice`]. The first
+//! No real phone takes a write yet: `tidy-device` does not implement `WriteDevice`. The first
 //! real write is a later PR and needs the user's approval.
 
 // These pedantic lints would force an attribute or a doc section on nearly every public item.
@@ -42,7 +43,9 @@ pub mod tools;
 
 pub use files::FileStore;
 pub use mem::MemStore;
-pub use port::{MemBackups, NoBackup, SendError, WriteDevice};
+pub use port::{MemBackups, NoBackup};
+#[cfg(feature = "human-gate")]
+pub use port::{SendError, WriteDevice};
 pub use run::{
     ApplyRequest, Approval, Host, RecoverError, Recovered, Report, RestoreOffer, RestoreRequest,
     Stopped, Stores, recover,
