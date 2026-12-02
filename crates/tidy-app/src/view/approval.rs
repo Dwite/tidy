@@ -95,6 +95,22 @@ fn findings(t: &Theme, r: &Review) -> Option<El> {
         .px(PAD)
         .py(12.0)
         .gap(8.0);
+    if !r.problems.is_empty() {
+        let n = r.problems.len();
+        let summary = format!(
+            "{n} problem{} block{} Apply",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "s" } else { "" }
+        );
+        list = list.child(
+            row()
+                .key("problems-summary")
+                .role("heading")
+                .label(summary.clone())
+                .w_full()
+                .child(text(summary).font(ty::BODY_EMPHASIS).color(t.text).wrap()),
+        );
+    }
     let rows = r
         .problems
         .iter()
@@ -384,14 +400,49 @@ fn verdict_style(t: &Theme, v: Verdict) -> (&'static [&'static str], Color) {
     }
 }
 
+/// One of a result's two facts: what the write did, or what the phone shows now.
+fn fact(t: &Theme, key: &str, line: &str) -> El {
+    let (label, value) = line.split_once(": ").unwrap_or(("", line));
+    row()
+        .key(key.to_owned())
+        .role("listitem")
+        .label(line.to_owned())
+        .w_full()
+        .gap(6.0)
+        .items_start()
+        .child(
+            text(format!("{label}:"))
+                .font(ty::BODY_EMPHASIS)
+                .color(t.text),
+        )
+        .child(
+            text(value.to_owned())
+                .font(ty::CALLOUT)
+                .color(t.text_secondary)
+                .wrap()
+                .grow(1.0)
+                .mt(1.0),
+        )
+}
+
 fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     let (icon, tint) = verdict_style(t, f.verdict);
     let mut body = col().key("outcome").w_full().px(PAD).py(12.0).gap(8.0);
+    for (key, line) in [("fact-result", &f.result), ("fact-latest", &f.latest)] {
+        if let Some(line) = line {
+            body = body.child(fact(t, key, line));
+        }
+    }
     if f.verdict == Verdict::NeedsAttention && f.shows.is_some() {
         body = body.child(if f.differences.is_empty() {
-            text("The phone differs from both layouts.")
-                .font(ty::BODY_EMPHASIS)
-                .color(t.text)
+            text(
+                f.differences_note
+                    .clone()
+                    .unwrap_or_else(|| "The phone differs from both layouts.".to_owned()),
+            )
+            .font(ty::BODY_EMPHASIS)
+            .color(t.text)
+            .wrap()
         } else {
             line_list(
                 t,
@@ -446,6 +497,8 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
         );
     }
     let empty = !(f.verdict == Verdict::NeedsAttention && f.shows.is_some())
+        && f.result.is_none()
+        && f.latest.is_none()
         && f.lost.is_empty()
         && f.backup.is_none()
         && f.notes.is_empty();
@@ -460,9 +513,10 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     sheet.child(footer(t, outcome_buttons(t, tidy, f)))
 }
 
-/// Check Phone after an unconfirmed write; Keep or Restore after one that needs attention, both
-/// in the plain look (neither is the safe default); Keep or Check Phone when the phone moved on
-/// from the state the offer showed; else Done.
+/// Check Phone after an unconfirmed write, or while a write's journal is open; Keep or Restore
+/// after one that needs attention, both in the plain look (neither is the safe default), with a
+/// neutral Not Now that leaves the offer for later; Keep or Check Phone, with Not Now, when the
+/// phone moved on from the state the offer showed; else Done.
 fn outcome_buttons(t: &Theme, tidy: &Tidy, f: &Finish) -> Vec<El> {
     let mut buttons = Vec::new();
     if f.verdict == Verdict::Unconfirmed || tidy.needs_check() {
@@ -486,6 +540,14 @@ fn outcome_buttons(t: &Theme, tidy: &Tidy, f: &Finish) -> Vec<El> {
             .default_button(),
         );
     } else if f.verdict == Verdict::NeedsAttention && tidy.can_restore() {
+        buttons.push(button(
+            t,
+            "not-now",
+            "Not Now",
+            Look::Plain,
+            true,
+            |app: &mut Tidy, _| app.close_sheet(),
+        ));
         buttons.push(button(
             t,
             "keep-current",

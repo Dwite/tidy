@@ -19,12 +19,13 @@ tidy-sim = { path = "../tidy-sim" }
 bytes.workspace = true
 getrandom = "0.4"
 thiserror.workspace = true
-# `test-util`: `start_paused`, for `engine::Pace::Instant` (headless tests run a settle window
-# with no real waits).
-tokio = { workspace = true, features = ["rt", "time", "test-util"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 serde_json.workspace = true
+# `test-util`: `start_paused`, for the paused engine clock the headless tests pass as
+# `engine::Pace` (a settle window with no real waits). Tests only: the app never enables it.
+tokio = { workspace = true, features = ["rt", "time", "test-util"] }
 
 [lints]
 workspace = true

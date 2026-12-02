@@ -92,7 +92,7 @@ fn the_screens_render() {
 
     for (dark, theme) in [(false, "light"), (true, "dark")] {
         // Real time, so the shot of the apply in flight catches it in flight.
-        let mut changes = Ui::paced(DemoPhone::new(), dark, SCALE, Pace::Real);
+        let mut changes = Ui::paced(DemoPhone::new(), dark, SCALE, Pace::real());
         changes.edit(tidy_app::scenes::edited);
         changes.settle();
         cam.shoot(&mut changes, &format!("change-list-{theme}"));
@@ -152,5 +152,32 @@ fn the_screens_render() {
         moved.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
         moved.settle();
         cam.shoot(&mut moved, &format!("restore-offer-moved-{theme}"));
+
+        // Review r3 of PR 16: a result and the latest read, apart.
+        let mut after = common::needs_attention_on(dark, SCALE);
+        after
+            .phone
+            .interfere_after_send_reads(2, common::swap_first_two);
+        after.click("restore");
+        after.wait("the restore ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+        after.settle();
+        cam.shoot(&mut after, &format!("restore-moved-on-{theme}"));
+
+        let mut grid = common::unconfirmed_on(common::exact_phone(), dark, SCALE);
+        grid.phone.speak_again();
+        grid.phone
+            .interfere_after_reads(2, |d| common::set_columns(d, 5));
+        grid.click("check-phone");
+        grid.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+        grid.settle();
+        cam.shoot(&mut grid, &format!("check-grid-moved-on-{theme}"));
+
+        let mut unread = common::unconfirmed_on(common::exact_phone(), dark, SCALE);
+        unread.phone.speak_again();
+        unread.phone.fail_read(3);
+        unread.click("check-phone");
+        unread.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+        unread.settle();
+        cam.shoot(&mut unread, &format!("check-unconfirmed-{theme}"));
     }
 }

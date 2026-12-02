@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use rune::{Drag, Live, Phase, Tx};
 use tidy_core::{
-    DockTile, Folder, FolderKey, Inventory, ItemId, Layout, PageKey, Session, Source, Tile,
-    WireFlags, WriteContext, validate,
+    DockTile, Folder, FolderKey, Inventory, ItemId, Layout, Outcome, PageKey, PhoneRead, Session,
+    Source, Tile, WireFlags, WriteContext, validate,
 };
-use tidy_engine::{ApplyId, Approval, RestoreOffer};
+use tidy_engine::{ApplyId, Approval, MemStore, RestoreOffer};
 
 use crate::aim::{self, Aim, Frame, Refusal, Scene, Spot, Target};
 use crate::art::IconCache;
@@ -23,8 +23,8 @@ use crate::engine::{
 use crate::geo::{self, Rect};
 use crate::labels::{each_item, icon_label, item_key};
 use crate::sheet::{
-    Finish, Job, Review, Sheet, Verdict, Work, finish_checked, finish_for, finish_from,
-    finish_moved_offer, needs_check, warning_text,
+    Finish, Job, Latest, Review, Sheet, Verdict, Work, finish_checked, finish_for, finish_from,
+    finish_moved_offer, needs_check, warning_text, with_latest,
 };
 
 /// Pointer travel before a press becomes a lift.
@@ -87,6 +87,15 @@ struct Attention {
     approved: Option<Layout>,
 }
 
+/// A Restore that ended, waiting for the editor to read the phone again: only that read says
+/// whether the phone still shows what the Restore left.
+struct AfterRestore {
+    finish: Finish,
+    outcome: Outcome,
+    /// The newest read the Restore judged: the state its outcome stands for.
+    last_read: Option<PhoneRead>,
+}
+
 /// How many approved drafts the editor keeps, for the differences of a later offer.
 const SENT_KEPT: usize = 8;
 
@@ -122,7 +131,7 @@ pub struct Tidy {
     /// The words and the draft of the offer a Restore in flight spends, in case it does not land.
     restoring: Option<(Finish, Option<Layout>)>,
     /// The outcome of a Restore, waiting for the phone to be read again.
-    restored: Option<Finish>,
+    restored: Option<AfterRestore>,
     /// Lists of the sheet the person expanded past their first lines.
     expanded: Vec<&'static str>,
     notice: Option<Notice>,
@@ -147,7 +156,7 @@ impl Tidy {
         Self::on(
             Backend::Demo(Arc::new(DemoPhone::new())),
             &demo_config(),
-            Pace::Real,
+            Pace::real(),
         )
     }
 
@@ -156,8 +165,20 @@ impl Tidy {
     /// Restore offers the journals hold come back before any write.
     #[must_use]
     pub fn on(backend: Backend, config: &tidy_core::ApplyConfig, pace: Pace) -> Self {
+        Self::with_store(backend, MemStore::default(), config, pace)
+    }
+
+    /// As [`Tidy::on`], with the journals, the write lock and the pin book in `store`. The Demo
+    /// keeps them in memory, so a restart forgets them (see [`EngineHandle::spawn`]).
+    #[must_use]
+    pub fn with_store(
+        backend: Backend,
+        store: MemStore,
+        config: &tidy_core::ApplyConfig,
+        pace: Pace,
+    ) -> Self {
         let loaded = load_blocking(&backend);
-        let engine = EngineHandle::spawn(backend.clone(), *config, pace);
+        let engine = EngineHandle::spawn(backend.clone(), store, *config, pace);
         let mut tidy = Self {
             backend,
             engine,
@@ -309,6 +330,13 @@ impl Tidy {
 
     pub fn set_window_active(&mut self, active: bool) {
         self.window_active = active;
+    }
+
+    /// What the editor's latest read of the phone showed, content and grid: the state an
+    /// approval made now is planned on. `None` while the engine holds the session.
+    #[must_use]
+    pub fn observed(&self) -> Option<PhoneRead> {
+        self.session.as_ref().map(Session::observed)
     }
 
     /// Whether tidy must read the phone (Check Phone) before the next review.
@@ -720,12 +748,12 @@ impl Tidy {
     }
 
     /// The sheet of the open offer, from the editor's latest read of the phone. Its differences
-    /// and its Restore are bound to that read, and only when it is the offer's `seen`: tidy
-    /// never takes another read as the state the offer showed.
+    /// and its Restore are bound to that read, and only when it is the offer's `seen`, content
+    /// and grid: tidy never takes another read as the state the offer showed.
     fn offer_sheet(&self) -> Option<Finish> {
         let a = self.attention.as_ref()?;
         let session = self.session.as_ref()?;
-        let read = session.base_reply().content_digest();
+        let read = session.observed();
         let mut f = if a.finish.verdict == Verdict::NeedsAttention {
             a.finish.clone()
         } else {
@@ -738,12 +766,28 @@ impl Tidy {
             moved.backup = f.backup;
             return Some(moved);
         }
-        f.differences = a.approved.as_ref().map_or_else(Vec::new, |approved| {
-            changes::lines(session.base(), approved, &self.names)
-                .into_iter()
-                .map(|l| l.text)
-                .collect()
-        });
+        // Keys of folders the write made differ between the draft and a read, so the lines
+        // are listed only when the canonical forms differ: the same layout lists nothing.
+        f.differences = a
+            .approved
+            .as_ref()
+            .filter(|approved| tidy_core::canon(session.base()) != tidy_core::canon(approved))
+            .map_or_else(Vec::new, |approved| {
+                changes::lines(session.base(), approved, &self.names)
+                    .into_iter()
+                    .map(|l| l.text)
+                    .collect()
+            });
+        if f.differences.is_empty() {
+            f.differences_note = Some(
+                if a.approved.is_some() {
+                    "The latest read shows the layout you approved, but the reads before it did not agree, so tidy cannot call the write done."
+                } else {
+                    "tidy has no record of the layout you approved for this write, so it cannot list what differs."
+                }
+                .to_owned(),
+            );
+        }
         f.shows = Some(read);
         Some(f)
     }
@@ -782,19 +826,20 @@ impl Tidy {
     }
 
     /// The Restore button. It only runs from the ended sheet that shows the offer, so tidy never
-    /// restores by itself, and only over the phone state that sheet shows: the offer's `seen`,
-    /// which is still the editor's latest read. Otherwise it sends nothing and shows the offer
-    /// again from the latest read. The engine checks the phone against `seen` once more.
+    /// restores by itself, and only over the phone state that sheet shows: the offer's `seen`
+    /// (content and grid), which is still the editor's latest read. Otherwise it sends nothing
+    /// and shows the offer again from the latest read. The engine checks the phone against
+    /// `seen` once more. While a write's journal is open (Check Phone) it does nothing.
     pub fn restore(&mut self) {
         let Sheet::Done(f) = &self.sheet else { return };
-        if f.verdict != Verdict::NeedsAttention {
+        if f.verdict != Verdict::NeedsAttention || self.unchecked {
             return;
         }
         let (Some(a), Some(session)) = (&self.attention, &self.session) else {
             return;
         };
         let seen = a.offer.seen();
-        if f.shows != Some(seen) || session.base_reply().content_digest() != seen {
+        if f.shows != Some(seen) || session.observed() != seen {
             if let Some(again) = self.offer_sheet() {
                 self.show(Sheet::Done(again));
             }
@@ -816,9 +861,12 @@ impl Tidy {
         }));
     }
 
-    /// Keep What's on the Phone: the offer closes in its journal, and writes may go on.
+    /// Keep What's on the Phone: the offer closes in its journal, and writes may go on. While a
+    /// write's journal is open (Check Phone) it does nothing.
     pub fn keep(&mut self) {
-        if !matches!(&self.sheet, Sheet::Done(f) if f.verdict == Verdict::NeedsAttention) {
+        if self.unchecked
+            || !matches!(&self.sheet, Sheet::Done(f) if f.verdict == Verdict::NeedsAttention)
+        {
             return;
         }
         let Some(a) = self.attention.take() else {
@@ -899,17 +947,29 @@ impl Tidy {
                 let Restored {
                     mut report,
                     backup_at,
+                    journal_open,
                 } = *done;
                 let offer = report.take_restore_offer();
-                self.unchecked |= needs_check(&report.outcome, offer.is_some());
-                let finish = finish_from(&report, backup_at.map(time_text));
+                // The Restore's own journal gates the choices, not the offer it tried: while it
+                // stays open, Check Phone first.
+                self.unchecked |= needs_check(&report.outcome, journal_open);
+                let finish = finish_from(
+                    &report,
+                    backup_at.map(time_text),
+                    Latest::Holds,
+                    Job::Restore,
+                );
                 let (words, approved) = self.restoring.take().unzip();
                 self.attention = offer.map(|offer| Attention {
                     offer,
                     finish: words.unwrap_or_else(|| finish.clone()),
                     approved: approved.flatten(),
                 });
-                self.restored = Some(finish);
+                self.restored = Some(AfterRestore {
+                    finish,
+                    outcome: report.outcome.clone(),
+                    last_read: report.last_read(),
+                });
                 if let Some(session) = self.session.take() {
                     self.engine.refresh(session);
                 }
@@ -954,11 +1014,14 @@ impl Tidy {
             session,
             mut report,
             backup_at,
+            journal_open,
         } = done;
+        // The session took the newest read of the window: it is the editor's latest.
+        let latest = Latest::of(Some(session.observed()), report.last_read());
         self.session = Some(session);
         let offer = report.take_restore_offer();
-        self.unchecked |= needs_check(&report.outcome, offer.is_some());
-        let mut finish = finish_from(&report, backup_at.map(time_text));
+        self.unchecked |= needs_check(&report.outcome, journal_open);
+        let mut finish = finish_from(&report, backup_at.map(time_text), latest, Job::Apply);
         let approved = self.applying.take().map(|(base, approved)| {
             finish.lost = changes::lost(&base, &approved, &self.names, report.conflicts());
             approved
@@ -984,15 +1047,36 @@ impl Tidy {
         self.sync();
     }
 
+    /// The read after a Restore. The draft keeps its edits (a refused Restore sent nothing);
+    /// the edits it cannot keep over the read are named. The sheet says what the Restore did
+    /// and, apart from it, whether this read still shows that state.
     fn refreshed(&mut self, done: Refreshed) {
         let Refreshed { session, loaded } = done;
+        let read = loaded.is_ok().then(|| session.observed());
+        // `base` and `draft` still hold the layouts from before the read.
+        let lost = match &loaded {
+            Ok(conflicts) => changes::lost(&self.base, &self.draft, &self.names, conflicts),
+            Err(_) => Vec::new(),
+        };
         self.session = Some(session);
         self.sync();
-        let mut finish = self.restored.take();
-        if let (Err(_), Some(f)) = (&loaded, finish.as_mut()) {
-            f.notes
-                .push("tidy could not read the phone again after the restore.".to_owned());
+        if loaded.is_err() {
+            // What the phone shows after the Restore is not known: read it before anything else.
+            self.unchecked = true;
         }
+        let mut finish = self.restored.take().map(|w| {
+            let mut f = with_latest(
+                w.finish,
+                &w.outcome,
+                Latest::of(read, w.last_read),
+                Job::Restore,
+            );
+            if loaded.is_err() {
+                f.notes
+                    .push("tidy could not read the phone again after the restore.".to_owned());
+            }
+            f
+        });
         // A Restore that did not land leaves its offer open: show it again, from the
         // read just made.
         if let Some(mut again) = self.offer_sheet() {
@@ -1001,7 +1085,8 @@ impl Tidy {
             }
             finish = Some(again);
         }
-        if let Some(f) = finish {
+        if let Some(mut f) = finish {
+            f.lost = lost;
             self.show(Sheet::Done(f));
         }
     }
@@ -1013,10 +1098,8 @@ impl Tidy {
             loaded,
         } = done;
         // The check's own read, the latest: an outcome stands only if it still shows its
-        // content.
-        let latest = loaded
-            .is_ok()
-            .then(|| session.base_reply().content_digest());
+        // state, content and grid.
+        let read = loaded.is_ok().then(|| session.observed());
         self.session = Some(session);
         let Reconciled {
             open,
@@ -1024,8 +1107,8 @@ impl Tidy {
             offers,
         } = reconciled;
         let last = closed.last();
-        let current = last.is_none_or(|c| c.holds.is_none_or(|h| Some(h) == latest));
-        let mut finish = finish_checked(last.map(|c| &c.outcome), current, open);
+        let latest = Latest::of(read, last.and_then(|c| c.holds));
+        let mut finish = finish_checked(last.map(|c| &c.outcome), latest, open);
         match &loaded {
             // `base` and `draft` still hold the layouts from before the check.
             Ok(conflicts) => {

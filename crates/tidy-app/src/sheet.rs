@@ -4,8 +4,12 @@
 //! phone in neither state ends [`Verdict::NeedsAttention`]. The Restore offer lives in the
 //! journals until the person decides: a click on Restore or on Keep, never tidy on its own. The
 //! sheet offers Restore only over the phone state its differences show ([`Finish::shows`]).
+//!
+//! A result names two facts apart ([`Finish::result`], [`Finish::latest`]): what the write did,
+//! as its journal closed it, and whether the editor's latest read still shows that state. The
+//! sheet never calls a write landed or restored when a later read shows another state.
 
-use tidy_core::{AbortReason, ContentDigest, FailKind, Outcome, Recovery, Unverifiable, Warning};
+use tidy_core::{AbortReason, FailKind, Outcome, PhoneRead, Recovery, Seen, Unverifiable, Warning};
 use tidy_engine::Report;
 
 use crate::engine::Stage;
@@ -81,14 +85,45 @@ pub struct Finish {
     /// For `NeedsAttention`: what would make the phone match the layout the person approved, one
     /// line per change.
     pub differences: Vec<String>,
+    /// For `NeedsAttention` with no line in `differences`: why there is none.
+    pub differences_note: Option<String>,
+    /// What the write or the Restore did, as its journal closed it. `None` for an outcome that
+    /// names no phone state.
+    pub result: Option<String>,
+    /// Whether the editor's latest read still shows the state of `result`.
+    pub latest: Option<String>,
     /// Edits the draft could not keep when the editor took the phone's state after the write.
     pub lost: Vec<String>,
     /// When the backup taken before the write was saved, as a person reads a time.
     pub backup: Option<String>,
-    /// For `NeedsAttention`: the content of the phone state the differences show, when it is the
-    /// Restore offer's `seen`. Restore runs only from a sheet that has it, over exactly that
-    /// state. `None`: the sheet shows no state a Restore may send over.
-    pub shows: Option<ContentDigest>,
+    /// For `NeedsAttention`: the phone state the differences show (content and grid), when it
+    /// is the Restore offer's `seen`. Restore runs only from a sheet that has it, over exactly
+    /// that state. `None`: the sheet shows no state a Restore may send over.
+    pub shows: Option<PhoneRead>,
+}
+
+/// What the editor's latest read says of a result's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Latest {
+    /// The latest read shows the state the result stands for, grid included.
+    Holds,
+    /// The latest read shows another state.
+    Differs,
+    /// The read after the result failed: what the phone shows now is not known.
+    Unread,
+}
+
+impl Latest {
+    /// `read`, the editor's latest read (`None`: it failed), against `stands_for`, the state a
+    /// result stands for (`None`: the result names none).
+    #[must_use]
+    pub fn of(read: Option<PhoneRead>, stands_for: Option<PhoneRead>) -> Self {
+        match (read, stands_for) {
+            (None, _) => Self::Unread,
+            (Some(r), Some(s)) if r == s => Self::Holds,
+            _ => Self::Differs,
+        }
+    }
 }
 
 /// A validation warning in words.
@@ -174,6 +209,9 @@ fn finish(verdict: Verdict, title: &str, detail: &str) -> Finish {
         detail: detail.to_owned(),
         notes: Vec::new(),
         differences: Vec::new(),
+        differences_note: None,
+        result: None,
+        latest: None,
         lost: Vec::new(),
         backup: None,
         shows: None,
@@ -182,30 +220,135 @@ fn finish(verdict: Verdict, title: &str, detail: &str) -> Finish {
 
 /// The sheet's words for an ended write. The warnings of the write are not repeated: the review
 /// showed them before Apply. The caller fills in the differences and the lost edits.
+///
+/// `latest` says whether the editor's latest read shows the state the report stands for
+/// ([`Report::last_read`]); `job` is the kind of write. A window that ended `Changed` lists what
+/// each of its reads showed.
 #[must_use]
-pub fn finish_from(report: &Report, backup_at: Option<String>) -> Finish {
-    let mut out = finish_for(&report.outcome);
+pub fn finish_from(report: &Report, backup_at: Option<String>, latest: Latest, job: Job) -> Finish {
+    let mut out = with_latest(finish_for(&report.outcome), &report.outcome, latest, job);
     out.backup = backup_at.filter(|_| report.backup.is_some());
+    if matches!(
+        report.outcome,
+        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+    ) && let Some(history) = read_history(report.reads(), job)
+    {
+        out.notes.insert(0, history);
+    }
     out
 }
 
-/// Whether tidy must read the phone before it plans another write: a write may have landed
-/// unseen, or an earlier one is still open. A write that left the phone changed and holds no
-/// Restore offer yet (`offered: false`) is one: its journal stays pending (a read of its window
-/// failed, or the store did), so only Check Phone can close it and make the offer.
-#[must_use]
-pub fn needs_check(outcome: &Outcome, offered: bool) -> bool {
-    match outcome {
-        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)) => !offered,
-        Outcome::Failed(
-            FailKind::RecoveryRequired(_)
-            | FailKind::DeviceChanged
-            | FailKind::Inconclusive(_)
-            | FailKind::PinsUnknown,
-        )
-        | Outcome::Aborted(AbortReason::Unresolved) => true,
-        _ => false,
+/// The reads of a settle window in words: `read 1 showed …; read 2 showed …`.
+fn read_history(reads: &[Seen], job: Job) -> Option<String> {
+    if reads.is_empty() {
+        return None;
     }
+    let target = if job == Job::Restore {
+        "the backup"
+    } else {
+        "your new layout"
+    };
+    let parts: Vec<String> = reads
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let what = match r {
+                Seen::Match { .. } => target,
+                Seen::Unchanged => "the Home Screen from before the write",
+                Seen::Mismatch => "a Home Screen that is neither",
+                Seen::Inconclusive(_) => "a Home Screen tidy could not judge",
+                Seen::Unreadable => "no answer",
+            };
+            format!("read {} showed {what}", i + 1)
+        })
+        .collect();
+    let agree = reads
+        .windows(2)
+        .all(|w| std::mem::discriminant(&w[0]) == std::mem::discriminant(&w[1]));
+    Some(format!(
+        "What tidy read after the send: {}.{}",
+        parts.join("; "),
+        if agree {
+            ""
+        } else {
+            " The reads did not agree, so tidy cannot call it done."
+        }
+    ))
+}
+
+/// The two facts of a result: what the write did (from its journal), and whether the latest
+/// read still shows it. A result whose state a later read contradicts, or that no read
+/// confirms, is history: the title and the colour say what the phone shows now.
+#[must_use]
+pub fn with_latest(mut f: Finish, outcome: &Outcome, latest: Latest, job: Job) -> Finish {
+    let (word, result) = match (outcome, job) {
+        (Outcome::Verified { .. }, _) => (
+            "Write",
+            "Verified. The reads after the send showed your new layout.",
+        ),
+        (Outcome::Restored { .. }, _) => (
+            "Restore",
+            "Verified. The reads after the send showed the backup.",
+        ),
+        (Outcome::NotApplied, Job::Restore) => (
+            "Restore",
+            "Not applied. The reads after the send showed the Home Screen from before it.",
+        ),
+        (Outcome::NotApplied, _) => (
+            "Write",
+            "Not applied. The reads after the send showed the Home Screen from before it.",
+        ),
+        _ => return f,
+    };
+    f.result = Some(format!("{word} result: {result}"));
+    f.latest = Some(
+        match latest {
+            Latest::Holds => "Phone now: the latest read still shows it.",
+            Latest::Differs => "Phone now: the latest read shows a different Home Screen.",
+            Latest::Unread => "Phone now: unconfirmed. tidy could not read the phone after that.",
+        }
+        .to_owned(),
+    );
+    let after = if word == "Restore" {
+        "the restore"
+    } else {
+        "the write"
+    };
+    match latest {
+        Latest::Holds => {}
+        Latest::Differs => {
+            f.verdict = Verdict::MovedOn;
+            f.title = format!("The Home Screen changed after {after}");
+            "The phone shows a different Home Screen now. The editor shows what the phone holds now."
+                .clone_into(&mut f.detail);
+        }
+        Latest::Unread => {
+            f.verdict = Verdict::Unconfirmed;
+            "tidy could not read the phone again".clone_into(&mut f.title);
+            f.detail = format!(
+                "The journal of {after} is closed, but what the phone shows now is not confirmed. Click Check Phone to read it."
+            );
+        }
+    }
+    f
+}
+
+/// Whether tidy must read the phone before it plans another write: a write may have landed
+/// unseen, or an earlier one is still open. A write whose own journal stays open
+/// (`journal_open`: a read of its window failed, or the store did) is one, whatever its outcome
+/// and whatever offer the report shows: only Check Phone can close that journal.
+#[must_use]
+pub fn needs_check(outcome: &Outcome, journal_open: bool) -> bool {
+    journal_open
+        || matches!(
+            outcome,
+            Outcome::Failed(
+                FailKind::RecoveryRequired(Recovery::Unreadable)
+                    | FailKind::DeviceChanged
+                    | FailKind::Inconclusive(_)
+                    | FailKind::PinsUnknown,
+            ) | Outcome::Aborted(AbortReason::Unresolved)
+        )
 }
 
 /// The sheet of a Restore offer whose `seen` state the editor does not hold: the phone changed
@@ -276,7 +419,7 @@ pub fn finish_for(outcome: &Outcome) -> Finish {
         Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)) => finish(
             Verdict::NeedsAttention,
             "The phone needs your attention",
-            "The phone shows neither the old Home Screen nor your new one. tidy does not undo it by itself. The backup from before the write is saved.",
+            "tidy's reads after the write did not all show your new Home Screen, nor all the old one. tidy does not undo anything by itself. The backup from before the write is saved.",
         ),
         Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)) => finish(
             Verdict::Unconfirmed,
@@ -301,11 +444,12 @@ pub fn finish_for(outcome: &Outcome) -> Finish {
 }
 
 /// The sheet's words after Check Phone. `outcome` is how the open write ended, if one was open;
-/// `current` is whether the check's own read, the latest, still shows the content that outcome
-/// stands for; `open` is whether a write stays open because the phone did not answer. An
-/// outcome a later read contradicts is history: the sheet never shows it as the phone's state.
+/// `latest` is whether the check's own read, the latest, still shows the state that outcome
+/// stands for (content and grid); `open` is whether a write stays open because the phone did
+/// not answer. An outcome a later read contradicts is history: the sheet never shows it as the
+/// phone's state. A check whose own read failed says the phone's state is unconfirmed.
 #[must_use]
-pub fn finish_checked(outcome: Option<&Outcome>, current: bool, open: bool) -> Finish {
+pub fn finish_checked(outcome: Option<&Outcome>, latest: Latest, open: bool) -> Finish {
     if open {
         return finish(
             Verdict::Unconfirmed,
@@ -313,33 +457,37 @@ pub fn finish_checked(outcome: Option<&Outcome>, current: bool, open: bool) -> F
             "The earlier write stays open. Reconnect the phone, then click Check Phone again. tidy writes nothing until it has read it.",
         );
     }
-    if !current
-        && matches!(
-            outcome,
-            Some(Outcome::Verified { .. } | Outcome::Restored { .. } | Outcome::NotApplied)
-        )
-    {
-        return finish(
-            Verdict::MovedOn,
-            "The Home Screen changed after the write",
-            "The earlier write is closed, but the phone shows a different Home Screen now. The editor shows what the phone holds now.",
-        );
-    }
+    let job = Job::Check;
     match outcome {
-        Some(o @ Outcome::Verified { .. }) => Finish {
-            notes: finish_for(o).notes,
-            ..finish(
-                Verdict::Verified,
-                "The write landed",
-                "tidy read the phone: it shows the Home Screen you approved.",
-            )
-        },
-        Some(Outcome::NotApplied) => finish(
-            Verdict::NotApplied,
-            "The write did not land",
-            "tidy read the phone: it kept its old Home Screen. Your edits are still here.",
+        Some(o @ Outcome::Verified { .. }) => with_latest(
+            Finish {
+                notes: finish_for(o).notes,
+                ..finish(
+                    Verdict::Verified,
+                    "The write landed",
+                    "tidy read the phone: it shows the Home Screen you approved.",
+                )
+            },
+            o,
+            latest,
+            job,
         ),
-        Some(o) => finish_for(o),
+        Some(o @ Outcome::NotApplied) => with_latest(
+            finish(
+                Verdict::NotApplied,
+                "The write did not land",
+                "tidy read the phone: it kept its old Home Screen. Your edits are still here.",
+            ),
+            o,
+            latest,
+            job,
+        ),
+        Some(o) => with_latest(finish_for(o), o, latest, job),
+        None if latest == Latest::Unread => finish(
+            Verdict::Unconfirmed,
+            "tidy could not read the phone",
+            "No write was left open, but the read after the check failed: the editor shows the last read it has. Click Check Phone to read it again.",
+        ),
         None => finish(
             Verdict::AlreadyApplied,
             "Phone checked",

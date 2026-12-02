@@ -27,7 +27,19 @@ fn the_demo_phone_loads_and_a_move_applies_and_verifies() {
     let phone = Arc::new(DemoPhone::new());
     let backend = Backend::Demo(phone.clone());
     let mut loaded = load_blocking(&backend).expect("the demo loads");
-    let engine = EngineHandle::spawn(backend, demo_config(), Pace::Instant);
+    let paused = Pace::with(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a paused runtime")
+    });
+    let engine = EngineHandle::spawn(
+        backend,
+        tidy_engine::MemStore::default(),
+        demo_config(),
+        paused,
+    );
 
     let layout = loaded.session.layout().clone();
     let item = layout.pages()[0]

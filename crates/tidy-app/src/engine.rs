@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use rune::Waker;
 use tidy_core::{
-    ApplyConfig, BackupId, Backups, BundleId, Conflict, ContentDigest, Device, DeviceError,
-    DeviceInfo, HelperList, Inventory, Looks, Outcome, PageUuid, PngBytes, PrivateText,
+    ApplyConfig, BackupId, Backups, BundleId, Conflict, Device, DeviceError, DeviceInfo,
+    HelperList, Inventory, Looks, Outcome, PageUuid, PhoneRead, PngBytes, PrivateText,
     RawInventory, RawMetrics, RawReply, ReadbackPolicy, Session, Udid, WireFlags, decode_inventory,
     pending,
 };
@@ -104,16 +104,22 @@ pub struct Applied {
     pub report: Report,
     /// When the backup of the report was saved.
     pub backup_at: Option<SystemTime>,
+    /// The write's own journal has no end, or could not be read: only Check Phone closes it.
+    pub journal_open: bool,
 }
 
 pub struct Restored {
     pub report: Report,
     pub backup_at: Option<SystemTime>,
+    /// The Restore's own journal has no end, or could not be read. The offer it tried may
+    /// still be open in its source's journal; it waits for Check Phone all the same.
+    pub journal_open: bool,
 }
 
 pub struct Refreshed {
     pub session: Session,
-    pub loaded: Result<(), LoadError>,
+    /// The read, with the edits the draft could not keep over it.
+    pub loaded: Result<Vec<Conflict>, LoadError>,
 }
 
 /// What one recovery left: the writes it closed, whether one stays open, and every Restore
@@ -130,14 +136,15 @@ pub struct Reconciled {
     pub offers: Vec<RestoreOffer>,
 }
 
-/// A write a recovery closed, and the phone content its outcome stands for.
+/// A write a recovery closed, and the phone state its outcome stands for.
 pub struct Closed {
     pub outcome: Outcome,
-    /// The content the outcome says the phone held at the end of the recovery's window: the
-    /// target after `Verified` or `Restored`, the state before after `NotApplied`. `None` when
-    /// the outcome names no content. A later read that shows other content makes the outcome
-    /// history, not the phone's state.
-    pub holds: Option<ContentDigest>,
+    /// The state the outcome says the phone held at the end of the recovery's window, content
+    /// and grid: the target after `Verified` or `Restored`, the state before after
+    /// `NotApplied`, each on the write's grid (recovery judges every read on that grid only).
+    /// `None` when the outcome names no state. A later read that shows another state, another
+    /// grid included, makes the outcome history, not the phone's state.
+    pub holds: Option<PhoneRead>,
 }
 
 /// Check Phone: the open writes closed by reading the phone, then the phone read again.
@@ -181,15 +188,34 @@ enum Command {
     Check(Session),
 }
 
-/// How the engine thread's clock runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pace {
+/// How the engine thread's clock runs: it builds the thread's tokio runtime.
+///
+/// The app runs on real time ([`Pace::real`]). A headless test passes a runtime on a paused
+/// clock that jumps to the next timer whenever the engine waits (tokio's `start_paused`, from
+/// its `test-util` feature), so a settle window takes no real time and every read and send
+/// keeps its order. Only the test enables that feature: the app never builds such a runtime.
+pub struct Pace(Box<dyn FnOnce() -> tokio::runtime::Runtime + Send>);
+
+impl Pace {
     /// Real time: every wait of the settle window takes as long as it says.
-    Real,
-    /// A paused clock that jumps to the next timer whenever the engine waits (tokio's
-    /// auto-advance), so a settle window takes no real time. The order of every read and send
-    /// stays the same. For headless tests.
-    Instant,
+    ///
+    /// # Panics
+    /// The runtime is built on the engine thread; it panics there when the OS refuses it.
+    #[must_use]
+    pub fn real() -> Self {
+        Self::with(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a current-thread runtime")
+        })
+    }
+
+    /// The runtime `build` returns. It must run timers on the current thread.
+    #[must_use]
+    pub fn with(build: impl FnOnce() -> tokio::runtime::Runtime + Send + 'static) -> Self {
+        Self(Box::new(build))
+    }
 }
 
 /// How the Demo apply paces itself: the shortest settle window the engine accepts (two reads
@@ -419,14 +445,19 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    /// Start the thread for `backend`, applying with `config` on a clock that runs at `pace`.
-    /// The thread first runs a recovery ([`Event::Recovered`]): the Restore offers the journals
-    /// hold, and writes a crash left open.
+    /// Start the thread for `backend`, with its journals, lock and pin book in `store`,
+    /// applying with `config` on a clock that runs at `pace`. The thread first runs a recovery
+    /// ([`Event::Recovered`]): the Restore offers the journals hold, and writes a crash left
+    /// open.
+    ///
+    /// The Demo's store is in memory: a restart of the app forgets its journals, and with them
+    /// any open Restore offer. That is right for the Demo, whose phone starts again from its
+    /// seed: an offer of the last run names a state that phone no longer holds.
     ///
     /// # Panics
     /// When the OS refuses to start a thread.
     #[must_use]
-    pub fn spawn(backend: Backend, config: ApplyConfig, pace: Pace) -> Self {
+    pub fn spawn(backend: Backend, store: MemStore, config: ApplyConfig, pace: Pace) -> Self {
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let waker = Arc::new(Mutex::new(None));
@@ -437,7 +468,7 @@ impl EngineHandle {
         std::thread::Builder::new()
             .name("tidy-engine".to_owned())
             .spawn(move || match backend {
-                Backend::Demo(phone) => run(&phone, &config, pace, &notify, &command_rx),
+                Backend::Demo(phone) => run(&phone, &store, &config, pace, &notify, &command_rx),
             })
             .expect("the engine thread starts");
         let _ = commands.send(Command::Recover);
@@ -466,7 +497,7 @@ impl EngineHandle {
         let _ = self.commands.send(Command::Keep(offer));
     }
 
-    /// Read the phone again into `session`, after a Restore.
+    /// Read the phone again into `session` after a Restore, keeping its edits.
     pub fn refresh(&self, session: Session) {
         let _ = self.commands.send(Command::Refresh(session));
     }
@@ -485,17 +516,13 @@ impl EngineHandle {
 
 fn run(
     phone: &Arc<DemoPhone>,
+    store: &MemStore,
     config: &ApplyConfig,
     pace: Pace,
     notify: &Notifier,
     rx: &Receiver<Command>,
 ) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .start_paused(pace == Pace::Instant)
-        .build()
-        .expect("a current-thread runtime");
-    let store = MemStore::default();
+    let rt = (pace.0)();
     let backups = WatchedBackups {
         inner: MemBackups::new(),
         notify: notify.clone(),
@@ -509,11 +536,11 @@ fn run(
             reads_after_send: AtomicU8::new(0),
             restoring: AtomicBool::new(matches!(command, Command::Restore(_))),
         };
-        let stores = Stores::new(&backups, &store);
+        let stores = Stores::new(&backups, store);
         match command {
             Command::Recover => {
                 let udid = watched.info().udid.clone();
-                let reconciled = rt.block_on(reconcile(&watched, &store, &stores, &udid, config));
+                let reconciled = rt.block_on(reconcile(&watched, store, &stores, &udid, config));
                 notify.send(Event::Recovered(Box::new(reconciled)));
             }
             Command::Keep(offer) => {
@@ -524,11 +551,21 @@ fn run(
                 notify.send(Event::Kept(kept));
             }
             Command::Apply(job) => {
-                let applied = rt.block_on(apply_one(&watched, &backups, &stores, config, job));
+                let mut applied = rt.block_on(apply_one(&watched, &backups, &stores, config, job));
+                applied.journal_open = journal_open(store, &watched.info().udid, &applied.id);
                 notify.send(Event::Applied(Box::new(applied)));
             }
             Command::Restore(job) => {
-                let restored = rt.block_on(restore_one(&watched, &backups, &stores, config, job));
+                let id = next_apply_id();
+                let mut restored = rt.block_on(restore_one(
+                    &watched,
+                    &backups,
+                    &stores,
+                    config,
+                    id.clone(),
+                    job,
+                ));
+                restored.journal_open = journal_open(store, &watched.info().udid, &id);
                 notify.send(Event::Restored(Box::new(restored)));
             }
             Command::Refresh(session) => {
@@ -536,11 +573,19 @@ fn run(
                 notify.send(Event::Refreshed(Box::new(refreshed)));
             }
             Command::Check(session) => {
-                let checked = rt.block_on(check_one(&watched, &store, &stores, config, session));
+                let checked = rt.block_on(check_one(&watched, store, &stores, config, session));
                 notify.send(Event::Checked(Box::new(checked)));
             }
         }
     }
+}
+
+/// Whether the journal `id` is open: it has an intent and no end, or it cannot be read. A write
+/// that never began a journal (refused before its intent) has none, and is not open.
+fn journal_open(journals: &dyn Journals, udid: &Udid, id: &ApplyId) -> bool {
+    journals
+        .records(udid, id)
+        .map_or(true, |records| pending(&records).is_some())
 }
 
 async fn apply_one<D: WriteDevice>(
@@ -585,6 +630,7 @@ async fn apply_one<D: WriteDevice>(
         session,
         report,
         backup_at,
+        journal_open: true,
     }
 }
 
@@ -593,6 +639,7 @@ async fn restore_one<D: WriteDevice>(
     backups: &WatchedBackups,
     stores: &Stores<'_, WatchedBackups>,
     config: &ApplyConfig,
+    id: ApplyId,
     job: RestoreJob,
 ) -> Restored {
     let mut ids = page_ids();
@@ -601,7 +648,7 @@ async fn restore_one<D: WriteDevice>(
         dev,
         stores,
         RestoreRequest {
-            id: next_apply_id(),
+            id,
             offer: job.offer,
             flags: WireFlags::default(),
             policy: ReadbackPolicy::default(),
@@ -618,11 +665,15 @@ async fn restore_one<D: WriteDevice>(
     .await
     .expect("no stop was asked");
     let backup_at = backups.saved_at(report.backup.as_ref());
-    Restored { report, backup_at }
+    Restored {
+        report,
+        backup_at,
+        journal_open: true,
+    }
 }
 
 /// Run a recovery and sort what it found for the app. Each journal pending before it names the
-/// content its outcome stands for, from its intent.
+/// state its outcome stands for, from its intent: a content on the write's grid.
 async fn reconcile<D: WriteDevice>(
     dev: &Watched<D>,
     journals: &dyn Journals,
@@ -630,13 +681,17 @@ async fn reconcile<D: WriteDevice>(
     udid: &Udid,
     config: &ApplyConfig,
 ) -> Reconciled {
-    let was_pending: HashMap<ApplyId, (ContentDigest, ContentDigest)> = journals
+    let was_pending: HashMap<ApplyId, (PhoneRead, PhoneRead)> = journals
         .applies(udid)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|id| {
             let p = pending(&journals.records(udid, &id).ok()?)?;
-            Some((id, (p.before, p.target)))
+            let on_grid = |content| PhoneRead {
+                content,
+                grid: p.grid,
+            };
+            Some((id, (on_grid(p.before), on_grid(p.target))))
         })
         .collect();
     let Ok(recovered) = tidy_engine::recover(dev, stores, udid, config).await else {
@@ -699,13 +754,15 @@ async fn check_one<D: WriteDevice>(
     }
 }
 
+/// Read the phone again after a Restore, keeping the draft's edits: a Restore the engine
+/// refused sent nothing, and the edits the person made since the offer stay theirs.
 async fn refresh_one<D: WriteDevice>(dev: &Watched<D>, mut session: Session) -> Refreshed {
     let loaded = async {
         let grid = dev.read_grid().await.map_err(|_| LoadError::Device)?;
         let reply = dev.read_icon_state().await.map_err(|_| LoadError::Device)?;
         session
-            .reread(&reply, Arc::new(grid))
-            .map(|_| ())
+            .reread_keeping_edits(&reply, Arc::new(grid))
+            .map(|(_, conflicts)| conflicts)
             .map_err(|_| LoadError::Decode)
     }
     .await;

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tidy_core::{
-    BundleId, Detail, Device, DeviceError, DeviceInfo, Looks, PngBytes, RawInventory, RawMessage,
-    RawMetrics, RawReply, Transport, Udid,
+    BundleId, Detail, Device, DeviceError, DeviceInfo, Grid, Looks, PhoneRead, PngBytes,
+    RawInventory, RawMessage, RawMetrics, RawReply, Transport, Udid,
 };
 use tidy_engine::{SendError, WriteDevice};
 use tidy_sim::fixture::add_app_predictions_if;
@@ -44,12 +44,29 @@ struct Script {
     fail_in: Option<usize>,
 }
 
+/// One `setIconState` that reached the phone: the state it went over, and the state it left
+/// before any scripted change. For tests that check what a send was bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendRecord {
+    pub over: PhoneRead,
+    pub left: PhoneRead,
+}
+
 /// The Demo phone. No file, no network, no real phone.
 pub struct DemoPhone {
     sim: Mutex<SimSession<NoFaults>>,
     info: DeviceInfo,
     looks: Looks,
     script: Mutex<Script>,
+    sent: Mutex<Vec<SendRecord>>,
+}
+
+/// The state the sim holds now, as a read would show it. No read is recorded.
+fn state_of(dev: &tidy_sim::SimDevice) -> PhoneRead {
+    let reply = RawReply::parse(Bytes::from(dev.peek_icon_state())).expect("the sim's plist");
+    let metrics = RawReply::parse(Bytes::from(dev.metrics())).expect("the sim's metrics");
+    let grid = Grid::from_metrics(&RawMetrics::new(metrics)).expect("the sim's grid");
+    PhoneRead::of(&reply, &grid)
 }
 
 fn transport(e: impl std::fmt::Display) -> DeviceError {
@@ -82,7 +99,23 @@ impl DemoPhone {
             },
             looks: Looks::new(),
             script: Mutex::new(Script::default()),
+            sent: Mutex::new(Vec::new()),
         }
+    }
+
+    /// What the phone shows now, content and grid. No read is recorded.
+    #[must_use]
+    pub fn observe(&self) -> PhoneRead {
+        state_of(self.sim().device())
+    }
+
+    /// Every `setIconState` that reached the phone, oldest first.
+    #[must_use]
+    pub fn sent(&self) -> Vec<SendRecord> {
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn sim(&self) -> MutexGuard<'_, SimSession<NoFaults>> {
@@ -125,6 +158,16 @@ impl DemoPhone {
     /// After the next send, read number `n` of the Home Screen (from 1) fails, once.
     pub fn fail_read_after_send(&self, n: usize) {
         self.script().fail_read_after_send = Some(n);
+    }
+
+    /// Forget every scripted change and read failure that has not run yet.
+    pub fn forget_script(&self) {
+        *self.script() = Script::default();
+    }
+
+    /// Read number `n` of the Home Screen from now on (from 1) fails, once.
+    pub fn fail_read(&self, n: usize) {
+        self.script().fail_in = Some(n);
     }
 
     /// The next send is lost: the phone keeps its state, and the runner learns only that the
@@ -286,11 +329,17 @@ impl WriteDevice for DemoPhone {
             .connect()
             .map_err(|e| SendError::NotSent(transport(e)))?;
         self.looks.saw_other();
+        let over = state_of(sim.device());
         let kept = lose.then(|| sim.device().state().clone());
         let sent = sim.set_icon_state(conn, framed);
         if let Some(state) = kept {
             *sim.device_mut().state_mut() = state;
         }
+        let left = state_of(sim.device());
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(SendRecord { over, left });
         if let Some(change) = after {
             change(sim.device_mut());
         }

@@ -8,5 +8,5 @@
 mod phone;
 mod seed;
 
-pub use phone::{DEMO_NAME, DemoPhone};
+pub use phone::{DEMO_NAME, DemoPhone, SendRecord};
 pub use seed::seed;

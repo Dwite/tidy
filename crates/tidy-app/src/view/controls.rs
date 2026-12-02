@@ -38,12 +38,13 @@ pub fn button<S: 'static>(
             t.control,
             t.control,
         ),
+        // Hover and press darken the fill, so the white label never drops below 4.5:1.
         Look::Primary => (
-            t.accent,
+            t.accent_fill,
             Color::WHITE,
             Color::TRANSPARENT,
-            t.accent.mix(Color::WHITE, 0.14),
-            t.accent.mix(Color::BLACK, 0.16),
+            t.accent_fill.mix(Color::BLACK, 0.08),
+            t.accent_fill.mix(Color::BLACK, 0.18),
         ),
         Look::Plain => (t.control, t.text, t.control_border, t.hover, t.pressed),
         Look::Quiet => (

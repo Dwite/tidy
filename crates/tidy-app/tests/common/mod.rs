@@ -9,10 +9,25 @@ use tidy_app::demo::DemoPhone;
 use tidy_app::engine::{Backend, Pace, demo_config};
 use tidy_app::state::Tidy;
 use tidy_app::view::{WINDOW, spec};
+use tidy_engine::MemStore;
 
 pub struct Ui {
     pub rt: Runtime<Tidy>,
     pub phone: Arc<DemoPhone>,
+    /// The engine's journals, lock and pin book, shared with the engine thread.
+    pub store: MemStore,
+}
+
+/// The engine clock of headless tests: tokio's paused clock, which jumps to the next timer
+/// whenever the engine waits. A settle window takes no real time, in the same order.
+pub fn instant() -> Pace {
+    Pace::with(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a paused runtime")
+    })
 }
 
 impl Ui {
@@ -25,20 +40,26 @@ impl Ui {
     }
 
     pub fn scaled(phone: DemoPhone, dark: bool, scale: f32) -> Self {
-        Self::paced(phone, dark, scale, Pace::Instant)
+        Self::paced(phone, dark, scale, instant())
     }
 
     /// The Demo app with the Demo's settle window (two reads over 6 s) on an engine clock at
-    /// `pace`: `Instant` runs the window with no real waits, in the same order.
+    /// `pace`: [`instant`] runs the window with no real waits, in the same order.
     pub fn paced(phone: DemoPhone, dark: bool, scale: f32, pace: Pace) -> Self {
         // Bundled fonts only, so text measures the same on every host. A run that wants the
         // system font for its pictures sets TIDY_SYSTEM_FONTS.
         rune::text::set_system_fonts(std::env::var_os("TIDY_SYSTEM_FONTS").is_some());
         let phone = Arc::new(phone);
         let mut rt = rune::App::new(spec()).headless_runtime(WINDOW, Env::new(dark, scale));
-        rt.state = Tidy::on(Backend::Demo(phone.clone()), &demo_config(), pace);
+        let store = MemStore::default();
+        rt.state = Tidy::with_store(
+            Backend::Demo(phone.clone()),
+            store.clone(),
+            &demo_config(),
+            pace,
+        );
         rt.frame(0.0);
-        Self { rt, phone }
+        Self { rt, phone, store }
     }
 
     /// Advance `n` frames of a 60th of a second.
@@ -244,4 +265,87 @@ pub fn phone_missing_apps() -> DemoPhone {
 pub fn on_screen(ui: &Ui, key: &str) -> bool {
     ui.element(key)
         .is_some_and(|e| e.rect[1] >= 0.0 && e.rect[1] + e.rect[3] <= WINDOW.1)
+}
+
+/// The phone's Home Screen grid becomes `cols` columns wide; every icon list stays as it is.
+pub fn set_columns(dev: &mut tidy_sim::SimDevice, cols: u8) {
+    let g = dev.state().grid;
+    dev.state_mut().grid =
+        tidy_sim::model::Grid::new(cols, g.rows(), g.dock(), g.folder_cols(), g.folder_rows())
+            .expect("a valid grid");
+}
+
+/// An apply whose write leaves page 1 in an order nobody asked for: the sheet ends on
+/// `NeedsAttention` with a Restore offer.
+pub fn needs_attention() -> Ui {
+    needs_attention_on(false, 1.0)
+}
+
+/// [`needs_attention`] in light or dark, at `scale`.
+pub fn needs_attention_on(dark: bool, scale: f32) -> Ui {
+    let mut ui = Ui::scaled(DemoPhone::new(), dark, scale);
+    ui.edit(tidy_app::scenes::edited);
+    ui.phone.interfere_after_send(reverse_first_page);
+    ui.click("review");
+    ui.click("apply");
+    ui.wait("the apply ends", |s| {
+        matches!(s.sheet(), tidy_app::sheet::Sheet::Done(_))
+    });
+    assert_eq!(verdict(&ui), Some(tidy_app::sheet::Verdict::NeedsAttention));
+    assert!(ui.has("restore") && ui.has("keep-current"));
+    ui
+}
+
+/// A Demo phone that keeps a write exactly as sent, so a check by exact content can prove it.
+pub fn exact_phone() -> DemoPhone {
+    DemoPhone::with_state(tidy_app::demo::seed(), tidy_sim::Quirks::ideal())
+}
+
+/// An apply whose write lands, and then the phone stops answering: the sheet ends on
+/// `Unconfirmed`, and the journal of the write stays open.
+pub fn unconfirmed(phone: DemoPhone) -> Ui {
+    unconfirmed_on(phone, false, 1.0)
+}
+
+/// [`unconfirmed`] in light or dark, at `scale`.
+pub fn unconfirmed_on(phone: DemoPhone, dark: bool, scale: f32) -> Ui {
+    let mut ui = Ui::scaled(phone, dark, scale);
+    ui.edit(tidy_app::scenes::edited);
+    ui.phone.go_silent_after_send();
+    ui.click("review");
+    ui.click("apply");
+    ui.wait("the apply ends", |s| {
+        matches!(s.sheet(), tidy_app::sheet::Sheet::Done(_))
+    });
+    assert_eq!(verdict(&ui), Some(tidy_app::sheet::Verdict::Unconfirmed));
+    assert_eq!(ui.phone.sends(), 1);
+    ui
+}
+
+/// The ended sheet's title and detail, in lower case.
+pub fn headline(ui: &Ui) -> String {
+    match ui.rt.state.sheet() {
+        tidy_app::sheet::Sheet::Done(f) => format!("{} {}", f.title, f.detail).to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// The first icon of the dock in the draft.
+pub fn first_dock_icon(tidy: &Tidy) -> tidy_core::ItemId {
+    tidy.draft()
+        .dock()
+        .iter()
+        .find_map(|t| match t {
+            tidy_core::DockTile::Icon(i) => Some(i.id().clone()),
+            tidy_core::DockTile::Folder(_) => None,
+        })
+        .expect("an icon in the dock")
+}
+
+/// The page of the draft that holds `item`, from 0.
+pub fn page_of(tidy: &Tidy, item: &tidy_core::ItemId) -> Option<usize> {
+    tidy.draft()
+        .pages()
+        .iter()
+        .position(|p| p.tiles().iter().any(|t| &t.id() == item))
 }

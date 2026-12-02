@@ -17,6 +17,8 @@ pub struct Theme {
     pub text_secondary: Color,
     pub text_tertiary: Color,
     pub accent: Color,
+    /// The fill of the primary button: dark enough that its white label reads at 4.5:1 or more.
+    pub accent_fill: Color,
     pub accent_text: Color,
     pub accent_soft: Color,
     /// A selected sidebar row while the window is in the background.
@@ -56,6 +58,7 @@ impl Theme {
                 text_secondary: oklcha(0.96, 0.002, 270.0, 0.62),
                 text_tertiary: oklcha(0.96, 0.002, 270.0, 0.38),
                 accent: oklch(0.64, 0.19, 256.0),
+                accent_fill: oklch(0.55, 0.19, 256.0),
                 accent_text: oklch(0.75, 0.15, 250.0),
                 accent_soft: oklcha(0.64, 0.19, 256.0, 0.22),
                 selection_inactive: oklcha(1.0, 0.0, 0.0, 0.12),
@@ -93,6 +96,7 @@ impl Theme {
                 text_secondary: oklcha(0.22, 0.008, 265.0, 0.62),
                 text_tertiary: oklcha(0.22, 0.008, 265.0, 0.4),
                 accent: oklch(0.6, 0.2, 257.0),
+                accent_fill: oklch(0.54, 0.2, 257.0),
                 accent_text: oklch(0.55, 0.2, 257.0),
                 accent_soft: oklcha(0.6, 0.2, 257.0, 0.13),
                 selection_inactive: oklcha(0.0, 0.0, 0.0, 0.1),
