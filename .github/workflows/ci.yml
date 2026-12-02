@@ -38,6 +38,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo deny --locked check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: The model side builds without human-gate (O§9)
+        run: cargo check --locked -p tidy-model-side -p tidy-engine
       - name: The real-phone read test compiles (it runs only with a phone, by hand)
         if: runner.os == 'macOS'
         run: cargo check --locked -p tidy-device --features usb-read-tests --tests

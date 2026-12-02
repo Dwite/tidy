@@ -1,0 +1,467 @@
+//! The tools layer (O§9) on the fake SpringBoard: the model side never sends, a request moves
+//! only by a human, and an approval binds the phone state the proposal was planned on.
+//!
+//! The sim's own log of `setIconState` commands is the oracle for "nothing was sent".
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{SimPhone, demo_phone, now, uuids};
+use serde_json::{Value, json};
+use tidy_engine::tools::{
+    DEFAULT_TTL, ProposalId, ProposeArgs, RequestId, RequestState, RequestView, WriteSettings,
+};
+use tidy_engine::{
+    ApplyError, ApprovalQueue, ApprovalVia, Grant, Host, HumanTools, MemBackups, MemStore,
+    ModelTools, ToolEffect, ToolError,
+};
+use tidy_sim::SimDevice;
+
+type Human = HumanTools<SimPhone, MemBackups, MemStore>;
+
+fn human_on(p: Arc<SimPhone>, queue: ApprovalQueue) -> Human {
+    HumanTools::new(
+        p,
+        MemBackups::new(),
+        Arc::new(MemStore::new()),
+        queue,
+        WriteSettings {
+            reply_wait: Duration::from_secs(3),
+            ..WriteSettings::default()
+        },
+    )
+}
+
+/// The Demo phone with each widget on a page of its own, so every page can take a write (the
+/// runner's tests use it the same way).
+fn human() -> (Arc<SimPhone>, Human) {
+    let p = Arc::new(common::phone(tidy_sim::Quirks::ios27_2()));
+    (p.clone(), human_on(p, ApprovalQueue::default()))
+}
+
+/// The JSON a tool returned, as a typed view.
+fn view<T: serde::de::DeserializeOwned>(v: Value) -> T {
+    serde_json::from_value(v).expect("the tool's output parses as its view")
+}
+
+/// The app every write test moves: the last of its page.
+const CALC: &str = "app.tidy.demo.calc";
+
+/// Read the layout and plan one move: [`CALC`] to the front of its page.
+async fn proposed(m: &ModelTools<SimPhone>) -> ProposalId {
+    let layout = m.read_layout().await.expect("reads");
+    let page = layout
+        .pages
+        .iter()
+        .find(|p| p.items.iter().any(|i| i.id == CALC))
+        .expect("the app is on a page")
+        .page;
+    let p = m
+        .propose(ProposeArgs {
+            base: layout.base,
+            ops: vec![view(json!({
+                "op": "move",
+                "item": CALC,
+                "to": {"at": "page", "page": page, "position": 1}
+            }))],
+        })
+        .expect("the move plans");
+    assert_eq!(p.changes.len(), 1, "one change: {:?}", p.changes);
+    p.proposal
+}
+
+async fn requested(m: &ModelTools<SimPhone>) -> RequestId {
+    let id = proposed(m).await;
+    let r = m.request_apply(&id).expect("files");
+    assert_eq!(r.state, RequestState::Pending);
+    r.request
+}
+
+fn state(m: &ModelTools<SimPhone>, id: &RequestId) -> RequestState {
+    m.request_status(id).expect("the request exists").state
+}
+
+async fn run(h: &Human, g: Grant) -> Result<tidy_engine::Report, ApplyError> {
+    let mut ids = uuids();
+    h.apply(
+        g,
+        Host {
+            page_ids: &mut ids,
+            now: &now,
+            stop_after: None,
+        },
+    )
+    .await
+}
+
+/// Move `id` to the front of its page: another writer, on the phone.
+fn to_front(d: &mut SimDevice, id: &str) {
+    let p = d
+        .state_mut()
+        .pages
+        .iter_mut()
+        .find(|p| p.slots.iter().any(|s| s.icon.id == id))
+        .expect("the app is on a page");
+    let at = p
+        .slots
+        .iter()
+        .position(|s| s.icon.id == id)
+        .expect("the app is on that page");
+    let slot = p.slots.remove(at);
+    p.slots.insert(0, slot);
+    for (n, s) in p.slots.iter_mut().enumerate() {
+        s.cell = u8::try_from(n).expect("a page cell");
+    }
+}
+
+#[test]
+fn every_tool_has_a_stable_name_and_object_schemas() {
+    let specs = ModelTools::<SimPhone>::specs();
+    let names: Vec<&str> = specs.iter().map(|s| s.name).collect();
+    assert_eq!(
+        names,
+        [
+            "read_layout",
+            "propose",
+            "describe_proposal",
+            "request_apply",
+            "request_status",
+            "list_backups",
+            "annotations",
+        ]
+    );
+    for s in specs {
+        assert_eq!(s.input_schema["type"], "object", "{} input", s.name);
+        assert!(s.output_schema.is_object(), "{} output", s.name);
+        assert!(!s.description.is_empty(), "{}", s.name);
+    }
+    let asks: Vec<&str> = specs
+        .iter()
+        .filter(|s| s.effect == ToolEffect::RequestsHumanApproval)
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(asks, ["request_apply"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_parse_at_the_boundary() {
+    let (_, h) = human();
+    let m = h.model();
+    let e = m.call("apply", json!({})).await.expect_err("no such tool");
+    assert!(matches!(e, ToolError::UnknownTool { .. }), "{e:?}");
+    let e = m
+        .call("read_layout", json!({"force": true}))
+        .await
+        .expect_err("an unknown field");
+    assert!(matches!(e, ToolError::BadArgs { .. }), "{e:?}");
+    let e = m
+        .call("propose", json!({"base": "x", "ops": []}))
+        .await
+        .expect_err("nothing read yet");
+    assert_eq!(e, ToolError::NotRead);
+    let e = m
+        .call("request_status", json!({"request": "r-0000000000000000"}))
+        .await
+        .expect_err("no request");
+    assert_eq!(e, ToolError::NoSuchRequest);
+    // The error goes to the model as JSON, tagged by kind.
+    assert_eq!(
+        serde_json::to_value(&e).unwrap(),
+        json!({"error": "no_such_request"})
+    );
+}
+
+/// A model session over the Demo phone that calls every tool, the planning tools with every edit
+/// op, sends nothing: the sim's log has no `setIconState`, and the runner made no send call.
+#[tokio::test(start_paused = true)]
+async fn a_model_session_never_sends() {
+    never_sends(demo_phone()).await;
+}
+
+/// The same session on the Demo phone with each widget on a page of its own. The Demo itself
+/// takes no write (validation refuses its widget pages), so only this phone shows that the
+/// model side could not send even where a write would go through.
+#[tokio::test(start_paused = true)]
+async fn a_model_session_never_sends_to_a_writable_phone() {
+    never_sends(common::phone(tidy_sim::Quirks::ios27_2())).await;
+}
+
+async fn never_sends(p: SimPhone) {
+    let p = Arc::new(p);
+    let m = ModelTools::new(
+        p.clone(),
+        Arc::new(MemStore::new()),
+        ApprovalQueue::default(),
+    );
+    let mut called = BTreeSet::new();
+    let mut call = async |name: &'static str, args: Value| {
+        called.insert(name);
+        m.call(name, args).await
+    };
+
+    let layout: tidy_engine::tools::LayoutView =
+        view(call("read_layout", Value::Null).await.expect("reads"));
+    let base = layout.base.clone();
+    let ops = json!([
+        {"op": "move", "item": "app.tidy.demo.music", "to": {"at": "page", "page": 3}},
+        {"op": "move", "item": "app.tidy.demo.calc", "to": {"at": "dock", "position": 1}},
+        {"op": "move", "item": "app.tidy.demo.books", "to": {"at": "new_page", "page": 4}},
+        {"op": "move", "item": "app.tidy.demo.chat", "to": {"at": "folder", "folder": "folder:1"}},
+        {"op": "to_library", "item": "app.tidy.demo.stocks"},
+        {"op": "create_folder", "item": "app.tidy.demo.health", "onto": "app.tidy.demo.wallet", "name": "Money"},
+        {"op": "rename_folder", "folder": "folder:1", "name": "Office"},
+        {"op": "dissolve_folder", "folder": "folder:2"},
+        {"op": "pin", "item": "app.tidy.demo.podcasts", "cell": 5},
+        {"op": "unpin", "item": "app.tidy.demo.podcasts"}
+    ]);
+    let proposal: tidy_engine::tools::ProposalView = view(
+        call("propose", json!({"base": base, "ops": ops}))
+            .await
+            .expect("every op applies"),
+    );
+    assert!(proposal.changes.len() >= 8, "{:?}", proposal.changes);
+    let e = call(
+        "propose",
+        json!({"base": "0".repeat(64), "ops": [{"op": "unpin", "item": "x"}]}),
+    )
+    .await
+    .expect_err("another base");
+    assert!(matches!(e, ToolError::StaleBase { ref current } if *current == base));
+    call("describe_proposal", json!({"proposal": proposal.proposal}))
+        .await
+        .expect("describes");
+    let r: RequestView = view(
+        call("request_apply", json!({"proposal": proposal.proposal}))
+            .await
+            .expect("files"),
+    );
+    assert_eq!(r.state, RequestState::Pending);
+    let again: RequestView = view(
+        call("request_apply", json!({"proposal": proposal.proposal}))
+            .await
+            .expect("files"),
+    );
+    assert_eq!(again.request, r.request, "one pending request per proposal");
+    let status: RequestView = view(
+        call("request_status", json!({"request": r.request}))
+            .await
+            .expect("reads"),
+    );
+    assert_eq!(status.state, RequestState::Pending);
+    call("list_backups", Value::Null).await.expect("lists");
+    call("annotations", json!({})).await.expect("reads");
+
+    let all: BTreeSet<&str> = ModelTools::<SimPhone>::specs()
+        .iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(called, all, "the test calls every tool");
+    assert_eq!(p.sends(), 0, "no setIconState reached the phone");
+    assert_eq!(p.send_calls(), 0, "no send was even tried");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_approved_done_writes_once() {
+    let (p, h) = human();
+    let id = requested(h.model()).await;
+    let g = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect("approves");
+    assert_eq!(
+        state(h.model(), &id),
+        RequestState::Approved {
+            via: ApprovalVia::AppSheet
+        }
+    );
+    assert_eq!(p.sends(), 0, "approving sends nothing");
+    let e = h
+        .approve(&id, ApprovalVia::CliTty)
+        .await
+        .expect_err("approved once");
+    assert!(matches!(e, ToolError::NotPending { .. }), "{e:?}");
+
+    let report = run(&h, g).await.expect("runs");
+    assert!(
+        matches!(report.outcome, tidy_core::Outcome::Verified { .. }),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(p.sends(), 1);
+    assert_eq!(
+        state(h.model(), &id),
+        RequestState::Done {
+            outcome: "verified".to_owned()
+        }
+    );
+    assert!(
+        p.shape().pages.iter().any(|page| page[0] == CALC),
+        "the phone holds the plan"
+    );
+    let backups: Vec<tidy_engine::tools::BackupView> =
+        view(h.model().call("list_backups", Value::Null).await.unwrap());
+    assert_eq!(backups.len(), 1);
+    assert_eq!(backups[0].apply, id.0, "the request names the journal");
+    assert_eq!(backups[0].kind, "apply");
+    assert_eq!(backups[0].ended.as_deref(), Some("verified"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_denied_never_writes() {
+    let (p, h) = human();
+    let id = requested(h.model()).await;
+    assert_eq!(h.deny(&id).expect("denies").state, RequestState::Denied);
+    let e = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect_err("denied");
+    assert!(matches!(e, ToolError::NotPending { .. }), "{e:?}");
+    assert_eq!(state(h.model(), &id), RequestState::Denied);
+    assert_eq!(p.sends(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_expires_without_a_human() {
+    let (p, h) = human();
+    let id = requested(h.model()).await;
+    tokio::time::advance(
+        DEFAULT_TTL
+            .checked_sub(Duration::from_secs(1))
+            .expect("over 1 s"),
+    )
+    .await;
+    assert_eq!(state(h.model(), &id), RequestState::Pending);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(state(h.model(), &id), RequestState::Expired);
+    let e = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect_err("expired");
+    assert_eq!(e, ToolError::Expired);
+    assert_eq!(p.sends(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approval_not_used_in_time_expires() {
+    let (p, h) = human();
+    let id = requested(h.model()).await;
+    let g = h.approve(&id, ApprovalVia::CliTty).await.expect("approves");
+    tokio::time::advance(DEFAULT_TTL).await;
+    let e = run(&h, g).await.expect_err("too late");
+    assert!(matches!(e, ApplyError::Expired), "{e:?}");
+    assert_eq!(state(h.model(), &id), RequestState::Expired);
+    assert_eq!(p.sends(), 0);
+}
+
+/// Another writer moved an app while the request waited: approving refuses, and the request
+/// goes `stale` for good.
+#[tokio::test(start_paused = true)]
+async fn pending_goes_stale_when_the_phone_changed() {
+    let (p, h) = human();
+    let id = requested(h.model()).await;
+    to_front(p.sim().device_mut(), "app.tidy.demo.calendar");
+    let e = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect_err("the phone changed");
+    assert_eq!(e, ToolError::Stale);
+    assert_eq!(state(h.model(), &id), RequestState::Stale);
+    let e = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect_err("stale is final");
+    assert!(matches!(e, ToolError::NotPending { .. }), "{e:?}");
+    assert_eq!(p.sends(), 0);
+}
+
+/// The phone changed to exactly the proposal's target: the plan on the fresh read is the same
+/// draft, but the request is bound to the state it was planned on, so it is refused and not
+/// re-based.
+#[tokio::test(start_paused = true)]
+async fn a_changed_base_is_refused_even_when_the_draft_matches() {
+    let (p, h) = human();
+    let id = requested(h.model()).await;
+    to_front(p.sim().device_mut(), CALC);
+    let e = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect_err("the phone changed");
+    assert_eq!(e, ToolError::Stale);
+    assert_eq!(state(h.model(), &id), RequestState::Stale);
+    assert_eq!(p.sends(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_for_another_phone_is_refused() {
+    let queue = ApprovalQueue::default();
+    let a = Arc::new(demo_phone());
+    let mut other = tidy_sim::fixture::demo();
+    "0000000b-00000000000000bb".clone_into(&mut other.udid);
+    let b = Arc::new(SimPhone::new(other, tidy_sim::Quirks::ios27_2()));
+    let on_a = ModelTools::new(a.clone(), Arc::new(MemStore::new()), queue.clone());
+    let h = human_on(b.clone(), queue);
+    let id = requested(&on_a).await;
+    let e = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect_err("another phone");
+    assert_eq!(e, ToolError::OtherPhone);
+    assert_eq!(state(&on_a, &id), RequestState::Pending);
+    assert_eq!(a.sends() + b.sends(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_request_carries_the_proposal() {
+    let (_, h) = human();
+    let m = h.model();
+    let pid = proposed(m).await;
+    let r = m.request_apply(&pid).expect("files");
+    let shown = &h.requests()[0];
+    assert_eq!(shown.request, r.request);
+    assert_eq!(shown.proposal.proposal, pid);
+    assert_eq!(
+        shown.proposal.changes,
+        m.describe_proposal(&pid).expect("exists").changes
+    );
+    assert!(
+        shown.proposal.changes[0].contains("\"app.tidy.demo.calc\""),
+        "tidy's own line quotes the id: {:?}",
+        shown.proposal.changes
+    );
+}
+
+/// The app plugs its annotation model in after the tools exist; the model's clone sees it.
+#[tokio::test(start_paused = true)]
+async fn annotations_come_from_the_source_set_last() {
+    use tidy_engine::tools::{AnnotationContext, MarkView};
+
+    struct OneMark;
+    impl tidy_engine::AnnotationSource for OneMark {
+        fn context(&self) -> AnnotationContext {
+            AnnotationContext {
+                marks: vec![MarkView {
+                    mark: "m1".to_owned(),
+                    kind: "stroke".to_owned(),
+                    on: Some("page 2".to_owned()),
+                    covers: vec![CALC.to_owned()],
+                    note: Some("group these".to_owned()),
+                }],
+                notice: tidy_engine::tools::NOTICE.to_owned(),
+            }
+        }
+    }
+
+    let (_, h) = human();
+    let model = h.model().clone();
+    let none = model.call("annotations", Value::Null).await.expect("reads");
+    assert_eq!(none["marks"], json!([]));
+    h.model().set_annotations(Arc::new(OneMark));
+    let one = model.call("annotations", Value::Null).await.expect("reads");
+    assert_eq!(
+        one["marks"],
+        json!([{"mark": "m1", "kind": "stroke", "on": "page 2", "covers": [CALC], "note": "group these"}])
+    );
+}

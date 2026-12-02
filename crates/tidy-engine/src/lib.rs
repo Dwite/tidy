@@ -1,6 +1,6 @@
 //! tidy engine: the side effects of an apply (O§1, O§7).
 //!
-//! [`apply`] runs one approved write: it drives the pure `tidy_core::step` over a
+//! `apply` runs one approved write: it drives the pure `tidy_core::step` over a
 //! [`WriteDevice`] and the stores, and [`recover`] closes an apply a crash cut short. Backups go
 //! through the core port `tidy_core::Backups` (files in `tidy-device`, [`MemBackups`] here).
 //!
@@ -13,6 +13,12 @@
 //!   ([`tidy_core::Record`]), so an apply cut short can be closed by reading the phone.
 //! - [`PinLedger`]: the pin book of each phone (G12), replaced atomically. A corrupt book is an
 //!   error, and the runner blocks writes on it.
+//!
+//! The [`tools`] layer (O§9) is the one surface of the CLI, MCP, chat and the app:
+//! [`ModelTools`] for a model, which reads, plans and files requests in an [`ApprovalQueue`],
+//! and `HumanTools` for a person, which approves and writes. The feature `human-gate` holds
+//! everything that can lead to a send: `HumanTools`, `Approval::of`, `apply`, `restore` and
+//! `keep_current`. Model surfaces build without it.
 //!
 //! No real phone takes a write yet: `tidy-device` does not implement [`WriteDevice`]. The first
 //! real write is a later PR and needs the user's approval.
@@ -32,12 +38,20 @@ mod mem;
 mod port;
 mod run;
 mod store;
+pub mod tools;
 
 pub use files::FileStore;
 pub use mem::MemStore;
 pub use port::{MemBackups, NoBackup, SendError, WriteDevice};
 pub use run::{
     ApplyRequest, Approval, Host, RecoverError, Recovered, Report, RestoreOffer, RestoreRequest,
-    Stopped, Stores, apply, keep_current, recover, restore,
+    Stopped, Stores, recover,
 };
+#[cfg(feature = "human-gate")]
+pub use run::{apply, keep_current, restore};
 pub use store::{ApplyId, BadApplyId, Journals, Locks, PinLedger, StoreError, WriteLock};
+pub use tools::{
+    AnnotationSource, ApprovalQueue, ApprovalVia, ModelTools, ToolEffect, ToolError, ToolSpec,
+};
+#[cfg(feature = "human-gate")]
+pub use tools::{ApplyError, Grant, HumanTools, WriteSettings};
