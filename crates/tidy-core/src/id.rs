@@ -66,8 +66,9 @@ impl FolderKey {
         self.0.get()
     }
 
-    /// A key read back from a stored form. Only the allocator makes new ones.
-    pub(crate) fn from_stored(n: u32) -> Option<Self> {
+    /// A key for a unit test. Only the allocator makes keys: no stored form holds one.
+    #[cfg(test)]
+    pub(crate) fn for_test(n: u32) -> Option<Self> {
         NonZeroU32::new(n).map(Self)
     }
 }
@@ -81,8 +82,9 @@ impl PageKey {
         self.0.get()
     }
 
-    /// A key read back from a stored form. Only the allocator makes new ones.
-    pub(crate) fn from_stored(n: u32) -> Option<Self> {
+    /// A key for a unit test. Only the allocator makes keys: no stored form holds one.
+    #[cfg(test)]
+    pub(crate) fn for_test(n: u32) -> Option<Self> {
         NonZeroU32::new(n).map(Self)
     }
 }

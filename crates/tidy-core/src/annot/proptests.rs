@@ -6,7 +6,7 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::id::{DisplayId, KeyAlloc};
+use crate::id::{AnonId, DisplayId, KeyAlloc};
 use crate::item::Shape;
 use crate::item::WidgetSize;
 use crate::testkit::{dock, folder, icon, layout, page, wid};
@@ -47,8 +47,11 @@ fn note() -> BoxedStrategy<Option<Note>> {
 fn surface() -> BoxedStrategy<Surface> {
     prop_oneof![
         Just(Surface::Dock),
-        (1u32..6).prop_map(|n| Surface::Page(PageKey::from_stored(n).unwrap())),
-        (1u32..4).prop_map(|n| Surface::Folder(FolderKey::from_stored(n).unwrap())),
+        (1u32..6).prop_map(|n| Surface::Page(PageKey::for_test(n).unwrap())),
+        (1u32..4, 0u16..2).prop_map(|(n, page)| Surface::Folder {
+            folder: FolderKey::for_test(n).unwrap(),
+            page,
+        }),
     ]
     .boxed()
 }
@@ -56,8 +59,8 @@ fn surface() -> BoxedStrategy<Surface> {
 fn item_id() -> BoxedStrategy<ItemId> {
     prop_oneof![
         3 => "[a-z][a-z.]{0,12}".prop_map(|s| ItemId::Display(DisplayId::parse(&s).unwrap())),
-        1 => "@[a-z:0-9]{0,8}".prop_map(|s| ItemId::Display(DisplayId::parse(&s).unwrap())),
-        1 => (1u32..4).prop_map(|n| ItemId::Folder(FolderKey::from_stored(n).unwrap())),
+        1 => "[a-z:@0-9]{1,8}".prop_map(|s| ItemId::Display(DisplayId::parse(&s).unwrap())),
+        1 => (1u32..4).prop_map(|n| ItemId::Folder(FolderKey::for_test(n).unwrap())),
         1 => (any::<u128>(), 0u32..4).prop_map(|(h, o)| ItemId::Anon(AnonId::from_hash(h, o))),
     ]
     .boxed()
@@ -229,28 +232,48 @@ fn test_layout() -> (Layout, PageKey) {
     (layout(dock(&[100, 101]), vec![pg]), key)
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+/// 256 cases, or `PROPTEST_CASES`.
+fn config() -> ProptestConfig {
+    ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256),
+        ..ProptestConfig::default()
+    }
+}
 
-    /// The stored form round-trips, and writing what was read gives the same text.
+fn phone() -> crate::device::Udid {
+    crate::device::Udid::parse("00008110-001A2B3C4D5E6F70").unwrap()
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// The stored form round-trips: the same resolution, every live mark as it was, and writing
+    /// what was read gives the same text.
     #[test]
     fn stored_form_round_trips(a in arb_annotations()) {
-        let json = a.to_json();
-        let back = Annotations::from_json(&json).unwrap();
-        prop_assert_eq!(&back, &a);
-        prop_assert_eq!(back.to_json(), json.clone());
-        // Through serde's own entry points too.
-        let value = serde_json::to_value(&a).unwrap();
-        prop_assert_eq!(&serde_json::from_value::<Annotations>(value).unwrap(), &a);
-        prop_assert_eq!(&serde_json::from_str::<Annotations>(&json).unwrap(), &a);
+        let (l, _) = test_layout();
+        let json = a.to_json(&phone(), &l).unwrap();
+        let back = Annotations::from_json(&json, &phone(), &l).unwrap();
+        prop_assert_eq!(back.to_json(&phone(), &l).unwrap(), json.clone());
+        let (ra, rb) = (a.resolve(&l), back.resolve(&l));
+        prop_assert_eq!(ra.live(), rb.live());
+        let gone = |r: &Resolution| r.orphans().iter().map(Orphan::mark).collect::<Vec<_>>();
+        prop_assert_eq!(gone(&ra), gone(&rb));
+        for r in ra.live() {
+            prop_assert_eq!(a.find(r.mark()).map(|(_, m)| m), back.find(r.mark()).map(|(_, m)| m));
+        }
     }
 
     /// A round trip keeps the id counters, so an id never comes back.
     #[test]
     fn ids_never_come_back_after_a_round_trip(a in arb_annotations(), k in kind()) {
         let mut a = a;
+        let (l, _) = test_layout();
         let seen: Vec<MarkId> = a.iter().map(|(_, m)| m.id()).collect();
-        let mut b = Annotations::from_json(&a.to_json()).unwrap();
+        let mut b = Annotations::from_json(&a.to_json(&phone(), &l).unwrap(), &phone(), &l).unwrap();
         if let (Ok(x), Ok(y)) = (a.add_user(k.clone()), b.add_user(k)) {
             prop_assert_eq!(x, y);
             prop_assert!(!seen.contains(&x));
@@ -260,9 +283,14 @@ proptest! {
     /// A document with a changed version is refused, whatever the rest.
     #[test]
     fn another_version_is_refused(a in arb_annotations(), v in 0u64..1000) {
-        prop_assume!(v != 1);
-        let json = a.to_json().replacen("\"version\":1", &format!("\"version\":{v}"), 1);
-        prop_assert_eq!(Annotations::from_json(&json).unwrap_err(), DiskError::UnknownVersion(v));
+        prop_assume!(v != 2);
+        let (l, _) = test_layout();
+        let json = a.to_json(&phone(), &l).unwrap()
+            .replacen("\"version\":2", &format!("\"version\":{v}"), 1);
+        prop_assert_eq!(
+            Annotations::from_json(&json, &phone(), &l).unwrap_err(),
+            DiskError::UnknownVersion(v)
+        );
     }
 
     /// Simplification never adds a point, keeps both ends, keeps the order, and leaves no
@@ -272,7 +300,7 @@ proptest! {
         pts in proptest::collection::vec(pt(), 0..200),
         eps in prop_oneof![Just(0.0f32), 0.0f32..4.0, Just(f32::NAN), Just(-1.0f32)],
     ) {
-        let out = simplify(&pts, eps);
+        let out = simplify(&pts, eps).unwrap();
         prop_assert!(out.len() <= pts.len());
         prop_assert_eq!(out.first(), pts.first());
         prop_assert_eq!(out.last(), pts.last());
@@ -298,7 +326,7 @@ proptest! {
     /// The same input gives the same output.
     #[test]
     fn simplify_is_deterministic(pts in proptest::collection::vec(pt(), 0..200), eps in 0.0f32..2.0) {
-        prop_assert_eq!(simplify(&pts, eps), simplify(&pts, eps));
+        prop_assert_eq!(simplify(&pts, eps).unwrap(), simplify(&pts, eps).unwrap());
     }
 
     /// A stroke keeps its ends and the cap.
@@ -312,6 +340,34 @@ proptest! {
         prop_assert!(s.points().len() <= pts.len());
         prop_assert_eq!(s.points().first(), pts.first());
         prop_assert_eq!(s.points().last(), pts.last());
+        if closed && pts.len() >= 3 {
+            prop_assert!(s.points().len() >= 3, "a loop stays a loop");
+        }
+    }
+
+    /// A rectangle's `contains` and a region's cover use one edge rule.
+    #[test]
+    fn a_region_covers_what_its_rect_contains(r in rect()) {
+        let (l, key) = test_layout();
+        let g = Geometry::of_surface(&l, Surface::Page(key)).unwrap();
+        let cover = g.in_rect(r);
+        for s in g.slots() {
+            let c = s.rect();
+            let centre = GridPt::new(c.x() + c.w() / 2.0, c.y() + c.h() / 2.0).unwrap();
+            prop_assert_eq!(r.contains(centre), cover.contains(s.item()), "{:?}", s.item());
+        }
+    }
+
+    /// A clamped point is a point the reader takes.
+    #[test]
+    fn a_clamped_point_is_valid(
+        x in prop_oneof![any::<f32>(), -100.0f32..300.0],
+        y in prop_oneof![any::<f32>(), -100.0f32..300.0],
+        cols in any::<u8>(),
+        rows in any::<u8>(),
+    ) {
+        let q = GridPt::clamped(x, y, cols, rows);
+        prop_assert!(GridPt::new(q.x(), q.y()).is_ok(), "{q:?}");
     }
 
     /// A hit is consistent with the rectangles: an item hit has the point in its rectangle, and a
@@ -361,11 +417,15 @@ proptest! {
     #[test]
     fn the_context_is_deterministic(a in arb_annotations()) {
         let (l, _) = test_layout();
-        let json = a.context(&l).to_json();
-        prop_assert_eq!(&json, &a.context(&l).to_json());
+        let limits = ContextLimits::default();
+        let json = a.context(&l, &limits).to_json();
+        prop_assert_eq!(&json, &a.context(&l, &limits).to_json());
+        prop_assert!(json.len() <= limits.max_bytes);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let shown: usize = a.layers().iter().filter(|l| l.visible()).map(|l| l.marks().len()).sum();
-        let listed = v["marks"].as_array().unwrap().len() + v["orphans"].as_array().unwrap().len();
+        let listed = v["marks"].as_array().unwrap().len()
+            + v["orphans"].as_array().unwrap().len()
+            + usize::try_from(v["omitted"].as_u64().unwrap()).unwrap();
         prop_assert_eq!(shown, listed);
         let r = a.resolve(&l);
         prop_assert_eq!(r.live().len() + r.orphans().len(), a.len());

@@ -39,8 +39,9 @@ use bytes::Bytes;
 use plist::{Date, Dictionary, Value};
 use sim_kit::{Read, inventory, metrics_grid, plan, uuids};
 use tidy_core::annot::{
-    Anchor, AnnotError, AnnotationContext, AnnotationKind, Annotations, Author, Geometry,
-    GeometryError, GridPt, GridRect, Note, ProposalId, Stroke, StrokeError, Surface, Tone,
+    Anchor, AnnotError, AnnotationContext, AnnotationKind, Annotations, Author, ContextLimits,
+    Geometry, GeometryError, GridPt, GridRect, ItemRef, Note, ProposalId, Stroke, StrokeError,
+    Surface, Tone,
 };
 use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, BackupId, Cell, Event, Identity, Lock, Looked, Observed,
@@ -87,6 +88,7 @@ const COVERED: &[&str] = &[
     "AnnotationContext",
     "AnnotationKind",
     "Annotations",
+    "Annotations unbound",
     "Author",
     "ApplyState",
     "BadApplyId",
@@ -134,6 +136,7 @@ const COVERED: &[&str] = &[
     "Inventory",
     "InventoryError",
     "ItemId",
+    "ItemRef",
     "JournalError",
     "Layer",
     "Layout",
@@ -286,6 +289,11 @@ const SAFE: &[(&str, &str)] = &[
     ("Cell", "a cell number"),
     ("Container", "a page or folder key and an index"),
     ("ContainerKind", "fixed words"),
+    ("ContextLimits", "a number and a ContextScope"),
+    (
+        "ContextScope",
+        "fixed words, a Surface of keys, and mark numbers",
+    ),
     ("DatePrecision", "fixed words"),
     ("DecodeLimits", "numbers"),
     ("EmptyId", "unit error, fixed text"),
@@ -293,6 +301,7 @@ const SAFE: &[(&str, &str)] = &[
     ("FootprintTable", "an alias of an array of cell numbers"),
     ("Footprints", "numbers"),
     ("FrameError", "fixed text and numbers"),
+    ("ItemRefError", "fixed words"),
     (
         "History",
         "crate-private module, out of callers' reach; prints inside the Session row",
@@ -1092,13 +1101,21 @@ fn annotation_path(shown: &mut Shown, w: &World) {
         shown.add("Author", &l.author());
         for m in l.marks() {
             shown.add("Annotation", m);
-            shown.add("AnnotationKind", m.kind());
-            match m.kind() {
+            let kind = m.kind().expect("bound");
+            shown.add("AnnotationKind", kind);
+            match kind {
                 AnnotationKind::Arrow { from, to, .. } => {
                     shown.add("Anchor", from);
                     shown.add("Anchor", to);
                 }
-                AnnotationKind::Item { note: Some(n), .. } => shown.add("Note", n),
+                AnnotationKind::Item {
+                    item,
+                    note: Some(n),
+                    ..
+                } => {
+                    shown.add("Note", n);
+                    shown.add("ItemRef", &ItemRef::of(item));
+                }
                 _ => {}
             }
         }
@@ -1119,7 +1136,7 @@ fn annotation_path(shown: &mut Shown, w: &World) {
     for o in resolution.orphans() {
         shown.add("Orphan", o);
     }
-    let context: AnnotationContext = a.context(&w.base);
+    let context: AnnotationContext = a.context(&w.base, &ContextLimits::default());
     shown.add("AnnotationContext", &context);
 
     shown.add("Geometry", &geometry);
@@ -1129,10 +1146,12 @@ fn annotation_path(shown: &mut Shown, w: &World) {
     shown.add("Hit", &geometry.hit(at(0.5, 0.5)));
     shown.add("Hit", &geometry.hit(at(0.0, 32.0)));
 
-    let bad = Annotations::from_json("{\"version\":1,\"qzk\":[1,\"qzkText\"]}")
+    let phone = Udid::parse(UDID).expect("a UDID");
+    let bad = Annotations::from_json("{\"version\":2,\"qzk\":[1,\"qzkText\"]}", &phone, &w.base)
         .expect_err("not a document");
     shown.add_display("DiskError", &bad);
-    let future = Annotations::from_json("{\"version\":9,\"qzkNew\":1}").expect_err("a new version");
+    let future = Annotations::from_json("{\"version\":9,\"qzkNew\":1}", &phone, &w.base)
+        .expect_err("a new version");
     shown.add_display("DiskError version", &future);
     shown.add_display(
         "GeometryError",
@@ -1146,7 +1165,17 @@ fn annotation_path(shown: &mut Shown, w: &World) {
     for text in [APP_ONE, "qzkNoteOne", "qzkNoteText", "qzkNoteAssistant"] {
         assert!(json.contains(text), "the context shows {text}: {json}");
     }
-    assert!(a.to_json().contains("qzkNoteStroke"));
+    let stored = a.to_json(&phone, &w.base).expect("under the cap");
+    assert!(stored.contains("qzkNoteStroke"));
+    assert!(!stored.contains(UDID), "the stored form names no UDID");
+    // On the draft, a page of the base has other content: its marks do not bind, and keep their
+    // stored form, notes included.
+    let unbound = Annotations::from_json(&stored, &phone, &w.draft).expect("reads");
+    assert!(
+        unbound.iter().any(|(_, m)| m.kind().is_none()),
+        "a mark is unbound"
+    );
+    shown.add("Annotations unbound", &unbound);
 }
 
 /// The change list, the names for it, and a replay that lands and one that is refused.

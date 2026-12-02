@@ -14,7 +14,8 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use synth::{Shape, state};
 use tidy_core::annot::{MAX_MARKS_PER_LAYER, MAX_RAW_POINTS, simplify};
 use tidy_core::{
-    AnnotationKind, Annotations, Geometry, GridPt, GridRect, Layout, Stroke, Surface, Tone,
+    AnnotationKind, Annotations, ContextLimits, Geometry, GridPt, GridRect, Layout, Stroke,
+    Surface, Tone, Udid,
 };
 
 /// 24 icons fill a 4 x 6 page: the worst case for a hit, with an item under every point.
@@ -79,7 +80,7 @@ fn bench_hit(c: &mut Criterion) {
 fn bench_simplify(c: &mut Criterion) {
     let long = wander(MAX_RAW_POINTS);
     c.bench_function("annot/simplify/4096", |b| {
-        b.iter(|| simplify(black_box(&long), 0.05));
+        b.iter(|| simplify(black_box(&long), 0.05).expect("under the cap"));
     });
     c.bench_function("annot/stroke_new/4096", |b| {
         b.iter(|| Stroke::new(Surface::Dock, black_box(&long), false).expect("a stroke"));
@@ -112,13 +113,17 @@ fn bench_layer(c: &mut Criterion) {
     c.bench_function("annot/resolve/256 marks", |b| {
         b.iter(|| a.resolve(black_box(&l)));
     });
+    let limits = ContextLimits::default();
     c.bench_function("annot/context/256 marks", |b| {
-        b.iter(|| a.context(black_box(&l)).to_json());
+        b.iter(|| a.context(black_box(&l), &limits).to_json());
     });
-    let json = a.to_json();
-    c.bench_function("annot/to_json/256 marks", |b| b.iter(|| a.to_json()));
+    let phone = Udid::parse("00008110-001A2B3C4D5E6F70").expect("a UDID");
+    let json = a.to_json(&phone, &l).expect("under the cap");
+    c.bench_function("annot/to_json/256 marks", |b| {
+        b.iter(|| a.to_json(&phone, &l).expect("under the cap"));
+    });
     c.bench_function("annot/from_json/256 marks", |b| {
-        b.iter(|| Annotations::from_json(black_box(&json)).expect("reads"));
+        b.iter(|| Annotations::from_json(black_box(&json), &phone, &l).expect("reads"));
     });
 }
 

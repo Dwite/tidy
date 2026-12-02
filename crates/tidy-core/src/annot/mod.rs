@@ -11,7 +11,7 @@
 //! | Kind | Anchor | Use |
 //! |---|---|---|
 //! | `Item` | an [`ItemId`]: an icon, a folder or a widget | "keep this", "move this" |
-//! | `Whole` | a [`Surface`]: the dock, a page ([`PageKey`]) or a folder ([`FolderKey`]) | "tidy this page" |
+//! | `Whole` | a [`Surface`]: the dock, a page ([`PageKey`]) or a folder page ([`FolderKey`] and page) | "tidy this page" |
 //! | `Region` | a surface and a [`GridRect`] | "these two rows" |
 //! | `Stroke` | a surface and freehand points | "group these" |
 //! | `Arrow` | two [`Anchor`]s | "from here to there" |
@@ -22,44 +22,63 @@
 //!
 //! # Following the layout
 //!
-//! A mark names its target by a stable key: an [`ItemId`], a [`PageKey`] or a [`FolderKey`]. The
-//! session keeps those keys across an apply and a re-read (O§2.5), so a mark follows its target
-//! with no work here. [`Annotations::resolve`] looks every mark up in the current [`Layout`]
-//! and reports each mark whose target is gone as an [`Orphan`]. An orphan is kept, shown in a side
-//! list, and never dropped by this module: only [`Annotations::remove`] and
-//! [`Annotations::retire_proposal`] remove marks. Resolution is derived each time, so a mark whose
-//! target comes back is live again.
+//! A mark names its target by a key: an [`ItemId`], a [`PageKey`] or a [`FolderKey`].
+//! [`Annotations::resolve`] looks every mark up in the current [`Layout`] and reports each mark
+//! whose target is gone as an [`Orphan`]. An orphan is kept, shown in a side list, and never
+//! dropped by this module: only [`Annotations::remove`] and [`Annotations::retire_proposal`]
+//! remove marks. Resolution is derived each time, so a mark whose target comes back is live again.
 //!
-//! [`PageKey`] and [`FolderKey`] are numbers a session hands out (O§2.1). A form stored by one
-//! process and read by another holds numbers the new session does not know: its page and folder
-//! marks resolve as orphans until the keys are carried over (the engine's job, not this module's).
+//! Safety rule: a mark on the wrong target is worse than an orphan. When the identity of a target
+//! is ambiguous, the mark is an orphan ([`Gone::Ambiguous`]), never attached to a guess.
+//!
+//! - Edits of the draft keep every key and id: a mark follows its target with no work here.
+//! - A read keeps page and folder keys (O§2.5), but numbers identical items ([`ItemId::Anon`]) again
+//!   in reading order. After a read replaced the layout, [`Annotations::follow`] carries each
+//!   such id to the item it now names, or makes the mark an orphan.
+//! - Keys are session numbers. The stored form ([`Annotations::to_json`]) holds no key: it holds a
+//!   content signature of each page and folder a mark names, scoped to the phone and its grid.
+//!   [`Annotations::from_json`] binds a mark to a page or a folder of the new session only when
+//!   exactly one has the signature. A mark that does not bind is an *unbound* orphan: it keeps its
+//!   signatures, is written back as it was read, and binds again when a later layout has exactly
+//!   one match ([`Annotations::follow`]).
 //!
 //! # Limits
 //!
 //! Every limit has a constant here. A limit that a person can hit rejects the mark with an
-//! [`AnnotError`] and changes nothing: no mark is dropped to make room.
+//! [`AnnotError`] and changes nothing: no mark is dropped to make room. Output has byte caps too:
+//! the stored form refuses to write more than its reader reads ([`MAX_JSON_BYTES`]), the context
+//! keeps to a caller's budget and counts what it leaves out ([`ContextLimits`]), and
+//! [`simplify`] refuses more than [`MAX_RAW_POINTS`] points.
 //!
 //! # Untrusted text (G17)
 //!
 //! Notes are typed by a person or written by the assistant. They are [`PrivateText`]: `Debug` shows
 //! their length, and [`AnnotationContext`] puts them in a JSON string field, never in a sentence.
 
+mod bind;
+mod context;
+mod disk;
 pub mod geom;
+mod item_ref;
 mod resolve;
 mod stroke;
 
-mod context;
-mod disk;
-
 use std::fmt;
 
-use crate::id::{AnonId, DisplayId, FolderKey, ItemId, PageKey};
+use crate::device::Udid;
+use crate::id::{FolderKey, ItemId, PageKey};
 use crate::text::PrivateText;
 use crate::{Cell, Layout};
 
-pub use context::AnnotationContext;
+pub use context::{
+    AnnotationContext, ContextLimits, ContextScope, DEFAULT_CONTEXT_BYTES, MAX_CONTEXT_ID_BYTES,
+    MAX_CONTEXT_NOTE_BYTES, MIN_CONTEXT_BYTES, SCHEMA,
+};
 pub use disk::{ANNOTATIONS_VERSION, DiskError, MAX_JSON_BYTES};
-pub use geom::{BadCoord, Geometry, GeometryError, GridPt, GridRect, Hit, MAX_COORD, Slot};
+pub use geom::{
+    BadCoord, Geometry, GeometryError, GridPt, GridRect, Hit, MAX_COORD, Slot, folder_dims,
+};
+pub use item_ref::{ItemRef, ItemRefError};
 pub use resolve::{Gone, Orphan, Resolution, Resolved};
 pub use stroke::{
     DEFAULT_EPS, DEFAULT_WIDTH, MAX_RAW_POINTS, MAX_STROKE_POINTS, MAX_WIDTH, Stroke, StrokeError,
@@ -149,7 +168,7 @@ fn hex_digit(b: u8) -> Option<u8> {
 }
 
 /// `N` bytes from `2 * N` lower-case hex digits.
-fn hex_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
+pub(crate) fn hex_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
     let b = s.as_bytes();
     if b.len() != N * 2 {
         return None;
@@ -205,8 +224,18 @@ pub enum Author {
 pub enum Surface {
     Dock,
     Page(PageKey),
-    /// The first page of the folder. A folder with several pages has no address for the others.
-    Folder(FolderKey),
+    /// One page of a folder. `page` counts from 0.
+    Folder {
+        folder: FolderKey,
+        page: u16,
+    },
+}
+
+impl Surface {
+    /// The first page of a folder.
+    pub const fn folder(folder: FolderKey) -> Self {
+        Self::Folder { folder, page: 0 }
+    }
 }
 
 /// What a mark says about its target.
@@ -259,11 +288,34 @@ pub enum AnnotationKind {
     },
 }
 
+impl AnnotationKind {
+    /// The kind's word in the context and the stored form: `item`, `surface`, `region`,
+    /// `stroke`, `arrow` or `text`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            AnnotationKind::Item { .. } => "item",
+            AnnotationKind::Whole { .. } => "surface",
+            AnnotationKind::Region { .. } => "region",
+            AnnotationKind::Stroke(_) => "stroke",
+            AnnotationKind::Arrow { .. } => "arrow",
+            AnnotationKind::Text { .. } => "text",
+        }
+    }
+}
+
 /// One mark: an id and what it is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Annotation {
     id: MarkId,
-    kind: AnnotationKind,
+    body: Body,
+}
+
+/// A bound mark names keys of the current session. An unbound one holds the signatures it was
+/// stored with, because no page or folder of the layout matched them exactly once.
+#[derive(Clone, Debug, PartialEq)]
+enum Body {
+    Bound(AnnotationKind),
+    Unbound(Box<bind::Unbound>),
 }
 
 impl Annotation {
@@ -271,8 +323,29 @@ impl Annotation {
         self.id
     }
 
-    pub fn kind(&self) -> &AnnotationKind {
-        &self.kind
+    /// What the mark is, in this session's keys. `None` while the mark is unbound: it names a page,
+    /// a folder or an item that no layout since the read matched exactly once. Its stored form is
+    /// kept and written back unchanged.
+    pub fn kind(&self) -> Option<&AnnotationKind> {
+        match &self.body {
+            Body::Bound(k) => Some(k),
+            Body::Unbound(_) => None,
+        }
+    }
+
+    /// The kind's word, bound or not. See [`AnnotationKind::name`].
+    pub fn kind_name(&self) -> &'static str {
+        match &self.body {
+            Body::Bound(k) => k.name(),
+            Body::Unbound(u) => u.kind_name(),
+        }
+    }
+
+    pub(crate) fn bound(id: MarkId, kind: AnnotationKind) -> Self {
+        Self {
+            id,
+            body: Body::Bound(kind),
+        }
     }
 }
 
@@ -426,7 +499,7 @@ impl Annotations {
         self.layers.push(Layer {
             id,
             author,
-            marks: vec![Annotation { id: mark, kind }],
+            marks: vec![Annotation::bound(mark, kind)],
             visible: true,
         });
         Ok(mark)
@@ -451,7 +524,7 @@ impl Annotations {
             return Err(AnnotError::LayerFull);
         }
         let id = self.take_mark()?;
-        self.layers[at].marks.push(Annotation { id, kind });
+        self.layers[at].marks.push(Annotation::bound(id, kind));
         Ok(id)
     }
 
@@ -509,21 +582,46 @@ impl Annotations {
         resolve::resolve(self, layout)
     }
 
-    /// The marks of the visible layers as the assistant or a chat sees them. See
+    /// Carry the marks across a read that replaced `before` with `after`: a re-read, or the
+    /// readback after an apply. `before` is the layout the marks were drawn on.
+    ///
+    /// A read keeps page and folder keys, so only ids of identical items ([`ItemId::Anon`]), which
+    /// a read numbers again, move here. Such an id goes to the item that matches it alone: the only
+    /// item of its content in both layouts, or the only one on its page or folder page in both. A
+    /// mark whose item has no such match becomes unbound: an orphan ([`Gone::Ambiguous`] or
+    /// [`Gone::Item`]), never a mark on another copy. Then every unbound mark binds again if
+    /// `after` matches all its signatures exactly once.
+    ///
+    /// Edits of the draft keep every id, so they need no call.
+    pub fn follow(&mut self, before: &Layout, after: &Layout) {
+        bind::follow(self, before, after);
+    }
+
+    /// The marks of the visible layers as the assistant or a chat sees them, within `limits`. See
     /// [`AnnotationContext`].
-    pub fn context(&self, layout: &Layout) -> AnnotationContext {
-        context::build(self, layout)
+    pub fn context(&self, layout: &Layout, limits: &ContextLimits) -> AnnotationContext {
+        context::build(self, layout, limits)
     }
 
-    /// The versioned stored form, as JSON. See [`ANNOTATIONS_VERSION`].
-    pub fn to_json(&self) -> String {
-        disk::to_json(self)
+    /// The versioned stored form of the marks of `device`, as JSON (see [`ANNOTATIONS_VERSION`]).
+    /// `layout` is the one the marks are bound to: each page and folder a mark names is written as
+    /// its content signature in it. A target that is not in `layout` is written as lost, and its
+    /// mark will not bind again.
+    ///
+    /// # Errors
+    ///
+    /// [`DiskError::TooLarge`] when the JSON is over [`MAX_JSON_BYTES`], the limit of the reader:
+    /// the writer never makes a file its reader refuses. Keep the old file.
+    pub fn to_json(&self, device: &Udid, layout: &Layout) -> Result<String, DiskError> {
+        disk::to_json(self, device, layout)
     }
 
-    /// Read the stored form. Fails closed: an unknown version, an unknown field, a value over a
-    /// limit or an inconsistent id is an error, never a partial result.
-    pub fn from_json(json: &str) -> Result<Self, DiskError> {
-        disk::from_json(json)
+    /// Read the stored form of `device` and bind it to `layout`, a layout of the session that
+    /// reads it. Fails closed: another phone, an unknown version, an unknown or repeated field, a
+    /// value over a limit or an inconsistent id is an error, never a partial result. A mark that
+    /// does not bind is kept, unbound (see the [module docs](self)).
+    pub fn from_json(json: &str, device: &Udid, layout: &Layout) -> Result<Self, DiskError> {
+        disk::from_json(json, device, layout)
     }
 
     pub(crate) fn from_parts(layers: Vec<Layer>, next_layer: u32, next_mark: u32) -> Self {
@@ -555,12 +653,6 @@ impl Layer {
     }
 }
 
-impl Annotation {
-    pub(crate) fn stored(id: MarkId, kind: AnnotationKind) -> Self {
-        Self { id, kind }
-    }
-}
-
 impl LayerId {
     pub(crate) fn stored(n: u32) -> Self {
         Self(n)
@@ -571,44 +663,6 @@ impl MarkId {
     pub(crate) fn stored(n: u32) -> Self {
         Self(n)
     }
-}
-
-/// An id as text, for the stored form and the context. A display id is as it is; any other kind
-/// starts with `@`, and a display id that starts with `@` is written `@display:<id>`, so the text
-/// parses back to one id.
-pub(crate) fn item_text(id: &ItemId) -> String {
-    match id {
-        ItemId::Display(d) if d.as_str().starts_with('@') => format!("@display:{}", d.as_str()),
-        ItemId::Display(d) => d.as_str().to_owned(),
-        ItemId::Folder(k) => format!("@folder:{}", k.get()),
-        ItemId::Anon(a) => {
-            use fmt::Write as _;
-            let mut s = String::from("@anon:");
-            for b in a.as_bytes() {
-                let _ = write!(s, "{b:02x}");
-            }
-            s
-        }
-    }
-}
-
-pub(crate) fn parse_item(text: &str) -> Option<ItemId> {
-    let Some(rest) = text.strip_prefix('@') else {
-        return DisplayId::parse(text).ok().map(ItemId::Display);
-    };
-    if let Some(id) = rest.strip_prefix("display:") {
-        return DisplayId::parse(id).ok().map(ItemId::Display);
-    }
-    if let Some(n) = rest.strip_prefix("folder:") {
-        let n: u32 = n.parse().ok()?;
-        return FolderKey::from_stored(n).map(ItemId::Folder);
-    }
-    let hex = rest.strip_prefix("anon:")?;
-    let bytes = hex_bytes::<16>(hex)?;
-    let mut base = [0u8; 12];
-    base.copy_from_slice(&bytes[..12]);
-    let occurrence = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    Some(ItemId::Anon(AnonId::from_base(base, occurrence)))
 }
 
 #[cfg(test)]

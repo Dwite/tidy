@@ -54,8 +54,9 @@ pub mod wire;
 
 pub use annot::{
     Anchor, AnnotError, Annotation, AnnotationContext, AnnotationKind, Annotations, Author,
-    DiskError, Geometry, GeometryError, Gone, GridPt, GridRect, Hit, Layer, LayerId, MarkId, Note,
-    Orphan, ProposalId, Resolution, Resolved, Slot, Stroke, StrokeError, Surface, Tone,
+    ContextLimits, ContextScope, DiskError, Geometry, GeometryError, Gone, GridPt, GridRect, Hit,
+    ItemRef, ItemRefError, Layer, LayerId, MarkId, Note, Orphan, ProposalId, Resolution, Resolved,
+    Slot, Stroke, StrokeError, Surface, Tone,
 };
 pub use apply::{
     AbortReason, ApplyConfig, ApplyState, ConfigError, Effect, Event, FailKind, Identity, Lock,

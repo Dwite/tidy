@@ -11,12 +11,16 @@
 //!   last column. A point outside `[0, cols] x [0, rows]` hits nothing (`Hit::Outside`).
 //! - A widget owns every cell of its footprint.
 //! - An item is *enclosed* by a closed stroke when the centre of its rectangle is inside the
-//!   polygon (even-odd rule). A centre on the outline counts as inside.
+//!   polygon (even-odd rule). A centre on the outline counts as inside. A closed stroke of fewer
+//!   than three points encloses nothing: a loop is never read as a line.
 //! - An item is *crossed* by an open stroke when the stroke passes within half a cell of the
 //!   item's core, which is its rectangle shrunk by half a cell on each side (a single point for a
 //!   1x1 icon). For an icon that is "within 0.5 of its centre", as O§10 says; for a widget it is
 //!   "over the widget, with rounded corners".
-//! - A region covers the items whose rectangle centre is inside it, borders included.
+//! - A region covers the items whose rectangle centre is inside it, borders included: the test of
+//!   [`GridRect::contains`], on the same numbers.
+//! - A folder page has the columns and rows the phone's metrics give. Only a grid without metrics
+//!   (the spec defaults) falls back to the smallest square that holds `folder_page_slots`.
 //!
 //! Everything here is pure arithmetic on `f64` copies of the `f32` points, so a result does not
 //! depend on the order of float operations beyond what the code states.
@@ -29,7 +33,8 @@ use crate::item::{DockTile, FolderPage, Shape};
 use crate::layout::{Grid, Page};
 use crate::place::{PlaceError, place_page};
 
-/// Largest coordinate. A page has at most 32 cells, so no grid is wider or taller than this.
+/// Largest coordinate. A page has at most 32 cells, so no grid is wider or taller than this. Every
+/// constructor holds a point to it, and the stored form refuses more.
 pub const MAX_COORD: f32 = 32.0;
 
 /// Slack of the "within half a cell" test, in squared cells. It makes `0.5` exactly on the limit
@@ -66,12 +71,12 @@ impl GridPt {
         })
     }
 
-    /// A point pulled into `[0, cols] x [0, rows]`: a stroke that leaves the page ends on its
-    /// edge. A number that is not finite becomes `0`.
+    /// A point pulled into `[0, cols] x [0, rows]`, and into `[0, MAX_COORD]`: a stroke that
+    /// leaves the page ends on its edge. A number that is not finite becomes `0`.
     pub fn clamped(x: f32, y: f32, cols: u8, rows: u8) -> Self {
         let fix = |v: f32, max: u8| {
             if v.is_finite() {
-                v.clamp(0.0, f32::from(max)) + 0.0
+                v.clamp(0.0, f32::from(max).min(MAX_COORD)) + 0.0
             } else {
                 0.0
             }
@@ -160,9 +165,10 @@ impl GridRect {
         self.h
     }
 
-    /// Whether the point is inside, the borders included.
+    /// Whether the point is inside, the borders included. The far edges are `x + w` and `y + h`
+    /// in `f64`: the same rule as a region's cover.
     pub fn contains(self, p: GridPt) -> bool {
-        p.x >= self.x && p.x <= self.x + self.w && p.y >= self.y && p.y <= self.y + self.h
+        self.bounds_f64().contains(p.xy())
     }
 
     fn bounds_f64(self) -> Rect {
@@ -259,6 +265,13 @@ struct Rect {
     y1: f64,
 }
 
+impl Rect {
+    /// Borders included.
+    fn contains(self, (x, y): (f64, f64)) -> bool {
+        x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
+    }
+}
+
 impl Geometry {
     fn build(cols: u8, rows: u8, slots: Vec<Slot>) -> Result<Self, GeometryError> {
         let cells = usize::from(cols) * usize::from(rows);
@@ -336,16 +349,10 @@ impl Geometry {
         Self::build(cols, 1, slots)
     }
 
-    /// The geometry of one folder page: a square block of `folder_page_slots` cells, icon `i` in
-    /// cell `i`. The block's shape is a guess (`[inf]`, OQ10): 9 slots make 3 x 3.
+    /// The geometry of one folder page, icon `i` in cell `i`, on the folder grid of
+    /// [`folder_dims`].
     pub fn of_folder_page(grid: &Grid, page: &FolderPage) -> Result<Self, GeometryError> {
-        let slots = u16::from(grid.folder_page_slots);
-        let mut cols = 1u8;
-        while u16::from(cols) * u16::from(cols) < slots {
-            cols += 1;
-        }
-        let rows =
-            u8::try_from(slots.div_ceil(u16::from(cols))).map_err(|_| GeometryError::BadGrid)?;
+        let (cols, rows) = folder_dims(grid).ok_or(GeometryError::BadGrid)?;
         let out = page
             .icons()
             .enumerate()
@@ -409,22 +416,20 @@ impl Geometry {
         let r = rect.bounds_f64();
         self.slots
             .iter()
-            .filter(|s| {
-                let (cx, cy) = centre(s.rect.bounds_f64());
-                cx >= r.x0 && cx <= r.x1 && cy >= r.y0 && cy <= r.y1
-            })
+            .filter(|s| r.contains(centre(s.rect.bounds_f64())))
             .map(|s| s.item.clone())
             .collect()
     }
 
-    /// The items a stroke covers, in tile order: those it encloses when it is closed with three
-    /// points or more, else those it crosses. See the module docs for both rules.
+    /// The items a stroke covers, in tile order: those it encloses when it is closed, those it
+    /// crosses when it is open. A closed stroke of fewer than three points encloses nothing. See
+    /// the module docs for both rules.
     pub fn covered_by(&self, points: &[GridPt], closed: bool) -> Vec<ItemId> {
-        if points.is_empty() {
+        if points.is_empty() || (closed && points.len() < 3) {
             return Vec::new();
         }
         let line: Vec<(f64, f64)> = points.iter().map(|p| p.xy()).collect();
-        let enclose = closed && points.len() >= 3;
+        let enclose = closed;
         self.slots
             .iter()
             .filter(|s| {
@@ -442,16 +447,35 @@ impl Geometry {
     /// The items a closed stroke encloses, whatever its length. For a polygon of fewer than three
     /// points that is nothing.
     pub fn enclosed_by(&self, points: &[GridPt]) -> Vec<ItemId> {
-        if points.len() < 3 {
-            return Vec::new();
-        }
         self.covered_by(points, true)
+    }
+
+    /// Whether `p` is on the surface: in `[0, cols] x [0, rows]`.
+    pub fn holds(&self, p: GridPt) -> bool {
+        self.cell_at(p).is_some()
     }
 
     /// The items an open stroke crosses, in tile order.
     pub fn crossed_by(&self, points: &[GridPt]) -> Vec<ItemId> {
         self.covered_by(points, false)
     }
+}
+
+/// The columns and rows of a folder page: the phone's `homeScreenIconFolderColumns` and
+/// `homeScreenIconFolderRows` when the grid came from its metrics, else the smallest square that
+/// holds `folder_page_slots` (`[inf]`, OQ10: 9 slots make 3 x 3). `None` when the slots do not fit
+/// 32 cells.
+pub fn folder_dims(grid: &Grid) -> Option<(u8, u8)> {
+    if let Some(dims) = crate::metrics::folder_dims(grid) {
+        return Some(dims);
+    }
+    let slots = u16::from(grid.folder_page_slots);
+    let mut cols = 1u8;
+    while u16::from(cols) * u16::from(cols) < slots {
+        cols += 1;
+    }
+    let rows = u8::try_from(slots.div_ceil(u16::from(cols))).ok()?;
+    (usize::from(cols) * usize::from(rows) <= 32).then_some((cols, rows))
 }
 
 fn centre(r: Rect) -> (f64, f64) {
