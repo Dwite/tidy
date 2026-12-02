@@ -16,8 +16,10 @@
 //! | none (new journal) | a Restore's intent, of offer K of apply S | `Restoring { S, K }` | `intent restore S` (K: its `target` and `before`) |
 //! | `Pending` | `End(Changed)`, with the last read `seen` | `Open { backup, K = (before, seen) }` | `changed <seen>` |
 //! | `Pending` | `End(Changed)`, no read | refused (`OutOfOrder`): the journal stays pending | none |
+//! | `Pending` | `End(Verified)` | `None`, after `LaterVerified` to every other journal of the phone | `end verified` |
 //! | `Pending` | `End(other)` | `None` | `end <word>` |
-//! | `Restoring` | `End(any)` | `None` | `end <word>` |
+//! | `Restoring { S, K }` | `End(Restored)` | `None`, after `Restored { K }` to journal S | `end restored` |
+//! | `Restoring` | `End(other)` | `None` | `end <word>` |
 //! | `Open K` | `Restore { K, phone }`, phone = `seen` or not read yet | `Open K`: the Restore may go on | none |
 //! | `Open K` | `Restore { K, phone }`, phone ≠ `seen` | refused (`Drift`) | none |
 //! | any other | `Restore` | refused (`Closed`) | none |
@@ -29,17 +31,21 @@
 //! | `None`, `Decided` | `End` | refused (`OutOfOrder`) | none |
 //! | any | a crash | the state of the durable lines | none |
 //!
+//! [`Next::cause`] names the events an end sends to other journals. The engine writes them
+//! first, then the end line: a crash between them leaves the journal pending, and recovery,
+//! which ends it with the same transition, sends them again (each is a no-op the second time).
+//!
 //! Who sends which event (the engine):
 //!
 //! - `End`: the end line of a live apply or Restore, and of recovery.
 //! - `Restore`: the look of a Restore (phone not read yet), and again right before its send,
 //!   under the lock, with the content of the look's read.
-//! - `Restored`: a live Restore that ends `Restored` or finds the phone already restored, before
-//!   it releases the lock; and recovery of a Restore journal that closes `Restored`, before that
-//!   journal's end line. The event goes to the source journal the Restore's intent names.
+//! - `Restored`: the cause of a Restore journal's `End(Restored)` (live or in recovery), sent to
+//!   the source journal its intent names; and a live Restore that finds the phone already
+//!   restored (it has no journal), before it releases the lock.
 //! - `Keep`: the human keeps the phone as it is.
-//! - `LaterVerified`: an apply that verified, live or in recovery, sends it to every other
-//!   journal of the phone before its own end line.
+//! - `LaterVerified`: the cause of an apply journal's `End(Verified)`, live or in recovery,
+//!   sent to every other journal of the phone.
 //!
 //! An offer is shown only from `Open`, read back from the journal: never from a pending journal,
 //! whatever the live run saw.
@@ -108,12 +114,23 @@ pub enum OfferEvent {
     LaterVerified,
 }
 
-/// The state after an event, and the line to write for it. The new state holds only once that
-/// line is durable.
+/// The state after an event, the line to write for it, and what it causes elsewhere. The new
+/// state holds only once that line is durable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Next {
     pub state: OfferState,
     pub record: Option<Record>,
+    /// Events for other journals, to write before `record`.
+    pub cause: Option<Cause>,
+}
+
+/// What an end line causes on other journals of the phone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// An apply verified: send [`OfferEvent::LaterVerified`] to every other journal.
+    Supersede,
+    /// A Restore landed: send [`OfferEvent::Restored`] with `key` to the journal of `source`.
+    Decide { source: ApplyId, key: OfferKey },
 }
 
 /// Why [`next`] refused an event. Fixed words.
@@ -139,6 +156,7 @@ pub fn next(state: &OfferState, event: OfferEvent) -> Result<Next, Refusal> {
         Ok(Next {
             state: state.clone(),
             record: None,
+            cause: None,
         })
     };
     let decide = |decision, key| {
@@ -148,6 +166,14 @@ pub fn next(state: &OfferState, event: OfferEvent) -> Result<Next, Refusal> {
                 decision,
                 offer: key,
             }),
+            cause: None,
+        })
+    };
+    let end = |ended, cause| {
+        Ok(Next {
+            state: S::None,
+            record: Some(Record::End(ended)),
+            cause,
         })
     };
     match (state, event) {
@@ -166,6 +192,7 @@ pub fn next(state: &OfferState, event: OfferEvent) -> Result<Next, Refusal> {
                 },
             }),
             record: Some(Record::Changed { seen }),
+            cause: None,
         }),
         (
             S::Pending { .. },
@@ -175,10 +202,27 @@ pub fn next(state: &OfferState, event: OfferEvent) -> Result<Next, Refusal> {
             },
         )
         | (S::None | S::Open(_) | S::Decided(_), E::End { .. }) => Err(Refusal::OutOfOrder),
-        (S::Pending { .. } | S::Restoring { .. }, E::End { ended, .. }) => Ok(Next {
-            state: S::None,
-            record: Some(Record::End(ended)),
-        }),
+        (
+            S::Pending { .. },
+            E::End {
+                ended: Ended::Verified,
+                ..
+            },
+        ) => end(Ended::Verified, Some(Cause::Supersede)),
+        (
+            S::Restoring { source, key },
+            E::End {
+                ended: Ended::Restored,
+                ..
+            },
+        ) => end(
+            Ended::Restored,
+            Some(Cause::Decide {
+                source: source.clone(),
+                key: *key,
+            }),
+        ),
+        (S::Pending { .. } | S::Restoring { .. }, E::End { ended, .. }) => end(ended, None),
         (S::Open(o), E::Restore { key, phone }) if o.key == key => {
             if phone.is_some_and(|p| p != key.seen) {
                 Err(Refusal::Drift)

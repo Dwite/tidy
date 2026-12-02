@@ -278,3 +278,76 @@ async fn p17b_a_decision_never_lands_on_a_replaced_journal() {
         assert_eq!(records.len(), 2, "no decision line: {records:?}");
     }
 }
+
+/// Review mutation F: "keep the phone as it is" records the decision and nothing else. It does
+/// not read or write the phone, and it does not touch the pin book.
+#[tokio::test(start_paused = true)]
+async fn p17b_keep_touches_neither_the_pin_book_nor_the_phone() {
+    let p = phone(Quirks::ios26_6());
+    let b = Bench::new();
+    let offer = side_effect(&p, &b, "app.tidy.demo.recipes")
+        .await
+        .take_restore_offer()
+        .unwrap();
+    let source = offer.source().clone();
+    let u = p.udid();
+    let pins = b.store.pins_text(&u);
+    assert!(pins.is_some(), "the write left a pin book");
+    let phone_before = p.sim().device().state().clone();
+    let (reads, sends) = (p.reads(), p.send_calls());
+    tidy_engine::keep_current(&b.stores(), offer).unwrap();
+    assert_eq!(b.store.pins_text(&u), pins, "the pin book is untouched");
+    assert_eq!((p.reads(), p.send_calls()), (reads, sends));
+    assert_eq!(p.sim().device().state(), &phone_before);
+    assert_eq!(
+        tidy_core::OfferState::of(&b.store.records(&u, &source).unwrap()),
+        tidy_core::OfferState::Decided(tidy_core::Decision::Kept)
+    );
+}
+
+/// Review mutation H: a Restore that does not land leaves the offer it tried open, as it was:
+/// no decision line, the same `seen`, and recovery offers it again.
+#[tokio::test(start_paused = true)]
+async fn p17b_a_failed_restore_keeps_the_original_offer_open() {
+    // Lost: nothing landed (`NotApplied`). Side effect: the Restore landed with a stray app
+    // (`Changed`). Not sent: the connection never opened (`Aborted`).
+    for how in ["lost", "side effect", "not sent"] {
+        let p = phone(Quirks::ios26_6());
+        let b = Bench::new();
+        let offer = side_effect(&p, &b, "app.tidy.demo.recipes")
+            .await
+            .take_restore_offer()
+            .unwrap();
+        let (source, seen) = (offer.source().clone(), offer.seen());
+        match how {
+            "lost" => p.hooks().lost.push(2),
+            "side effect" => p.hooks().after_send.push((
+                2,
+                Box::new(|d: &mut SimDevice| app_appended(d, "app.tidy.demo.archive")),
+            )),
+            _ => p.hooks().not_sent_at.push(2),
+        }
+        let r = b.restore_with(&p, offer, cfg(2), None).await.unwrap();
+        assert!(
+            !matches!(
+                r.outcome,
+                Outcome::Restored { .. } | Outcome::AlreadyApplied
+            ),
+            "{how}: {r:?}"
+        );
+        let records = b.store.records(&p.udid(), &source).unwrap();
+        let state = tidy_core::OfferState::of(&records);
+        assert_eq!(
+            state.open().map(|o| o.key.seen),
+            Some(seen),
+            "{how}: {records:?}"
+        );
+        let again = offers(b.recover(&p).await);
+        assert_eq!(again.len(), 1, "{how}");
+        assert_eq!(
+            (again[0].source(), again[0].seen()),
+            (&source, seen),
+            "{how}"
+        );
+    }
+}

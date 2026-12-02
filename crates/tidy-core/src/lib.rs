@@ -94,7 +94,7 @@ pub use layout::{
 pub use looks::Looks;
 pub use metrics::{METRICS_KEYS, MetricsError};
 pub use nonempty::NonEmptyVec;
-pub use offer::{Next, Offer, OfferEvent, OfferKey, OfferState, Refusal};
+pub use offer::{Cause, Next, Offer, OfferEvent, OfferKey, OfferState, Refusal};
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
 pub use payload::{KeepRule, SelfCheckError};
 pub use pins::{PagePins, PinBook, PinBookError};

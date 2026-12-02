@@ -53,7 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
-use tidy_core::offer::{self, Offer, OfferEvent, OfferKey, OfferState, Refusal};
+use tidy_core::offer::{self, Cause, Offer, OfferEvent, OfferKey, OfferState, Refusal};
 use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, BackupId, Backups, Canon, ConfigError, Conflict,
     ContentDigest, DecodeError, Device, DeviceError, Effect, Ended, Event, FailKind, Grid,
@@ -976,17 +976,18 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         }
     }
 
-    /// Right before the lock is released: the offer events of this write's end, and the offer
-    /// the report may show, read back from the journals. A Restore that landed, or found the
-    /// phone already restored, closes its offer. A failure leaves the offer open (recovery offers
-    /// it again) and is the report's store error, unless an earlier one is.
+    /// Right before the lock is released: the decision of a Restore that found the phone already
+    /// restored (it has no journal), and the offer the report may show, read back from the
+    /// journals. A failure leaves the offer open (recovery offers it again) and is the report's
+    /// store error, unless an earlier one is.
     fn settle_offer(&mut self, o: &Outcome) {
         let (j, udid) = (self.stores.journals, &self.p.udid);
         let result = match &self.job {
             Job::Restore { offer, .. } => {
-                let landed = matches!(o, Outcome::Restored { .. } | Outcome::AlreadyApplied);
+                // `Restored` closed the offer before the Restore's end line. A phone already
+                // restored has no journal: its decision is written here.
                 let event = OfferEvent::Restored { key: offer.key };
-                (if landed {
+                (if *o == Outcome::AlreadyApplied {
                     feed(j, udid, &offer.source, event)
                 } else {
                     Ok(())
@@ -1072,19 +1073,18 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             {
                 return Err(Storage("journal"));
             }
-            // The end line as the offer lifecycle writes it. An apply's `changed` end names the
-            // newest read: the window is complete and every read of it succeeded, or the step
-            // would not close the journal. A verified apply closes every older offer first.
+            // The end line as the offer lifecycle writes it, after what it causes elsewhere (a
+            // verified apply supersedes every other offer, a landed Restore closes its own). An
+            // apply's `changed` end names the newest read: the window is complete and every read
+            // of it succeeded, or the step would not close the journal.
             Mark::End(ended) => {
                 let seen = self.newest.as_ref().map(|(r, _)| r.content_digest());
-                let event = OfferEvent::End { ended, seen };
-                let verified = ended == Ended::Verified && self.job.kind() == WriteKind::Apply;
-                (if verified {
-                    supersede(self.stores.journals, udid, id)
-                } else {
-                    Ok(())
-                })
-                .and_then(|()| feed(self.stores.journals, udid, id, event))
+                feed(
+                    self.stores.journals,
+                    udid,
+                    id,
+                    OfferEvent::End { ended, seen },
+                )
             }
         }
         .map_err(|error| self.store_failure(error, Storage("journal")))
@@ -1357,9 +1357,11 @@ fn offer_state(j: &dyn Journals, udid: &Udid, apply: &ApplyId) -> Result<OfferSt
     Ok(OfferState::of(&j.records(udid, apply)?))
 }
 
-/// Feed `event` to the offer of `apply`'s journal and write the line the lifecycle returns. The
-/// store appends a line only where it follows the journal it finds, so a decision that names
-/// one offer never lands on a journal that holds another ([`tidy_core::append_point`]).
+/// Feed `event` to the offer of `apply`'s journal: write what it causes on other journals of
+/// the phone, then the line the lifecycle returns for `apply`. The store appends a line only
+/// where it follows the journal it finds, so a decision that names one offer never lands on a
+/// journal that holds another ([`tidy_core::append_point`]). A failure stops before `apply`'s
+/// own line: an end line is written only after everything it causes.
 fn feed(
     j: &dyn Journals,
     udid: &Udid,
@@ -1367,20 +1369,23 @@ fn feed(
     event: OfferEvent,
 ) -> Result<(), StoreError> {
     let next = offer::next(&offer_state(j, udid, apply)?, event).map_err(refused)?;
+    match &next.cause {
+        Some(Cause::Supersede) => {
+            for other in j.applies(udid)? {
+                if &other != apply {
+                    feed(j, udid, &other, OfferEvent::LaterVerified)?;
+                }
+            }
+        }
+        Some(Cause::Decide { source, key }) => {
+            feed(j, udid, source, OfferEvent::Restored { key: *key })?;
+        }
+        None => {}
+    }
     match next.record {
         Some(line) => j.append(udid, apply, &line),
         None => Ok(()),
     }
-}
-
-/// A verified apply closes every other open offer of the phone, before its own end line.
-fn supersede(j: &dyn Journals, udid: &Udid, verified: &ApplyId) -> Result<(), StoreError> {
-    for apply in j.applies(udid)? {
-        if &apply != verified {
-            feed(j, udid, &apply, OfferEvent::LaterVerified)?;
-        }
-    }
-    Ok(())
 }
 
 fn refused(_: Refusal) -> StoreError {
@@ -1558,8 +1563,9 @@ async fn close_pending<D: Device, B>(
     }
 }
 
-/// The end line of a journal recovery closes, after the offer events it causes: a verified
-/// apply supersedes every other open offer, a landed Restore closes the offer its intent names.
+/// The end line of a journal recovery closes, after the offer events it causes (the same
+/// transition as live): a verified apply supersedes every other open offer, a landed Restore
+/// closes the offer its intent names.
 fn end_journal(
     j: &dyn Journals,
     udid: &Udid,
@@ -1567,14 +1573,6 @@ fn end_journal(
     outcome: &Outcome,
     seen: &Observed,
 ) -> Result<(), StoreError> {
-    let state = offer_state(j, udid, apply)?;
-    match (&state, outcome) {
-        (OfferState::Pending { .. }, Outcome::Verified { .. }) => supersede(j, udid, apply)?,
-        (OfferState::Restoring { source, key }, Outcome::Restored { .. }) => {
-            feed(j, udid, source, OfferEvent::Restored { key: *key })?;
-        }
-        _ => {}
-    }
     let last = match seen {
         Observed::Phone(reads) => match reads.last() {
             Some(Readback::Read(r)) => Some(r.content),

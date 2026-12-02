@@ -83,6 +83,7 @@ const COVERED: &[&str] = &[
     "BundleId",
     "Canon",
     "CanonKey",
+    "Cause",
     "Change",
     "ChangeSet",
     "Conflict",
@@ -1377,7 +1378,17 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
         limits: Vec::new(),
         settle: cfg.settle_policy(),
     };
-    shown.add("OfferState", &tidy_core::OfferState::of(&[restore]));
+    let restoring = tidy_core::OfferState::of(&[restore]);
+    shown.add("OfferState", &restoring);
+    let landed = tidy_core::offer::next(
+        &restoring,
+        tidy_core::OfferEvent::End {
+            ended: tidy_core::Ended::Restored,
+            seen: None,
+        },
+    )
+    .expect("a Restore ends");
+    shown.add("Cause", &landed.cause.expect("it closes its offer"));
     shown.add_display(
         "BadApplyId",
         &tidy_core::ApplyId::parse("qzk/apply").expect_err("not an apply id"),
