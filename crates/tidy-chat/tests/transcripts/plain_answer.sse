@@ -1,0 +1,15 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_t1"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_t1","delta":"Your Home Screen "}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_t1","delta":"looks tidy."}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"msg_t1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Your Home Screen looks tidy."}]}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_t1","usage":{"input_tokens":10,"output_tokens":6,"total_tokens":16}}}
+

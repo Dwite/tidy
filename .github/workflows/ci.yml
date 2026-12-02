@@ -40,6 +40,17 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: The model side builds without human-gate (O§9)
         run: cargo check --locked -p tidy-model-side -p tidy-engine
+      - name: The chat crate builds alone, without human-gate (O§9)
+        run: cargo check --locked -p tidy-chat
+      - name: human-gate is not in tidy-chat's feature tree (O§9)
+        shell: bash
+        run: |
+          tree=$(cargo tree -e features --locked -p tidy-chat)
+          grep -q tidy-engine <<<"$tree" || { echo "tidy-engine is missing from the tree"; exit 1; }
+          if grep -n human-gate <<<"$tree"; then
+            echo "human-gate is in tidy-chat's dependency tree"
+            exit 1
+          fi
       - name: The real-phone read test compiles (it runs only with a phone, by hand)
         if: runner.os == 'macOS'
         run: cargo check --locked -p tidy-device --features usb-read-tests --tests
