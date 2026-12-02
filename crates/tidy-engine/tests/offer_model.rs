@@ -25,6 +25,11 @@
 //!
 //! At the end the faults are cleared and recovery runs until no journal is pending; then every
 //! journal that holds an open offer must be offered (none is lost), and 2 is checked in full.
+//!
+//! Issue 19 (P2-2): 256 cases of 1 to 9 steps never reached a recovery that stops between a
+//! decision line and its end line. The run is now [`CASES`] cases of up to 12 steps, and the
+//! failures that 4096 cases found from the seeds 1, 2, 5, 6 and 987654321 run on every
+//! `cargo test`, shrunk, as fixed cases ([`the_regression_cases_hold`]).
 
 #![allow(clippy::many_single_char_names)]
 
@@ -40,6 +45,12 @@ use proptest::strategy::ValueTree;
 use tidy_core::{ApplyConfig, ContentDigest, Decision, Ended, Outcome, RawReply, Record, Udid};
 use tidy_engine::{ApplyId, Journals, Recovered, Report, RestoreOffer, Stores};
 use tidy_sim::{Quirks, SimDevice};
+
+/// The cases of the committed run. `PROPTEST_CASES` overrides it.
+const CASES: u32 = 1024;
+
+/// Steps per case: 1 to 12.
+const STEPS: std::ops::Range<usize> = 1..13;
 
 fn cfg() -> ApplyConfig {
     ApplyConfig {
@@ -569,18 +580,131 @@ fn rt() -> tokio::runtime::Runtime {
 }
 
 proptest! {
-    #![proptest_config(common::env::fixed_config(256, 0x0ffe_2017))]
+    #![proptest_config(common::env::fixed_config(CASES, 0x0ffe_2017))]
 
     /// See the module docs.
     #[test]
-    fn the_offer_lifecycle_keeps_its_invariants(steps in proptest::collection::vec(arb_step(), 1..10)) {
-        rt().block_on(async {
-            let mut w = World::new();
-            for (i, step) in steps.iter().enumerate() {
-                w.run(step).await.map_err(|e| fail(format!("step {i} {step:?}: {e}")))?;
-            }
-            w.settle().await
-        })?;
+    fn the_offer_lifecycle_keeps_its_invariants(steps in proptest::collection::vec(arb_step(), STEPS)) {
+        check(&steps)?;
+    }
+}
+
+/// Run `steps`, then settle, checking the invariants after each.
+fn check(steps: &[Step]) -> Result<(), TestCaseError> {
+    rt().block_on(async {
+        let mut w = World::new();
+        for (i, step) in steps.iter().enumerate() {
+            w.run(step)
+                .await
+                .map_err(|e| fail(format!("step {i} {step:?}: {e}")))?;
+        }
+        w.settle().await
+    })
+}
+
+/// Issue 19 (P2-2): what 4096 cases of up to 12 steps found on the code before the fix, from
+/// the seed each line names, shrunk by proptest (987654321: the 817th case the runner draws
+/// in [`the_model_reaches_every_decision`]'s way, shrunk by hand). Each is a decision line
+/// written for an end that a recovery cut short, and that the next recovery did not reach: a
+/// later apply or a Restore stalls, recovery reads its target, writes the decision, and stops
+/// before the end line; the phone changes.
+#[test]
+fn the_regression_cases_hold() {
+    use Fault::{None as Clean, SideEffect, SideEffectThenStall, Stall};
+    use Step::{Apply, Edit, Recover, Restore};
+    let cases: [(u64, Vec<Step>); 5] = [
+        (
+            1,
+            vec![
+                Apply {
+                    mv: (0, 0, 1),
+                    fault: SideEffect,
+                    crash: None,
+                },
+                Apply {
+                    mv: (0, 2, 0),
+                    fault: Stall,
+                    crash: None,
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+        (
+            2,
+            vec![
+                Apply {
+                    mv: (0, 2, 0),
+                    fault: SideEffect,
+                    crash: None,
+                },
+                Apply {
+                    mv: (0, 2, 0),
+                    fault: Clean,
+                    crash: Some(7),
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+        (
+            5,
+            vec![
+                Apply {
+                    mv: (2, 0, 0),
+                    fault: SideEffect,
+                    crash: None,
+                },
+                Restore {
+                    pick: 0,
+                    fault: Stall,
+                    crash: None,
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+        (
+            6,
+            vec![
+                Apply {
+                    mv: (0, 0, 1),
+                    fault: SideEffect,
+                    crash: None,
+                },
+                Recover { die_after: None },
+                Restore {
+                    pick: 0,
+                    fault: Clean,
+                    crash: Some(7),
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+        (
+            987_654_321,
+            vec![
+                Apply {
+                    mv: (37, 5, 11),
+                    fault: SideEffectThenStall,
+                    crash: None,
+                },
+                Recover { die_after: None },
+                Apply {
+                    mv: (38, 2, 7),
+                    fault: Clean,
+                    crash: Some(7),
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+    ];
+    for (seed, steps) in cases {
+        if let Err(e) = check(&steps) {
+            panic!("seed {seed}: {e}");
+        }
     }
 }
 
@@ -592,7 +716,7 @@ fn the_model_reaches_every_decision() {
         proptest::test_runner::TestRunner::new(common::env::fixed_config(96, 0x0ffe_2017));
     let mut seen = BTreeSet::new();
     for _ in 0..96 {
-        let steps = proptest::collection::vec(arb_step(), 1..10)
+        let steps = proptest::collection::vec(arb_step(), STEPS)
             .new_tree(&mut runner)
             .unwrap()
             .current();
