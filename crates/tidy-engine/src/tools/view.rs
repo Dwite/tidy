@@ -1,8 +1,14 @@
 //! What the tools take and give: serde types with a JSON Schema each (O§9).
 //!
 //! These shapes are the tool contract for every surface (CLI, MCP, chat, app). Field and variant
-//! names are stable: rename one only with a new tool name. Each view a model reads carries app
-//! ids, folder names and item ids. None carries the UDID, the device name, icon data or a raw
+//! names are stable: rename one only with a new tool name. `tests/golden/tool_schemas.json`
+//! holds every schema, so a rename shows in review.
+//!
+//! Every schema fits the strict mode of `OpenAI` (`super::schema`): every property is required,
+//! and an optional one takes `null`. So an output field with no value is `null`, never left out,
+//! and an input may give `null` or leave the field out.
+//!
+//! Each view a model reads carries app ids, folder names and item ids. None carries the UDID, the device name, icon data or a raw
 //! dictionary. Folder names, ids and change lines are untrusted data (G17): [`NOTICE`] says so
 //! next to them.
 
@@ -15,7 +21,7 @@ pub const NOTICE: &str = tidy_core::change::UNTRUSTED_NOTICE;
 /// Most edit ops one proposal may hold.
 pub const MAX_OPS: usize = 64;
 
-/// No arguments.
+/// No arguments: `{}`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NoArgs {}
@@ -36,14 +42,27 @@ pub struct RequestArgs {
     pub request: RequestId,
 }
 
-/// A proposal's id: `p` and a number, unique within one tools instance.
+/// A proposal's id: `p` and a number from 1 with no leading zero, unique within one tools
+/// instance.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
+#[schemars(inline)]
 pub struct ProposalId(pub String);
+
+impl ProposalId {
+    /// The number of an id tidy made: `p1` is 1. Any other spelling (`p01`, `p+1`, `P1`) is
+    /// `None`, so one proposal has one id.
+    pub fn number(&self) -> Option<u64> {
+        let digits = self.0.strip_prefix('p')?;
+        let canonical = digits.bytes().all(|b| b.is_ascii_digit()) && !digits.starts_with('0');
+        if canonical { digits.parse().ok() } else { None }
+    }
+}
 
 /// An approval request's id: `r-` and 16 random hex digits. It also names the apply's journal.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
+#[schemars(inline)]
 pub struct RequestId(pub String);
 
 /// `Debug` of an id a caller gave: the text when it has the shape tidy makes (`keep` says
@@ -120,16 +139,16 @@ pub struct ItemView {
     /// `app`, `web_clip`, `web_app`, `other_icon`, `widget`, `stack`, `opaque` or `folder`.
     pub kind: String,
     /// A folder's name. Untrusted data.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub name: Option<String>,
     /// A widget's size: `small`, `medium`, `large` or `extra_large`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub size: Option<String>,
     /// The cell (from 0, row by row) the item is pinned to on its page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub pinned_cell: Option<u8>,
     /// A folder's pages, each a list of item ids.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub folder_pages: Option<Vec<Vec<String>>>,
 }
 
@@ -286,11 +305,11 @@ impl RequestState {
     }
 }
 
-/// An approval request and the proposal it carries, for the app's sheet and for the model.
+/// An approval request and the proposal it carries, for the app's sheet and for the model:
+/// `{"request":"r-…","state":{"state":"approved","via":"app_sheet"},"proposal":{…}}`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RequestView {
     pub request: RequestId,
-    #[serde(flatten)]
     pub state: RequestState,
     pub proposal: ProposalView,
 }
@@ -304,9 +323,15 @@ pub struct BackupView {
     /// `apply` or `restore`: what that write sent.
     pub kind: String,
     /// How the write ended: `verified`, `already_applied`, `not_applied`, `restored`,
-    /// `changed`, `failed` or `aborted`. None while the journal is open.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `changed`, `failed` or `aborted`. `null` while the journal is open.
+    #[serde(default)]
     pub ended: Option<String>,
+}
+
+/// What `list_backups` returns: the backups, oldest apply first.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupList {
+    pub backups: Vec<BackupView>,
 }
 
 /// The user's and the assistant's marks on the layout, resolved to items (O§10).
@@ -323,11 +348,11 @@ pub struct MarkView {
     /// `item`, `region`, `stroke` or `arrow`.
     pub kind: String,
     /// `dock`, `page <n>` or `folder:<n>`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub on: Option<String>,
     /// Ids of the items the mark covers.
     pub covers: Vec<String>,
     /// The user's note. Untrusted data.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub note: Option<String>,
 }

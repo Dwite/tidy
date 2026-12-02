@@ -143,7 +143,7 @@ where
         queue: super::ApprovalQueue,
         settings: WriteSettings,
     ) -> Self {
-        let journals: Arc<dyn Journals> = store.clone();
+        let journals: Arc<dyn crate::JournalReader> = store.clone();
         Self {
             model: ModelTools::new(dev, journals, queue),
             backups,

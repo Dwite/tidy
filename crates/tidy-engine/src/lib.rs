@@ -52,7 +52,9 @@ pub use run::{
 };
 #[cfg(feature = "human-gate")]
 pub use run::{apply, keep_current, restore};
-pub use store::{ApplyId, BadApplyId, Journals, Locks, PinLedger, StoreError, WriteLock};
+pub use store::{
+    ApplyId, BadApplyId, JournalReader, Journals, Locks, PinLedger, StoreError, WriteLock,
+};
 pub use tools::{
     AnnotationSource, ApprovalQueue, ApprovalVia, ModelTools, ToolEffect, ToolError, ToolSpec,
 };
