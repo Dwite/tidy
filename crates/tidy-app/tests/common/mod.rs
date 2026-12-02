@@ -381,3 +381,40 @@ pub fn page_of(tidy: &Tidy, item: &tidy_core::ItemId) -> Option<usize> {
         .iter()
         .position(|p| p.tiles().iter().any(|t| &t.id() == item))
 }
+
+/// Reverse the order of icons on pages 1 and 3, one move at a time, until the draft holds `n`
+/// changes.
+pub fn long_draft(ui: &mut Ui, n: usize) {
+    ui.edit(|t| {
+        for page in [0, 2] {
+            let icons: Vec<tidy_core::ItemId> = t.draft().pages()[page]
+                .tiles()
+                .iter()
+                .filter_map(|x| match x {
+                    tidy_core::Tile::Icon(i) => Some(i.id().clone()),
+                    _ => None,
+                })
+                .collect();
+            let key = t.draft().pages()[page].key();
+            for item in icons {
+                if t.lines().len() >= n {
+                    return;
+                }
+                t.edit(|s| {
+                    let _ = s.move_item(
+                        &item,
+                        tidy_core::Place {
+                            container: tidy_core::Container::Page(key),
+                            index: 0,
+                        },
+                    );
+                });
+            }
+        }
+    });
+    assert!(
+        ui.rt.state.lines().len() >= n,
+        "{}",
+        ui.rt.state.lines().len()
+    );
+}

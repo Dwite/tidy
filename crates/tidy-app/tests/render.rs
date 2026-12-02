@@ -11,7 +11,7 @@ use rune::render::{Gpu, Offscreen, Renderer, write_png};
 use tidy_app::demo::DemoPhone;
 use tidy_app::engine::Pace;
 use tidy_app::sheet::Sheet;
-use tidy_app::view::WINDOW;
+use tidy_app::view::{MIN_WINDOW, WINDOW};
 
 const SCALE: f32 = 2.0;
 
@@ -28,6 +28,8 @@ struct Camera {
     gpu: Gpu,
     renderer: Renderer,
     target: Offscreen,
+    /// The window size `target` is made for, in points.
+    size: (f32, f32),
     dir: PathBuf,
 }
 
@@ -49,11 +51,17 @@ impl Camera {
             gpu,
             renderer,
             target,
+            size: WINDOW,
             dir: out_dir(),
         }
     }
 
     fn shoot(&mut self, ui: &mut Ui, name: &str) {
+        if ui.size != self.size {
+            self.size = ui.size;
+            self.target =
+                Offscreen::new(&self.gpu.device, pixels(self.size.0), pixels(self.size.1));
+        }
         ui.rt.frame(0.0);
         self.renderer.render_runtime_to_offscreen(
             &self.gpu.device,
@@ -62,7 +70,7 @@ impl Camera {
             &mut ui.rt,
         );
         let rgba = self.target.read(&self.gpu.device);
-        let (w, h) = (pixels(WINDOW.0), pixels(WINDOW.1));
+        let (w, h) = (pixels(self.size.0), pixels(self.size.1));
         assert_eq!(rgba.len(), usize::try_from(w * h * 4).expect("pixel count"));
         assert!(
             rgba.chunks(4).any(|p| p[..3] != rgba[..3]),
@@ -181,7 +189,59 @@ fn the_screens_render() {
         cam.shoot(&mut unread, &format!("check-unconfirmed-{theme}"));
 
         review_r4(&mut cam, dark, theme);
+        review_r5(&mut cam, dark, theme);
     }
+}
+
+/// A Demo phone with page 2 hidden, in the smallest window.
+fn small_with_a_hidden_page(dark: bool) -> Ui {
+    let phone = DemoPhone::new();
+    phone.edit(|d| d.state_mut().pages[1].hidden = true);
+    Ui::sized(phone, dark, SCALE, common::instant(), MIN_WINDOW)
+}
+
+fn review_r5(cam: &mut Camera, dark: bool, theme: &str) {
+    // Review r5 of PR 16: at the smallest window, with every list long, what a send cannot
+    // check stays next to its button.
+    let mut apply = small_with_a_hidden_page(dark);
+    common::long_draft(&mut apply, 23);
+    apply.click("review");
+    apply.settle();
+    cam.shoot(&mut apply, &format!("apply-min-long-{theme}"));
+
+    let mut restore = small_with_a_hidden_page(dark);
+    common::long_draft(&mut restore, 23);
+    restore.phone.interfere_after_send(reverse_first_page);
+    restore.click("review");
+    restore.click("apply");
+    restore.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    restore.edit(|t| {
+        t.expand("difference");
+        t.expand("lost");
+    });
+    restore.settle();
+    cam.shoot(&mut restore, &format!("restore-min-long-{theme}"));
+
+    // A send that showed a hidden page, then the icons went back before both readbacks.
+    let phone = DemoPhone::new();
+    phone.edit(|d| d.state_mut().pages[1].hidden = true);
+    let mut sent = Ui::scaled(phone, dark, SCALE);
+    let mut old = None;
+    sent.phone.edit(|d| old = Some(d.state().clone()));
+    let old = old.expect("the phone's state");
+    sent.edit(|t| common::move_many(t, 1));
+    sent.phone.interfere_after_send(move |d| {
+        let shown: Vec<bool> = d.state().pages.iter().map(|p| p.hidden).collect();
+        *d.state_mut() = old;
+        for (p, hidden) in d.state_mut().pages.iter_mut().zip(shown) {
+            p.hidden = hidden;
+        }
+    });
+    sent.click("review");
+    sent.click("apply");
+    sent.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    sent.settle();
+    cam.shoot(&mut sent, &format!("not-applied-sent-{theme}"));
 }
 
 fn review_r4(cam: &mut Camera, dark: bool, theme: &str) {

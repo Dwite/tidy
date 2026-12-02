@@ -269,30 +269,11 @@ pub fn also_text(w: Written, job: Job) -> Option<&'static str> {
     }
 }
 
-/// The parts no read shows, as a list in a sentence: "hidden pages, …, or icon dates".
-fn unread_names() -> String {
-    let names: Vec<&str> = Written::unread()
-        .filter_map(|w| match w {
-            Written::Items | Written::Library => None,
-            Written::Cells => Some("where icons sit on a page"),
-            Written::HiddenPages => Some("hidden pages"),
-            Written::StackChoice => Some("which widget a stack shows"),
-            Written::IconDates => Some("icon dates"),
-        })
-        .collect();
-    match names.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{}, or {last}", rest.join(", ")),
-        _ => names.concat(),
-    }
-}
-
 /// What a result after a send can claim, and what it cannot: `what` is the state the reads
-/// showed, as icons, order and grid.
+/// showed, as icons, order and grid. The parts no read shows are listed under it
+/// ([`Finish::unchecked`]).
 fn bounded(what: &str) -> String {
-    format!(
-        "{what} tidy cannot read {}, so the send may have changed them.",
-        unread_names()
-    )
+    format!("{what} tidy cannot read the parts listed below, so the send may have changed them.")
 }
 
 fn plural(n: usize) -> &'static str {

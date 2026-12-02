@@ -82,11 +82,12 @@ fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> E
         )
 }
 
-/// The buttons of a sheet, with a cue at the left that shows while the middle hides content
-/// under its bottom edge: at rest, a person sees that the list goes on. With nothing below, the
-/// cue has no words, so a screen reader does not read it either. `also`, when the buttons send, is what the send does
-/// that no read can check ([`also`]): it sits above the buttons, outside the scroll, so it shows
-/// whatever the window's size and however long the lists are.
+/// The buttons of a sheet. Above its rule a cue shows while the middle hides
+/// content under its bottom edge: at rest, a person sees that the list goes on. With nothing
+/// below, the cue has no words, so a screen reader does not read it either. `also`, when the
+/// buttons send, is what the send does that no read can check ([`also`]): it sits above the
+/// buttons, outside the scroll, so it shows whatever the window's size and however long the
+/// lists are.
 fn footer(t: &Theme, tidy: &Tidy, also: Option<El>, buttons: Vec<El>) -> El {
     let mut r = row()
         .w_full()
@@ -94,20 +95,22 @@ fn footer(t: &Theme, tidy: &Tidy, also: Option<El>, buttons: Vec<El>) -> El {
         .py(12.0)
         .gap(8.0)
         .items_center()
-        .justify_end()
-        .child(
-            text(String::new())
-                .key("more-below")
-                .font(ty::CALLOUT)
-                .color(t.text_secondary)
-                .live_text(tidy.more_below())
-                .grow(1.0),
-        );
+        .justify_end();
     for b in buttons {
         r = r.child(b);
     }
     col()
         .w_full()
+        .child(
+            row().w_full().px(PAD).pb(4.0).child(
+                text(String::new())
+                    .key("more-below")
+                    .font(ty::CALLOUT)
+                    .color(t.text_secondary)
+                    .live_text(tidy.more_below())
+                    .grow(1.0),
+            ),
+        )
         .child(rule(t, false))
         .children(also.map(|a| col().w_full().px(PAD).pt(12.0).child(a)))
         .child(r)

@@ -16,43 +16,6 @@ fn small_ui_with_a_hidden_page() -> Ui {
     Ui::sized(phone, false, 1.0, instant(), MIN_WINDOW)
 }
 
-/// Reverse the order of icons on pages 1 and 3, one move at a time, until the draft holds `n`
-/// changes.
-fn changes(ui: &mut Ui, n: usize) {
-    ui.edit(|t| {
-        for page in [0, 2] {
-            let icons: Vec<tidy_core::ItemId> = t.draft().pages()[page]
-                .tiles()
-                .iter()
-                .filter_map(|x| match x {
-                    tidy_core::Tile::Icon(i) => Some(i.id().clone()),
-                    _ => None,
-                })
-                .collect();
-            let key = t.draft().pages()[page].key();
-            for item in icons {
-                if t.lines().len() >= n {
-                    return;
-                }
-                t.edit(|s| {
-                    let _ = s.move_item(
-                        &item,
-                        tidy_core::Place {
-                            container: tidy_core::Container::Page(key),
-                            index: 0,
-                        },
-                    );
-                });
-            }
-        }
-    });
-    assert!(
-        ui.rt.state.lines().len() >= n,
-        "{}",
-        ui.rt.state.lines().len()
-    );
-}
-
 /// Open every list of the sheet past its first lines.
 fn expand_all(ui: &mut Ui) {
     ui.edit(|t| {
@@ -95,7 +58,7 @@ fn disclosures_show(ui: &Ui, parts: &[Written], what: &str) {
 #[test]
 fn apply_shows_what_it_cannot_check_next_to_the_button_at_the_smallest_window() {
     let mut ui = small_ui_with_a_hidden_page();
-    changes(&mut ui, 23);
+    common::long_draft(&mut ui, 23);
     ui.click("review");
     ui.settle();
     expand_all(&mut ui);
@@ -114,7 +77,7 @@ fn apply_shows_what_it_cannot_check_next_to_the_button_at_the_smallest_window() 
 #[test]
 fn restore_shows_what_it_cannot_check_next_to_the_button_at_the_smallest_window() {
     let mut ui = small_ui_with_a_hidden_page();
-    changes(&mut ui, 23);
+    common::long_draft(&mut ui, 23);
     ui.phone.interfere_after_send(common::reverse_first_page);
     ui.click("review");
     ui.click("apply");
