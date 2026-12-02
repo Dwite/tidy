@@ -48,15 +48,21 @@ use crate::settle::{SettlePolicy, SettleWindow, judge};
 use crate::validate::Rejection;
 
 /// Readback timing, the I/O deadline and the drift switch. Use the same config for every
-/// transition of an apply and when journaling its intent.
+/// transition of an apply and when journaling its intent. [`step`] checks it first
+/// ([`Self::check`]): a config past a cap ends the apply [`AbortReason::Config`] before the
+/// lock, with nothing sent and no journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApplyConfig {
-    /// Readbacks after a send (P24). Zero means one read. Persist the effective value with
+    /// Readbacks after a send (P24). Zero means one read. At most
+    /// [`SettlePolicy::MAX_READBACKS`]. Persist the effective value with
     /// [`Self::settle_policy`] so recovery uses the same window.
     pub readbacks: u8,
-    /// Wait before the first readback.
+    /// Wait before the first readback. At most [`Self::interval`]: recovery waits the interval
+    /// before its first read, so its first read never comes earlier after the send than the
+    /// live one.
     pub first_delay: Duration,
-    /// Wait between readbacks, and between reconnect tries.
+    /// Wait between readbacks, and between reconnect tries. At most
+    /// [`SettlePolicy::MAX_INTERVAL`].
     pub interval: Duration,
     /// The longest one device call may take: identify, metrics, inventory, a read, a send, a
     /// reconnect. A read past it failed. A send past it is [`Sent::Uncertain`] (G11).
@@ -74,6 +80,32 @@ impl ApplyConfig {
             interval: self.interval,
         }
     }
+
+    /// The config is within the settle caps, and its first readback waits no longer than the
+    /// interval. A journal can only hold a settle policy within the caps.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        if self.readbacks > SettlePolicy::MAX_READBACKS {
+            Err(ConfigError::TooManyReadbacks)
+        } else if self.interval > SettlePolicy::MAX_INTERVAL {
+            Err(ConfigError::IntervalTooLong)
+        } else if self.first_delay > self.interval {
+            Err(ConfigError::FirstDelayTooLong)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Why an [`ApplyConfig`] cannot run. Fixed words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    #[error("more readbacks than the settle cap")]
+    TooManyReadbacks,
+    #[error("the readback interval is longer than the settle cap")]
+    IntervalTooLong,
+    #[error("the first readback waits longer than the readback interval")]
+    FirstDelayTooLong,
 }
 
 impl Default for ApplyConfig {
@@ -274,6 +306,8 @@ pub enum AbortReason {
     Storage(Storage),
     /// The send's connection never opened.
     NotSent,
+    /// The [`ApplyConfig`] is past a cap ([`ApplyConfig::check`]). Checked before the lock.
+    Config(ConfigError),
 }
 
 /// Why a write that may have reached the phone did not end verified.
@@ -384,7 +418,10 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
     let settle = cfg.settle_policy();
     let tries_max = settle.readbacks.get();
     match (state, event) {
-        (S::Approved, E::Start) => (S::Locking, Effect::TakeLock),
+        (S::Approved, E::Start) => match cfg.check() {
+            Ok(()) => (S::Locking, Effect::TakeLock),
+            Err(e) => done(Outcome::Aborted(AbortReason::Config(e))),
+        },
         (S::Locking, E::Lock(Lock::Taken)) => (S::Identifying, Effect::Identify),
         (S::Locking, E::Lock(Lock::Busy)) => done(Outcome::Aborted(AbortReason::LockBusy)),
         (S::Locking, E::Lock(Lock::Failed)) => {

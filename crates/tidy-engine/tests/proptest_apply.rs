@@ -403,6 +403,48 @@ async fn restore_holds(
     Ok(())
 }
 
+/// The shrunk case of the seed `8a4a2908...` in `proptest_apply.proptest-regressions`, as a
+/// named test. A write landed and the user moved an app right after it (`UserEdit`):
+/// `RecoveryRequired`. The old approval, run again on a session of the backup, must not send.
+/// Drift was checked on the canonical form of the approved base, and the phone's canonical form
+/// was the base's while its content was not: no drift, and the stale approval was sent a
+/// second time. Drift now compares the base's raw content digest.
+#[test]
+fn a_stale_approval_after_recovery_required_is_drift() {
+    rt().block_on(async {
+        let moves = [(31, 1, 0)];
+        let Case { p, mut s, .. } = setup(1, Script::UserEdit, &moves).await.unwrap();
+        let b = Bench::new();
+        let full = b.run_with(&p, &mut s, cfg(), None).await.unwrap();
+        assert_eq!(
+            full.outcome,
+            Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+        );
+        b.recover(&p).await;
+        let calls = p.send_calls();
+        let old = b
+            .backups
+            .load(&p.udid(), full.backup.as_ref().unwrap())
+            .unwrap();
+        let grid = p.read_grid().await.unwrap();
+        let (mut stale, _) = Session::read(&old, Arc::new(grid), p.looks()).unwrap();
+        draft(&mut stale, &moves).unwrap();
+        let now = session(&p).await;
+        assert_eq!(
+            tidy_core::fingerprint(&tidy_core::canon(now.base())),
+            tidy_core::fingerprint(&tidy_core::canon(stale.base())),
+            "the phone's canonical form is the stale base's"
+        );
+        assert_ne!(
+            now.base_reply().content_digest(),
+            stale.base_reply().content_digest()
+        );
+        let r = b.run_with(&p, &mut stale, cfg(), None).await.unwrap();
+        assert_eq!(r.outcome, Outcome::Aborted(tidy_core::AbortReason::Drift));
+        assert_eq!(p.send_calls(), calls, "the stale approval is not sent");
+    });
+}
+
 proptest! {
     #![proptest_config(common::env::fixed_config(24, 0x7a11_0009))]
 

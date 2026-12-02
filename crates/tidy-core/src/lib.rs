@@ -50,8 +50,9 @@ pub mod validate;
 pub mod wire;
 
 pub use apply::{
-    AbortReason, ApplyConfig, ApplyState, Effect, Event, FailKind, Identity, Lock, Looked, Mark,
-    Outcome, PinChange, PinMark, PinStatus, Plan, Recovery, Seen, Sent, Storage, Write, step,
+    AbortReason, ApplyConfig, ApplyState, ConfigError, Effect, Event, FailKind, Identity, Lock,
+    Looked, Mark, Outcome, PinChange, PinMark, PinStatus, Plan, Recovery, Seen, Sent, Storage,
+    Write, step,
 };
 pub use backup::Backups;
 pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};

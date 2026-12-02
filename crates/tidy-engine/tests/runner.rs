@@ -1040,7 +1040,7 @@ async fn recovery_waits_for_six_successful_reads_from_the_intent() {
     let mut s = drafted(&p).await;
     let b = Bench::new();
     let live = ApplyConfig {
-        first_delay: Duration::from_millis(29),
+        first_delay: Duration::from_millis(13),
         interval: Duration::from_millis(17),
         ..cfg(6)
     };
@@ -1333,6 +1333,208 @@ async fn an_old_journal_blocks_a_new_apply_with_its_version() {
         b.store.journal_bytes(&u, &a).as_deref(),
         Some(old.as_bytes())
     );
+}
+
+// ---- hardening -----------------------------------------------------------------------------------
+
+/// A checksum-valid intent whose settle interval is decades long. Recovery slept the interval
+/// before each read, with the write lock held. The journal is corrupt: recovery reads nothing,
+/// keeps the journal open and returns at once.
+#[tokio::test(start_paused = true)]
+async fn recovery_refuses_a_settle_interval_past_the_cap() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    let u = p.udid();
+    let a = b.store.applies(&u).unwrap().remove(0);
+    let mut records = b.store.records(&u, &a).unwrap();
+    let Record::Intent { settle, .. } = &mut records[0] else {
+        panic!("{records:?}");
+    };
+    settle.interval = Duration::from_secs(1_000_000_000);
+    let huge = records[0].encode().into_bytes();
+    b.store.set_journal_bytes(&u, &a, huge.clone());
+
+    let reads = p.reads();
+    let start = tokio::time::Instant::now();
+    let rec = b.recover(&p).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(60),
+        "recovery waited {:?} with the lock held",
+        start.elapsed()
+    );
+    assert_eq!(rec.len(), 1);
+    assert_eq!(
+        rec[0].store_error,
+        Some(StoreError::Journal(JournalError::Corrupt(1)))
+    );
+    assert!(!rec[0].closed);
+    assert_eq!(p.reads(), reads, "recovery read nothing");
+    assert_eq!(b.store.journal_bytes(&u, &a), Some(huge));
+    let mut s2 = drafted(&p).await;
+    let r = b.run(&p, &mut s2).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Unresolved));
+}
+
+/// A config past the settle caps would journal an intent that recovery cannot read back. It
+/// sends nothing and writes no journal.
+#[tokio::test(start_paused = true)]
+async fn an_apply_config_past_the_settle_caps_sends_nothing() {
+    use tidy_core::ConfigError as E;
+    for (bad, why) in [
+        (
+            ApplyConfig {
+                interval: Duration::from_secs(1_000_000_000),
+                ..cfg(2)
+            },
+            E::IntervalTooLong,
+        ),
+        (
+            ApplyConfig {
+                interval: Duration::from_secs(61),
+                first_delay: Duration::from_secs(61),
+                ..cfg(2)
+            },
+            E::IntervalTooLong,
+        ),
+        (cfg(21), E::TooManyReadbacks),
+        (
+            ApplyConfig {
+                first_delay: Duration::from_secs(4),
+                ..cfg(2)
+            },
+            E::FirstDelayTooLong,
+        ),
+    ] {
+        let p = phone(Quirks::ios26_6());
+        let mut s = drafted(&p).await;
+        let b = Bench::new();
+        let r = b.run_with(&p, &mut s, bad, None).await.unwrap();
+        assert_eq!(
+            r.outcome,
+            Outcome::Aborted(AbortReason::Config(why)),
+            "{bad:?}"
+        );
+        assert_eq!(p.send_calls(), 0, "{bad:?}");
+        assert_eq!(b.store.applies(&p.udid()).unwrap(), vec![], "{bad:?}");
+        assert!(b.store.try_lock(&p.udid()).unwrap().is_some(), "lock free");
+    }
+    // The caps themselves run.
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let at_caps = ApplyConfig {
+        interval: tidy_core::SettlePolicy::MAX_INTERVAL,
+        first_delay: tidy_core::SettlePolicy::MAX_INTERVAL,
+        ..cfg(tidy_core::SettlePolicy::MAX_READBACKS)
+    };
+    let r = Bench::new()
+        .run_with(&p, &mut s, at_caps, None)
+        .await
+        .unwrap();
+    assert!(verified(&r.outcome), "{:?}", r.outcome);
+}
+
+/// A store whose journal `bad` reads as a changed root, as if the root moved between two
+/// journals of one recovery.
+struct RootChangedAt {
+    store: tidy_engine::MemStore,
+    bad: tidy_engine::ApplyId,
+}
+
+impl Locks for RootChangedAt {
+    fn try_lock(&self, u: &tidy_core::Udid) -> Result<Option<tidy_engine::WriteLock>, StoreError> {
+        self.store.try_lock(u)
+    }
+}
+
+impl Journals for RootChangedAt {
+    fn begin(
+        &self,
+        u: &tidy_core::Udid,
+        a: &tidy_engine::ApplyId,
+        r: &Record,
+    ) -> Result<(), StoreError> {
+        self.store.begin(u, a, r)
+    }
+
+    fn append(
+        &self,
+        u: &tidy_core::Udid,
+        a: &tidy_engine::ApplyId,
+        r: &Record,
+    ) -> Result<(), StoreError> {
+        self.store.append(u, a, r)
+    }
+
+    fn records(
+        &self,
+        u: &tidy_core::Udid,
+        a: &tidy_engine::ApplyId,
+    ) -> Result<Vec<Record>, StoreError> {
+        if *a == self.bad {
+            return Err(StoreError::RootChanged);
+        }
+        self.store.records(u, a)
+    }
+
+    fn applies(&self, u: &tidy_core::Udid) -> Result<Vec<tidy_engine::ApplyId>, StoreError> {
+        self.store.applies(u)
+    }
+}
+
+impl PinLedger for RootChangedAt {
+    fn load(&self, u: &tidy_core::Udid) -> Result<tidy_core::PinBook, StoreError> {
+        self.store.load(u)
+    }
+
+    fn save(&self, book: &tidy_core::PinBook) -> Result<(), StoreError> {
+        self.store.save(book)
+    }
+}
+
+/// Journal A is pending, journal B sorts after it and reads as a changed root. Recovery closed
+/// A as `Changed`, then returned the store error: A's outcome and its Restore offer were lost,
+/// and A, now closed, was never offered again. Every journal gets its own entry.
+#[tokio::test(start_paused = true)]
+async fn a_store_error_on_a_later_journal_keeps_the_earlier_restore_offer() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    let u = p.udid();
+    let a = b.store.applies(&u).unwrap().remove(0);
+    let later = tidy_engine::ApplyId::parse("zz-later").unwrap();
+    assert!(a < later, "A sorts first");
+    let mut closed = b.store.journal_bytes(&u, &a).unwrap();
+    closed.extend_from_slice(Record::End(Ended::Verified).encode().as_bytes());
+    b.store.set_journal_bytes(&u, &later, closed);
+    let store = RootChangedAt {
+        store: b.store.clone(),
+        bad: later.clone(),
+    };
+
+    let rec = tidy_engine::recover(
+        &p,
+        &tidy_engine::Stores::new(&b.backups, &store),
+        &u,
+        &cfg(2),
+    )
+    .await
+    .expect("recovery reports each journal");
+    assert_eq!(rec.len(), 2);
+    assert_eq!(rec[0].apply, a);
+    assert_eq!(rec[0].outcome, CHANGED);
+    assert!(rec[0].closed);
+    assert!(
+        rec[0].offer.is_some(),
+        "the Restore offer reaches the caller"
+    );
+    assert_eq!(rec[1].apply, later);
+    assert_eq!(rec[1].store_error, Some(StoreError::RootChanged));
+    assert!(!rec[1].closed);
+    assert!(rec[1].offer.is_none());
+    assert_eq!(p.sends(), 1, "recovery never writes");
 }
 
 #[cfg(unix)]

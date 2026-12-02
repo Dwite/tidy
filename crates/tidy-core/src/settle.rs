@@ -36,12 +36,32 @@ use crate::compare::{Tolerance, Unverifiable};
 use crate::journal::WriteKind;
 
 /// The read count and spacing saved in the journal before the send.
+///
+/// Recovery holds the phone's write lock for the whole window, so a window has caps: at most
+/// [`Self::MAX_READBACKS`] reads, at most [`Self::MAX_INTERVAL`] apart. A journal whose policy
+/// is past a cap is corrupt, and an [`ApplyConfig`](crate::ApplyConfig) past one sends nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettlePolicy {
     /// The number of reads in a complete window.
     pub readbacks: NonZeroU8,
     /// The wait between reads of the window.
     pub interval: Duration,
+}
+
+impl SettlePolicy {
+    /// The longest wait between two reads of a window: 20 times the default of 3 s (P24).
+    /// SpringBoard settles a write in seconds, so a longer wait adds no evidence. It only keeps
+    /// the write lock longer.
+    pub const MAX_INTERVAL: Duration = Duration::from_secs(60);
+    /// The most reads of a window: more than three times the default of 6 (P24). With
+    /// [`Self::MAX_INTERVAL`], a recovery window holds the lock for 20 minutes at most, plus
+    /// the device deadlines.
+    pub const MAX_READBACKS: u8 = 20;
+
+    /// The policy is within [`Self::MAX_READBACKS`] and [`Self::MAX_INTERVAL`].
+    pub fn within_caps(&self) -> bool {
+        self.readbacks.get() <= Self::MAX_READBACKS && self.interval <= Self::MAX_INTERVAL
+    }
 }
 
 /// What [`judge`] knows of the write besides the reads.

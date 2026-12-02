@@ -296,19 +296,24 @@ impl Record {
                     _ => return None,
                 },
                 limits: parse_limits(limits)?,
-                settle: SettlePolicy {
-                    readbacks: readbacks.parse().ok()?,
-                    interval: Duration::from_secs(secs.parse().ok()?).checked_add(
-                        Duration::from_nanos(
-                            nanos.parse::<u64>().ok().filter(|n| *n < 1_000_000_000)?,
-                        ),
-                    )?,
-                },
+                settle: Some(SettlePolicy {
+                    readbacks: number(readbacks)?,
+                    interval: Duration::new(
+                        number(secs)?,
+                        number(nanos).filter(|n| *n < 1_000_000_000)?,
+                    ),
+                })
+                .filter(SettlePolicy::within_caps)?,
             }),
             [m, "end", e] if *m == MAGIC => Ended::parse(e).map(Self::End),
             _ => None,
         }
     }
+}
+
+/// A number as [`Record::encode`] writes it: decimal digits, no sign, no leading zero.
+fn number<T: std::str::FromStr + ToString>(text: &str) -> Option<T> {
+    text.parse().ok().filter(|n: &T| n.to_string() == text)
 }
 
 /// `next` may follow the record `prev` (`None`: the journal is new).
@@ -573,6 +578,65 @@ mod tests {
             .map(Record::encode)
             .collect::<String>()
             .into_bytes()
+    }
+
+    /// The intent's line with other settle words (readbacks, seconds, nanos), checksum valid.
+    fn with_settle(readbacks: &str, secs: &str, nanos: &str) -> Vec<u8> {
+        let line = intent(false).encode();
+        let (body, _) = line.rsplit_once(" #").unwrap();
+        let mut words: Vec<&str> = body.split(' ').collect();
+        let n = words.len();
+        words[n - 3..].copy_from_slice(&[readbacks, secs, nanos]);
+        let body = words.join(" ");
+        format!("{body} #{}\n", sum(&body)).into_bytes()
+    }
+
+    /// Recovery waits the interval before each read with the write lock held: a policy past a
+    /// cap is corrupt, never decades of waiting.
+    #[test]
+    fn a_settle_policy_past_a_cap_is_corrupt() {
+        assert_eq!(
+            decode_journal(&with_settle("3", "3", "0")).unwrap(),
+            vec![intent(false)]
+        );
+        assert!(decode_journal(&with_settle("20", "60", "0")).is_ok());
+        assert!(decode_journal(&with_settle("1", "59", "999999999")).is_ok());
+        for (r, s, n) in [
+            ("3", "1000000000", "0"),
+            ("3", "18446744073709551615", "999999999"),
+            ("3", "60", "1"),
+            ("3", "61", "0"),
+            ("21", "3", "0"),
+            ("255", "60", "0"),
+        ] {
+            assert_eq!(
+                decode_journal(&with_settle(r, s, n)),
+                Err(JournalError::Corrupt(1)),
+                "{r} {s} {n}"
+            );
+        }
+    }
+
+    /// A number reads only in the form the encoder writes it: no sign, no leading zero.
+    #[test]
+    fn settle_numbers_parse_only_as_written() {
+        for (r, s, n) in [
+            ("+3", "3", "0"),
+            ("03", "3", "0"),
+            ("0", "3", "0"),
+            ("3", "+3", "0"),
+            ("3", "03", "0"),
+            ("3", "3", "00"),
+            ("3", "3", "+0"),
+            ("3", "3", "0500"),
+            ("3", "3", "-0"),
+        ] {
+            assert_eq!(
+                decode_journal(&with_settle(r, s, n)),
+                Err(JournalError::Corrupt(1)),
+                "{r} {s} {n}"
+            );
+        }
     }
 
     #[test]

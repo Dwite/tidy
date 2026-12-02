@@ -576,6 +576,29 @@ mod tests {
             root.original().applies(&udid).unwrap(),
             Vec::<ApplyId>::new()
         );
+        // The intent's temp file went too: nothing of the refused begin is left in the
+        // original store's phone directory.
+        let phone = root.original().phone(&udid).unwrap();
+        assert_eq!(files_under(&phone), vec![phone.join("write.lock")]);
+        assert_eq!(files_under(&root.0.join("other")), Vec::<PathBuf>::new());
+    }
+
+    /// Every file under `dir`, at any depth, sorted. Directories are left out.
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    todo.push(path);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     #[test]

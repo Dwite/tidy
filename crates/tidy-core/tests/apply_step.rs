@@ -894,3 +894,49 @@ fn r3_a_failed_read_keeps_the_journal_open_after_a_mismatch() {
     );
     assert_eq!(end_lines(&eff), 0);
 }
+
+/// A config past a settle cap, or whose first readback waits longer than the interval, ends at
+/// `Start`: no lock, nothing sent, no journal. The caps themselves run.
+#[test]
+fn a_config_past_a_cap_ends_before_the_lock() {
+    use tidy_core::{ConfigError as E, SettlePolicy};
+    let max = SettlePolicy::MAX_INTERVAL;
+    let at_caps = ApplyConfig {
+        readbacks: SettlePolicy::MAX_READBACKS,
+        first_delay: max,
+        interval: max,
+        ..cfg()
+    };
+    assert_eq!(at_caps.check(), Ok(()));
+    assert_eq!(ApplyConfig::default().check(), Ok(()));
+    assert!(at_caps.settle_policy().within_caps());
+    for (c, why) in [
+        (
+            ApplyConfig {
+                readbacks: SettlePolicy::MAX_READBACKS + 1,
+                ..at_caps
+            },
+            E::TooManyReadbacks,
+        ),
+        (
+            ApplyConfig {
+                interval: max + Duration::from_nanos(1),
+                ..at_caps
+            },
+            E::IntervalTooLong,
+        ),
+        (
+            ApplyConfig {
+                first_delay: Duration::from_secs(4),
+                ..cfg()
+            },
+            E::FirstDelayTooLong,
+        ),
+    ] {
+        assert_eq!(c.check(), Err(why));
+        let (effects, state) = run_with(&c, vec![Event::Lock(Lock::Taken)]);
+        let aborted = Outcome::Aborted(AbortReason::Config(why));
+        assert_eq!(effects, vec![Effect::Done(aborted.clone())]);
+        assert_eq!(state, ApplyState::Done(aborted));
+    }
+}

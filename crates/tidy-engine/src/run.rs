@@ -1120,6 +1120,11 @@ pub enum RecoverError {
 /// open. Every device call uses `cfg`'s deadline. Recovery checks the phone's identity before
 /// and after the window.
 /// The store cuts a torn last line before it appends the journal end.
+///
+/// Every journal gets its own entry, also after a store error on another one: a journal that
+/// cannot be read or closed (a changed root too) is an entry with its
+/// [`Recovered::store_error`], and the journals before it keep their outcomes and Restore
+/// offers. `Err` only when recovery could not start: the lock, or the list of journals.
 pub async fn recover<D: Device, B: Backups>(
     dev: &D,
     stores: &Stores<'_, B>,
@@ -1131,7 +1136,6 @@ pub async fn recover<D: Device, B: Backups>(
     for apply in stores.journals.applies(udid)? {
         let records = match stores.journals.records(udid, &apply) {
             Ok(records) => records,
-            Err(error @ StoreError::RootChanged) => return Err(error.into()),
             Err(error) => {
                 out.push(Recovered {
                     apply,
@@ -1149,13 +1153,10 @@ pub async fn recover<D: Device, B: Backups>(
         let seen = observe(dev, udid, p.settle, cfg.deadline).await;
         let (outcome, close) = reconcile(&p, &seen);
         let store_error = if close {
-            match stores
+            stores
                 .journals
                 .append(udid, &apply, &Record::End(Ended::of(&outcome)))
-            {
-                Err(error @ StoreError::RootChanged) => return Err(error.into()),
-                result => result.err(),
-            }
+                .err()
         } else {
             None
         };

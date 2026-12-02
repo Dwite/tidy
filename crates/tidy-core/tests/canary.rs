@@ -203,6 +203,7 @@ const SAFE: &[(&str, &str)] = &[
         "BackupId",
         "a file name tidy makes from a clock and a counter; no read gives one",
     ),
+    ("ConfigError", "fixed words"),
     ("ContentDigest", "Debug prints 16 hex digits of a SHA-256"),
     ("Ended", "fixed words"),
     ("GridDigest", "Debug prints 16 hex digits of a SHA-256"),
