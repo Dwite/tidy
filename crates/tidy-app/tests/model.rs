@@ -621,7 +621,16 @@ fn undo_steps(ui: &mut Ui, o: &mut Oracle) {
     let (Some(first), Some(second)) = moved else {
         return;
     };
+    // Page 1 moves away from the editor's latest read, the state an offer can be over: a swap
+    // can undo one made earlier, so the page is reversed then.
     ui.phone.edit(swap_first_two);
+    if Some(ui.phone.observe()) == ui.rt.state.observed() {
+        ui.phone.edit(reverse_first_page);
+    }
+    if Some(ui.phone.observe()) == ui.rt.state.observed() {
+        o.count("steps: page 1 did not change");
+        return;
+    }
     if ui.rt.state.can_restore() {
         ui.edit(tidy_app::state::Tidy::show_restore);
         ui.until_armed();
