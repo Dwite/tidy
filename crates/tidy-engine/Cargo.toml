@@ -8,10 +8,11 @@ publish.workspace = true
 description = "tidy engine: the apply runner, the stores it needs (backups, write lock, journal, pin ledger) and the tools layer (ModelTools, HumanTools, approval queue)."
 
 [features]
-# The human side of the tools layer (O§9): `HumanTools`, minting an `Approval`, and the runner
-# entry points that send (`apply`, `restore`, `keep_current`). Only the crates a human drives
-# (the app, the CLI) turn it on. Model surfaces (MCP, chat) never do, so their code cannot reach
-# a send: `tidy-model-side` checks that at compile time.
+# The human side of the tools layer (O§9): `HumanTools`, minting an `Approval`, the runner
+# entry points (`apply`, `restore`, `keep_current`) and the write port (`WriteDevice`,
+# `SendError`). Only the crates a human drives (the app, the CLI) turn it on. Model surfaces
+# (MCP, chat) never do, so their code cannot reach a send: `tidy-model-side` checks that at
+# compile time, in an isolated build (`scripts/model-side-guard.sh`).
 human-gate = []
 
 [dependencies]
@@ -29,7 +30,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-# The tests drive the human side. A model-side crate never turns this on (see `[features]`).
+# The tests drive the human side. This turns `human-gate` on for every crate in a workspace
+# build (cargo unifies features), which is why the model-side checks build each model crate
+# alone (`scripts/model-side-guard.sh`).
 tidy-engine = { path = ".", features = ["human-gate"] }
 plist.workspace = true
 proptest.workspace = true
