@@ -6,9 +6,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Bench, HookedBackups, SimPhone, edit_move, phone, phone_with_udid, session};
-use tidy_core::{ApplyConfig, FailKind, Outcome, Recovery};
-use tidy_engine::{ApplyId, Journals, RestoreOffer};
+use common::{
+    Bench, Dying, HookedBackups, Hooks, SimPhone, edit_move, phone, phone_with_udid, session,
+};
+use tidy_core::{ApplyConfig, Decision, Ended, FailKind, OfferState, Outcome, Record, Recovery};
+use tidy_engine::{ApplyId, Journals, RestoreOffer, Stores};
 use tidy_sim::{Icon, Quirks, SimDevice, Slot};
 
 const CHANGED: Outcome = Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed));
@@ -350,4 +352,129 @@ async fn p17b_a_failed_restore_keeps_the_original_offer_open() {
             "{how}"
         );
     }
+}
+
+/// How `by`'s journal ended, `None` while it is pending or has no journal.
+fn ended(b: &Bench, p: &SimPhone, by: &ApplyId) -> Option<Ended> {
+    let records = b.store.records(&p.udid(), by).unwrap();
+    records.iter().rev().find_map(|r| match r {
+        Record::End(e) => Some(*e),
+        Record::Changed { .. } => Some(Ended::Changed),
+        _ => None,
+    })
+}
+
+/// Issue 19: the offer of `a` holds the decision that `by`'s end causes, and only then. `by` is
+/// a later apply (its `verified` end supersedes the offer) or a Restore of the offer (its
+/// `restored` end closes it). Any other end, or no journal, leaves the offer open.
+fn decision_matches_end(b: &Bench, p: &SimPhone, a: &ApplyId, by: &ApplyId, restore: bool) {
+    let records = b.store.records(&p.udid(), a).unwrap();
+    let state = OfferState::of(&records);
+    let end = ended(b, p, by);
+    let by_records = b.store.records(&p.udid(), by).unwrap();
+    match (end, restore) {
+        (Some(Ended::Verified), false) => assert_eq!(
+            state,
+            OfferState::Decided(Decision::Superseded),
+            "{by:?} verified: {records:?}"
+        ),
+        (Some(Ended::Restored), true) => assert_eq!(
+            state,
+            OfferState::Decided(Decision::Restored),
+            "{by:?} restored: {records:?}"
+        ),
+        _ => assert!(
+            state.open().is_some(),
+            "{by:?} ended {end:?} ({by_records:?}), yet {a:?} holds {records:?}"
+        ),
+    }
+}
+
+/// The second readback of the next write never answers: its journal stays pending.
+fn stall_the_window(p: &SimPhone) {
+    let n = usize::try_from(p.reads()).unwrap() + 3;
+    p.hooks().stall_reads.push(n);
+}
+
+/// The journal of `p` other than `a`.
+fn other_journal(b: &Bench, p: &SimPhone, a: &ApplyId) -> Option<ApplyId> {
+    b.store
+        .applies(&p.udid())
+        .unwrap()
+        .into_iter()
+        .find(|x| x != a)
+}
+
+/// Issue 19 (P2-1): apply A ends `Changed` and its offer is open. Write B (a later apply, or a
+/// Restore of A's offer) stalls, pending. Recovery reads B's target and stops after `lines`
+/// journal lines; the phone changes; the next recovery closes B. A decision line on A must
+/// stand for the end B really has: a stop between any two lines.
+#[tokio::test(start_paused = true)]
+async fn i19_a_decision_line_never_outlives_a_changed_end() {
+    for restore in [false, true] {
+        for lines in 0..4 {
+            let p = phone(Quirks::ios26_6());
+            let b = Bench::new();
+            let offer = side_effect(&p, &b, "app.tidy.demo.recipes")
+                .await
+                .take_restore_offer()
+                .expect("an offer");
+            let a = offer.source().clone();
+            if restore {
+                stall_the_window(&p);
+                b.restore_with(&p, offer, cfg(2), None).await.unwrap();
+            } else {
+                let mut s = drafted(&p).await;
+                stall_the_window(&p);
+                b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+            }
+            let by = other_journal(&b, &p, &a).expect("B has a journal");
+            assert_eq!(ended(&b, &p, &by), None, "B stays pending");
+            *p.hooks() = Hooks::default();
+            let dying = Dying::new(&b.store, lines);
+            let _lost =
+                tidy_engine::recover(&p, &Stores::new(&b.backups, &dying), &p.udid(), &cfg(2))
+                    .await;
+            app_appended(p.sim().device_mut(), "app.tidy.demo.archive");
+            let rec = b.recover(&p).await;
+            assert!(
+                rec.iter().all(|r| r.closed),
+                "restore {restore}, lines {lines}: {rec:?}"
+            );
+            decision_matches_end(&b, &p, &a, &by, restore);
+        }
+    }
+}
+
+/// Issue 19 (P2-3): a Restore's intent copies the key of the offer it restores, as the source
+/// journal holds it, and its landing closes that offer: one key, never built twice.
+#[tokio::test(start_paused = true)]
+async fn i19_a_restore_names_the_key_of_its_offer() {
+    let p = phone(Quirks::ios26_6());
+    let b = Bench::new();
+    let offer = side_effect(&p, &b, "app.tidy.demo.recipes")
+        .await
+        .take_restore_offer()
+        .expect("an offer");
+    let u = p.udid();
+    let a = offer.source().clone();
+    let shown = OfferState::of(&b.store.records(&u, &a).unwrap())
+        .open()
+        .expect("open")
+        .key;
+    let r = b.restore_with(&p, offer, cfg(2), None).await.unwrap();
+    assert!(matches!(r.outcome, Outcome::Restored { .. }), "{r:?}");
+    let by = other_journal(&b, &p, &a).expect("the Restore's journal");
+    let Some(Record::Intent {
+        source: Some(source),
+        ..
+    }) = b.store.records(&u, &by).unwrap().first().cloned()
+    else {
+        panic!("a Restore's intent names its source");
+    };
+    assert_eq!((source.apply, source.key), (a.clone(), shown));
+    assert_eq!(
+        OfferState::of(&b.store.records(&u, &a).unwrap()),
+        OfferState::Decided(Decision::Restored)
+    );
 }

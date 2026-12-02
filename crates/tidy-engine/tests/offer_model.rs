@@ -31,18 +31,14 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{Bench, SimPhone, edit_move, phone, session};
+use common::{Bench, Dying, SimPhone, edit_move, phone, session};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use tidy_core::{ApplyConfig, ContentDigest, Decision, Ended, Outcome, RawReply, Record, Udid};
-use tidy_engine::{
-    ApplyId, Journals, Locks, MemStore, PinLedger, Recovered, Report, RestoreOffer, StoreError,
-    Stores, WriteLock,
-};
+use tidy_engine::{ApplyId, Journals, Recovered, Report, RestoreOffer, Stores};
 use tidy_sim::{Quirks, SimDevice};
 
 fn cfg() -> ApplyConfig {
@@ -148,60 +144,10 @@ fn someone_moves_an_app(d: &mut SimDevice) {
     first.slots.push(slot);
 }
 
-/// A store whose process dies after `left` journal lines: every later line fails unwritten.
-struct Dying<'a> {
-    store: &'a MemStore,
-    left: AtomicUsize,
-}
-
-impl Dying<'_> {
-    fn line(&self) -> Result<(), StoreError> {
-        self.left
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .map(drop)
-            .map_err(|_| StoreError::Io(std::io::ErrorKind::Other))
-    }
-}
-
-impl Locks for Dying<'_> {
-    fn try_lock(&self, u: &Udid) -> Result<Option<WriteLock>, StoreError> {
-        self.store.try_lock(u)
-    }
-}
-
-impl Journals for Dying<'_> {
-    fn begin(&self, u: &Udid, a: &ApplyId, r: &Record) -> Result<(), StoreError> {
-        self.line()?;
-        self.store.begin(u, a, r)
-    }
-
-    fn append(&self, u: &Udid, a: &ApplyId, r: &Record) -> Result<(), StoreError> {
-        self.line()?;
-        self.store.append(u, a, r)
-    }
-
-    fn records(&self, u: &Udid, a: &ApplyId) -> Result<Vec<Record>, StoreError> {
-        self.store.records(u, a)
-    }
-
-    fn applies(&self, u: &Udid) -> Result<Vec<ApplyId>, StoreError> {
-        self.store.applies(u)
-    }
-}
-
-impl PinLedger for Dying<'_> {
-    fn load(&self, u: &Udid) -> Result<tidy_core::PinBook, StoreError> {
-        self.store.load(u)
-    }
-
-    fn save(&self, book: &tidy_core::PinBook) -> Result<(), StoreError> {
-        self.store.save(book)
-    }
-}
-
 /// What the oracle knows of one journal, from its raw lines.
 #[derive(Debug, Default)]
 struct Lines {
+    /// No end line yet (an `ending` line does not close the journal).
     pending: bool,
     /// The `changed` line's `seen`, with the intent's state before.
     changed: Option<(ContentDigest, ContentDigest)>,
@@ -279,10 +225,7 @@ impl World {
         let decided = text.lines().filter(|l| l.contains(" decided ")).count();
         assert!(decided <= 1, "{a:?}: {decided} decision lines");
         let records = tidy_core::decode_journal(&bytes).unwrap();
-        let mut out = Lines {
-            pending: records.len() == 1,
-            ..Lines::default()
-        };
+        let mut out = Lines::default();
         let before = match records.first() {
             Some(Record::Intent { before, .. }) => *before,
             other => panic!("{a:?}: {other:?}"),
@@ -295,9 +238,12 @@ impl World {
                     out.changed = Some((before, *seen));
                 }
                 Record::Decided { decision, .. } => out.decisions.push(*decision),
+                // The end is fixed, but the journal is not closed yet.
+                Record::Ending(_) => {}
                 Record::Intent { .. } => panic!("{a:?}: a second intent"),
             }
         }
+        out.pending = out.end.is_none();
         out
     }
 
@@ -553,10 +499,7 @@ impl World {
                     .map_err(|e| fail(format!("{e}")))?,
             ),
             Some(n) => {
-                let dying = Dying {
-                    store: &self.b.store,
-                    left: AtomicUsize::new(n),
-                };
+                let dying = Dying::new(&self.b.store, n);
                 let stores = Stores::new(&self.b.backups, &dying);
                 let _lost = tidy_engine::recover(&self.p, &stores, &self.udid(), &cfg()).await;
                 None

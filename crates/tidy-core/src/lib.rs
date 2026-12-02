@@ -84,8 +84,8 @@ pub use item::{
 };
 pub use journal::{
     ApplyId, BackupId, BadApplyId, BadBackupId, Decision, Ended, JournalError, Observed, Pending,
-    PhoneRead, Readback, Record, WriteKind, append_point, begins_journal, decode_journal, pending,
-    reconcile,
+    PhoneRead, Readback, Record, WriteKind, append_point, begins_journal, closing, decode_journal,
+    pending, reconcile,
 };
 pub use layout::{
     DEVICE_MAX_PAGES, Grid, GridDigest, GridSource, Layout, LayoutError, MAX_PLACES, Page,
@@ -94,7 +94,7 @@ pub use layout::{
 pub use looks::Looks;
 pub use metrics::{METRICS_KEYS, MetricsError};
 pub use nonempty::NonEmptyVec;
-pub use offer::{Cause, Next, Offer, OfferEvent, OfferKey, OfferState, Refusal};
+pub use offer::{Cause, Next, Offer, OfferEvent, OfferKey, OfferSource, OfferState, Refusal};
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
 pub use payload::{KeepRule, SelfCheckError};
 pub use pins::{PagePins, PinBook, PinBookError};

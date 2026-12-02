@@ -645,7 +645,7 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
 
         root.retarget_before_write();
-        let result = store.append(&udid, &apply, &Record::End(Ended::Verified));
+        let result = store.append(&udid, &apply, &Record::End(Ended::Failed));
         assert!(matches!(result, Err(StoreError::RootChanged)), "{result:?}");
         assert!(pending(&root.original().records(&udid, &apply).unwrap()).is_some());
         assert_eq!(std::fs::read(&path).unwrap(), before);
