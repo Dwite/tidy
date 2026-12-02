@@ -65,6 +65,11 @@ impl FolderKey {
     pub fn get(self) -> u32 {
         self.0.get()
     }
+
+    /// A key read back from a stored form. Only the allocator makes new ones.
+    pub(crate) fn from_stored(n: u32) -> Option<Self> {
+        NonZeroU32::new(n).map(Self)
+    }
 }
 
 /// Session-local page identity. A read carries no page id (spec §2.1).
@@ -74,6 +79,11 @@ pub struct PageKey(NonZeroU32);
 impl PageKey {
     pub fn get(self) -> u32 {
         self.0.get()
+    }
+
+    /// A key read back from a stored form. Only the allocator makes new ones.
+    pub(crate) fn from_stored(n: u32) -> Option<Self> {
+        NonZeroU32::new(n).map(Self)
     }
 }
 

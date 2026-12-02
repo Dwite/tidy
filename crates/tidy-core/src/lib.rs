@@ -5,7 +5,8 @@
 //! `Session`, which owns the only key allocator. PR 3 adds the canonical form, the fingerprint
 //! and the readback comparator. PR 8 adds the read-only device port. PR 6 adds the inventory
 //! decode, `validate`, `build_payload` and the wire encode. PR 7 adds the pure apply state
-//! machine (`step`), the journal records and their recovery, and the pin book.
+//! machine (`step`), the journal records and their recovery, and the pin book. PR 17 adds the
+//! annotation model (`annot`): marks, hit-testing, the context for a chat, and a stored form.
 
 // These pedantic lints would force an attribute or a doc section on nearly every public item.
 #![allow(
@@ -15,6 +16,7 @@
     clippy::module_name_repetitions
 )]
 
+pub mod annot;
 pub mod apply;
 pub mod backup;
 pub mod canon;
@@ -50,6 +52,11 @@ pub mod untrusted;
 pub mod validate;
 pub mod wire;
 
+pub use annot::{
+    Anchor, AnnotError, Annotation, AnnotationContext, AnnotationKind, Annotations, Author,
+    DiskError, Geometry, GeometryError, Gone, GridPt, GridRect, Hit, Layer, LayerId, MarkId, Note,
+    Orphan, ProposalId, Resolution, Resolved, Slot, Stroke, StrokeError, Surface, Tone,
+};
 pub use apply::{
     AbortReason, ApplyConfig, ApplyState, ConfigError, Effect, Event, FailKind, Identity, Lock,
     Looked, Mark, Outcome, PinChange, PinMark, PinStatus, Plan, Recovery, Seen, Sent, Storage,
