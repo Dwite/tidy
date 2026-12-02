@@ -43,7 +43,6 @@ pub use view::{
     RequestArgs, RequestId, RequestState, RequestView, Target,
 };
 
-use crate::run::DraftDigest;
 use crate::store::Journals;
 use queue::FiledRequest;
 
@@ -168,7 +167,6 @@ struct Seen {
 #[derive(Clone)]
 struct Proposal {
     seen: Seen,
-    draft: DraftDigest,
     view: ProposalView,
 }
 
@@ -333,7 +331,6 @@ impl<D: Device> ModelTools<D> {
             return Err(ToolError::StaleBase { current });
         }
         let s = plan::plan(&seen.reply, Arc::clone(&seen.grid), &Looks::new(), &a.ops)?;
-        let draft = DraftDigest::of(s.layout());
         let changes = plan::describe(&s);
         let mut st = self.state();
         st.next += 1;
@@ -354,7 +351,6 @@ impl<D: Device> ModelTools<D> {
             n,
             Proposal {
                 seen,
-                draft,
                 view: view.clone(),
             },
         );
@@ -378,18 +374,15 @@ impl<D: Device> ModelTools<D> {
         self.proposal(id).map(|p| p.view)
     }
 
-    /// File a request for a human to approve `id`. Returns at once with `pending`; the same
-    /// pending request when one was filed for this proposal already. Writes nothing.
+    /// File a request for a human to approve `id`. Returns at once with `pending`. While a
+    /// request for the same base and ops is open, returns that request (it may carry another
+    /// proposal id with the same ops). Writes nothing.
     pub fn request_apply(&self, id: &ProposalId) -> Result<RequestView, ToolError> {
         let p = self.proposal(id)?;
-        if let Some(r) = self.inner.queue.pending_for(&p.view) {
-            return Ok(r);
-        }
         self.inner.queue.file(FiledRequest {
             udid: self.inner.udid.clone(),
             base: p.seen.reply,
             grid: p.seen.grid,
-            draft: p.draft,
             proposal: p.view,
         })
     }

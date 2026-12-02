@@ -1,22 +1,31 @@
 //! The approval queue: requests a model filed, waiting for a human (O§9).
 //!
 //! A request binds the phone, the exact phone state the proposal was planned on (its content
-//! digest and grid, the base of an [`Approval`](crate::Approval)), the digest of the planned
-//! draft, and the proposal itself so the app can show it. Only the human side moves a request
-//! out of `pending`; the model side files and reads.
+//! digest and grid, the base of an [`Approval`](crate::Approval)), the ops, and the proposal
+//! itself so the app can show it. Every part is plain data that means the same in any process:
+//! the approving side plans the ops again on a fresh read and shows tidy's own change lines from
+//! that plan. Only the human side moves a request out of `pending`; the model side files and
+//! reads.
 //!
 //! Every transition goes through [`next`], one pure function, so the states have one table:
 //!
 //! | from | event | to |
 //! | --- | --- | --- |
 //! | `pending` | approve | `approved` |
-//! | `pending` | deny | `denied` |
+//! | `pending` or `approved` | deny | `denied` |
 //! | `pending` | the phone no longer holds the base | `stale` |
 //! | `pending` or `approved` | its time ran out | `expired` |
-//! | `approved` | the write ran | `done` |
+//! | `approved` | the write starts | `applying` |
+//! | `applying` | the write ran | `done` |
 //!
-//! Any other pair is refused, and the request stays as it is. In memory: one queue serves one
-//! process (the app and its chat). A queue that other processes share is a later PR.
+//! `applying` has no deadline: a write that started runs to its end, and its request ends
+//! `done`, never `expired`. Any other pair is refused, and the request stays as it is.
+//!
+//! One proposal makes one request: filing the same phone, base and ops while a request for them
+//! is open returns that request. The queue holds at most [`MAX_REQUESTS`].
+//!
+//! In memory: one queue serves one process (the app and its chat). A queue that other processes
+//! share is plan PR 13; it stores what [`Request`] holds, which has no process-local part.
 
 // Without `human-gate` nothing moves a request out of `pending`: only the model side is built.
 #![cfg_attr(not(feature = "human-gate"), allow(dead_code))]
@@ -31,7 +40,6 @@ use tokio::time::Instant;
 
 use super::error::ToolError;
 use super::view::{ApprovalVia, EditOp, ProposalView, RequestId, RequestState, RequestView};
-use crate::run::DraftDigest;
 
 /// Most requests a queue keeps, final ones included. Filing past it drops the oldest final one,
 /// and is refused when every one is still open.
@@ -49,7 +57,9 @@ pub(crate) enum QueueEvent {
     Drifted,
     /// The request's time ran out.
     TimedOut,
-    /// The approved write ended with this outcome word.
+    /// The approved write starts.
+    Start,
+    /// The write ended with this outcome word.
     Ran(&'static str),
 }
 
@@ -58,10 +68,11 @@ pub(crate) fn next(state: &RequestState, event: QueueEvent) -> Option<RequestSta
     use RequestState as S;
     match (state, event) {
         (S::Pending, QueueEvent::Approve(via)) => Some(S::Approved { via }),
-        (S::Pending, QueueEvent::Deny) => Some(S::Denied),
+        (S::Pending | S::Approved { .. }, QueueEvent::Deny) => Some(S::Denied),
         (S::Pending, QueueEvent::Drifted) => Some(S::Stale),
         (S::Pending | S::Approved { .. }, QueueEvent::TimedOut) => Some(S::Expired),
-        (S::Approved { .. }, QueueEvent::Ran(word)) => Some(S::Done {
+        (S::Approved { via }, QueueEvent::Start) => Some(S::Applying { via: *via }),
+        (S::Applying { .. }, QueueEvent::Ran(word)) => Some(S::Done {
             outcome: word.to_owned(),
         }),
         _ => None,
@@ -76,11 +87,13 @@ pub(crate) struct Request {
     /// fresh read with this content.
     pub(crate) base: ContentDigest,
     pub(crate) grid: Arc<Grid>,
-    pub(crate) draft: DraftDigest,
     pub(crate) ops: Vec<EditOp>,
+    /// The proposal as the model saw it. Its `changes` are tidy's lines from the model side's
+    /// plan; an approval plans again and must find the same lines.
     pub(crate) proposal: ProposalView,
     pub(crate) state: RequestState,
     /// When the current state stops being valid: the end of `pending` or of `approved`.
+    /// `applying` and the final states have none.
     pub(crate) deadline: Instant,
 }
 
@@ -171,21 +184,26 @@ impl ApprovalQueue {
             .collect()
     }
 
-    /// The pending request for `proposal` on `base`, if one was filed.
-    pub(crate) fn pending_for(&self, proposal: &ProposalView) -> Option<RequestView> {
-        let mut s = self.lock();
-        s.tick(Instant::now());
-        s.order.iter().find_map(|id| {
-            let r = s.requests.get(id)?;
-            (r.state == RequestState::Pending && r.proposal == *proposal).then(|| r.view(id))
-        })
-    }
-
-    /// File a new `pending` request.
+    /// File a `pending` request. When a request for the same phone, base, grid and ops is
+    /// still open (`pending`, `approved` or `applying`), returns that one instead: one change,
+    /// one request, however often a model asks.
     pub(crate) fn file(&self, req: FiledRequest) -> Result<RequestView, ToolError> {
         let mut s = self.lock();
         let now = Instant::now();
         s.tick(now);
+        let base = req.base.content_digest();
+        let open = s.order.iter().find_map(|id| {
+            let r = s.requests.get(id)?;
+            (!r.state.is_final()
+                && r.udid.same_device(&req.udid)
+                && r.base == base
+                && *r.grid == *req.grid
+                && r.ops == req.proposal.ops)
+                .then(|| r.view(id))
+        });
+        if let Some(view) = open {
+            return Ok(view);
+        }
         if s.requests.len() >= MAX_REQUESTS {
             let oldest_final = s
                 .order
@@ -202,9 +220,8 @@ impl ApprovalQueue {
         let id = new_request_id();
         let r = Request {
             udid: req.udid,
-            base: req.base.content_digest(),
+            base,
             grid: req.grid,
-            draft: req.draft,
             ops: req.proposal.ops.clone(),
             proposal: req.proposal,
             state: RequestState::Pending,
@@ -250,6 +267,8 @@ impl ApprovalQueue {
         if matches!(state, RequestState::Approved { .. }) {
             r.deadline = now + ttl;
         }
+        // Only `pending` and `approved` time out (`next`), so the deadline of any other state is
+        // never read.
         r.state = state;
         Ok(r.view(id))
     }
@@ -260,7 +279,6 @@ pub(crate) struct FiledRequest {
     pub(crate) udid: Udid,
     pub(crate) base: RawReply,
     pub(crate) grid: Arc<Grid>,
-    pub(crate) draft: DraftDigest,
     pub(crate) proposal: ProposalView,
 }
 
@@ -286,12 +304,13 @@ mod tests {
     use super::*;
     use RequestState as S;
 
-    const ALL_EVENTS: [QueueEvent; 6] = [
+    const ALL_EVENTS: [QueueEvent; 7] = [
         QueueEvent::Approve(ApprovalVia::AppSheet),
         QueueEvent::Approve(ApprovalVia::CliTty),
         QueueEvent::Deny,
         QueueEvent::Drifted,
         QueueEvent::TimedOut,
+        QueueEvent::Start,
         QueueEvent::Ran("verified"),
     ];
 
@@ -299,6 +318,9 @@ mod tests {
         vec![
             S::Pending,
             S::Approved {
+                via: ApprovalVia::AppSheet,
+            },
+            S::Applying {
                 via: ApprovalVia::AppSheet,
             },
             S::Denied,
@@ -321,13 +343,37 @@ mod tests {
         assert_eq!(next(&S::Pending, QueueEvent::Deny), Some(S::Denied));
         assert_eq!(next(&S::Pending, QueueEvent::Drifted), Some(S::Stale));
         assert_eq!(next(&S::Pending, QueueEvent::TimedOut), Some(S::Expired));
+        assert_eq!(next(&S::Pending, QueueEvent::Start), None);
         assert_eq!(next(&S::Pending, QueueEvent::Ran("verified")), None);
     }
 
     #[test]
-    fn approved_only_runs_or_expires() {
+    fn approved_starts_is_denied_or_expires() {
         let a = S::Approved {
             via: ApprovalVia::AppSheet,
+        };
+        assert_eq!(
+            next(&a, QueueEvent::Start),
+            Some(S::Applying {
+                via: ApprovalVia::AppSheet
+            })
+        );
+        assert_eq!(next(&a, QueueEvent::Deny), Some(S::Denied));
+        assert_eq!(next(&a, QueueEvent::TimedOut), Some(S::Expired));
+        for e in [
+            QueueEvent::Approve(ApprovalVia::AppSheet),
+            QueueEvent::Drifted,
+            QueueEvent::Ran("verified"),
+        ] {
+            assert_eq!(next(&a, e), None, "{e:?}");
+        }
+    }
+
+    /// A write that started has no deadline and no way back: only its end moves it.
+    #[test]
+    fn applying_only_ends_done() {
+        let a = S::Applying {
+            via: ApprovalVia::CliTty,
         };
         assert_eq!(
             next(&a, QueueEvent::Ran("aborted")),
@@ -335,12 +381,10 @@ mod tests {
                 outcome: "aborted".to_owned()
             })
         );
-        assert_eq!(next(&a, QueueEvent::TimedOut), Some(S::Expired));
-        for e in [
-            QueueEvent::Approve(ApprovalVia::AppSheet),
-            QueueEvent::Deny,
-            QueueEvent::Drifted,
-        ] {
+        for e in ALL_EVENTS
+            .into_iter()
+            .filter(|e| !matches!(e, QueueEvent::Ran(_)))
+        {
             assert_eq!(next(&a, e), None, "{e:?}");
         }
     }
@@ -362,8 +406,75 @@ mod tests {
                 moves += usize::from(next(&s, e).is_some());
             }
         }
-        // pending: 2 approvals, deny, drifted, timed out; approved: ran, timed out.
-        assert_eq!(moves, 7);
+        // pending: 2 approvals, deny, drifted, timed out; approved: start, deny, timed out;
+        // applying: ran.
+        assert_eq!(moves, 9);
+    }
+
+    /// A request for `ops` on an empty reply, filed by proposal `p<n>`.
+    fn filed(n: u32, item: &str) -> FiledRequest {
+        let mut bytes = Vec::new();
+        plist::Value::Array(Vec::new())
+            .to_writer_binary(&mut bytes)
+            .unwrap();
+        FiledRequest {
+            udid: Udid::parse("00008110-001A2B3C4D5E6F70").unwrap(),
+            base: RawReply::parse(bytes.into()).unwrap(),
+            grid: Arc::new(Grid::default()),
+            proposal: ProposalView {
+                proposal: super::super::view::ProposalId(format!("p{n}")),
+                base: String::new(),
+                ops: vec![EditOp::Unpin {
+                    item: item.to_owned(),
+                }],
+                changes: Vec::new(),
+                notice: String::new(),
+            },
+        }
+    }
+
+    /// The same base and ops from two proposals, asked many times, make one request.
+    #[test]
+    fn the_same_change_files_one_request() {
+        let q = ApprovalQueue::default();
+        let first = q.file(filed(1, "a")).unwrap();
+        for n in 2..100 {
+            assert_eq!(q.file(filed(n, "a")).unwrap().request, first.request);
+        }
+        assert_eq!(q.list().len(), 1);
+        let other = q.file(filed(100, "b")).unwrap();
+        assert_ne!(other.request, first.request, "other ops, another request");
+        // A request that ended frees its change: asking again files a new one.
+        q.step(&first.request, QueueEvent::Deny).unwrap();
+        assert_ne!(q.file(filed(101, "a")).unwrap().request, first.request);
+    }
+
+    /// A flood of requests for the same change takes one slot. Distinct open requests stop at
+    /// the cap, and a final one makes room.
+    #[test]
+    fn the_cap_holds_open_requests_only() {
+        let q = ApprovalQueue::default();
+        let mut ids = Vec::new();
+        for n in 0..MAX_REQUESTS {
+            let item = format!("i{n}");
+            ids.push(q.file(filed(1, &item)).unwrap().request);
+            q.file(filed(2, &item)).unwrap();
+        }
+        assert_eq!(q.list().len(), MAX_REQUESTS);
+        let refused = q.file(filed(3, "one more"));
+        assert!(
+            matches!(refused, Err(ToolError::TooMany { .. })),
+            "the cap holds"
+        );
+        assert_eq!(
+            q.file(filed(4, "i5")).unwrap().request,
+            ids[5],
+            "an open change is found, not refused"
+        );
+        q.step(&ids[0], QueueEvent::Deny).unwrap();
+        q.file(filed(5, "one more")).unwrap();
+        assert!(q.status(&ids[0]).is_none(), "the final one made room");
+        assert_eq!(q.list().len(), MAX_REQUESTS);
     }
 
     #[test]

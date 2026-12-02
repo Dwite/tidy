@@ -232,18 +232,22 @@ pub enum ApprovalVia {
 /// Where an approval request is.
 ///
 /// ```text
-/// pending ──approve──► approved ──apply──► done
-///    │ └──deny──► denied
-///    ├──ttl──► expired          approved ──ttl──► expired (grant not used in time)
+/// pending ──approve──► approved ──write starts──► applying ──write ends──► done
+///    ├──deny──► denied    ├──deny──► denied (grant not used yet)
+///    ├──ttl──► expired    └──ttl──► expired (grant not used in time)
 ///    └──phone changed──► stale
 /// ```
+///
+/// `applying` has no time limit: a write that started ends `done`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RequestState {
     /// Waiting for a human.
     Pending,
-    /// A human approved it; the write runs or is about to.
+    /// A human approved it; the write has not started.
     Approved { via: ApprovalVia },
+    /// The approved write runs.
+    Applying { via: ApprovalVia },
     /// A human said no.
     Denied,
     /// No human decided in time, or an approval was not used in time.
@@ -263,6 +267,7 @@ impl std::fmt::Debug for RequestState {
         match self {
             Self::Pending => f.write_str("Pending"),
             Self::Approved { via } => write!(f, "Approved({via:?})"),
+            Self::Applying { via } => write!(f, "Applying({via:?})"),
             Self::Denied => f.write_str("Denied"),
             Self::Expired => f.write_str("Expired"),
             Self::Stale => f.write_str("Stale"),
