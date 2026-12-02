@@ -1,0 +1,225 @@
+//! The Demo phone: the fake SpringBoard of `tidy-sim` behind core's `Device` port and the
+//! engine's `WriteDevice` port.
+//!
+//! The sim imports nothing from core. This file connects them: the sim's bytes go to core's
+//! decoders, and every answer is recorded in the phone's [`Looks`], as a real device does.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use tidy_core::{
+    BundleId, Detail, Device, DeviceError, DeviceInfo, Looks, PngBytes, RawInventory, RawMessage,
+    RawMetrics, RawReply, Transport, Udid,
+};
+use tidy_engine::{SendError, WriteDevice};
+use tidy_sim::fixture::add_app_predictions_if;
+use tidy_sim::{LookupOptions, NoFaults, Quirks, SbState, SimDevice, SimSession};
+
+/// What the Demo phone is called in the device picker. Real phones have no name in `tidy-core`
+/// (it is personal data): the picker shows what discovery gives it.
+pub const DEMO_NAME: &str = "Demo iPhone";
+
+/// A change to the phone's own state, made right after a send: another writer, or a SpringBoard
+/// side effect. Tests and demos use it to make a write end in a state tidy did not write.
+type Interference = Box<dyn FnOnce(&mut SimDevice) + Send>;
+
+#[derive(Default)]
+struct Script {
+    /// Runs once, right after the next send applied.
+    after_send: Option<Interference>,
+    /// The next send never lands: the phone keeps its state and the link reports an unknown outcome.
+    lose_next_send: bool,
+}
+
+/// The Demo phone. No file, no network, no real phone.
+pub struct DemoPhone {
+    sim: Mutex<SimSession<NoFaults>>,
+    info: DeviceInfo,
+    looks: Looks,
+    script: Mutex<Script>,
+}
+
+fn transport(e: impl std::fmt::Display) -> DeviceError {
+    DeviceError::Transport(Detail::new(e.to_string()))
+}
+
+impl DemoPhone {
+    /// The phone with the seed layout and the iOS 27.2 profile.
+    #[must_use]
+    pub fn new() -> Self {
+        let quirks = Quirks::ios27_2();
+        let mut state = super::seed();
+        add_app_predictions_if(&mut state, &quirks);
+        Self::with_state(state, quirks)
+    }
+
+    /// A phone holding `state`.
+    ///
+    /// # Panics
+    /// When `state` has a UDID `Udid::parse` refuses. The sim's UDIDs are of the fake pattern.
+    #[must_use]
+    pub fn with_state(state: SbState, quirks: Quirks) -> Self {
+        let dev = SimDevice::new(state, quirks);
+        let udid = Udid::parse(dev.udid()).expect("the sim UDID parses");
+        Self {
+            sim: Mutex::new(SimSession::clean(dev)),
+            info: DeviceInfo {
+                udid,
+                transport: Transport::Usb,
+            },
+            looks: Looks::new(),
+            script: Mutex::new(Script::default()),
+        }
+    }
+
+    fn sim(&self) -> MutexGuard<'_, SimSession<NoFaults>> {
+        self.sim.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn script(&self) -> MutexGuard<'_, Script> {
+        self.script.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `change` on the phone's state once, right after the next send applied.
+    pub fn interfere_after_send(&self, change: impl FnOnce(&mut SimDevice) + Send + 'static) {
+        self.script().after_send = Some(Box::new(change));
+    }
+
+    /// The next send is lost: the phone keeps its state, and the runner learns only that the
+    /// outcome is unknown.
+    pub fn lose_next_send(&self) {
+        self.script().lose_next_send = true;
+    }
+
+    /// `setIconState` commands that reached the phone.
+    #[must_use]
+    pub fn sends(&self) -> usize {
+        self.sim().sends()
+    }
+
+    /// The phone's state as the sim holds it: item ids by page, in order. Independent of core.
+    #[must_use]
+    pub fn page_ids(&self) -> Vec<Vec<String>> {
+        self.sim().device().state().page_ids()
+    }
+
+    fn read<T>(
+        &self,
+        run: impl FnOnce(
+            &mut SimSession<NoFaults>,
+            tidy_sim::ConnId,
+        ) -> Result<T, tidy_sim::SessionError>,
+    ) -> Result<T, DeviceError> {
+        let mut sim = self.sim();
+        let conn = sim.connect().map_err(transport)?;
+        let got = run(&mut sim, conn);
+        sim.close(conn);
+        got.map_err(transport)
+    }
+}
+
+impl Default for DemoPhone {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Device for DemoPhone {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn looks(&self) -> &Looks {
+        &self.looks
+    }
+
+    async fn identify(&self) -> Result<Udid, DeviceError> {
+        self.looks.saw_other();
+        let u = self.sim().identify().map_err(transport)?;
+        Udid::parse(&u).map_err(|_| DeviceError::Protocol("bad udid"))
+    }
+
+    async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
+        let got = self.read(SimSession::get_icon_state).and_then(|b| {
+            RawReply::parse(Bytes::from(b)).map_err(|_| DeviceError::Protocol("not a plist"))
+        });
+        match &got {
+            Ok(reply) => self.looks.saw(reply),
+            Err(_) => self.looks.saw_other(),
+        }
+        got
+    }
+
+    async fn read_inventory(&self) -> Result<RawInventory, DeviceError> {
+        self.looks.saw_other();
+        let bytes = self.read(|s, c| s.lookup(c, &LookupOptions::for_write()))?;
+        let m = RawMessage::parse(Bytes::from(bytes))
+            .map_err(|_| DeviceError::Protocol("not a plist"))?;
+        RawInventory::new(m.clone(), &m).map_err(DeviceError::Inventory)
+    }
+
+    async fn read_metrics(&self) -> Result<RawMetrics, DeviceError> {
+        self.looks.saw_other();
+        let bytes = self.read(SimSession::metrics)?;
+        let r = RawReply::parse(Bytes::from(bytes))
+            .map_err(|_| DeviceError::Protocol("not a plist"))?;
+        Ok(RawMetrics::new(r))
+    }
+
+    async fn icon_png(&self, _id: &BundleId) -> Result<Option<PngBytes>, DeviceError> {
+        Ok(None)
+    }
+
+    async fn wallpaper_png(&self) -> Result<Option<PngBytes>, DeviceError> {
+        Ok(None)
+    }
+}
+
+impl WriteDevice for DemoPhone {
+    async fn send_icon_state(
+        &self,
+        framed: &Bytes,
+        _reply_wait: Duration,
+    ) -> Result<Option<Bytes>, SendError> {
+        let (lose, after) = {
+            let mut script = self.script();
+            (
+                std::mem::take(&mut script.lose_next_send),
+                script.after_send.take(),
+            )
+        };
+        let mut sim = self.sim();
+        let conn = sim
+            .connect()
+            .map_err(|e| SendError::NotSent(transport(e)))?;
+        self.looks.saw_other();
+        let kept = lose.then(|| sim.device().state().clone());
+        let sent = sim.set_icon_state(conn, framed);
+        if let Some(state) = kept {
+            *sim.device_mut().state_mut() = state;
+        }
+        if let Some(change) = after {
+            change(sim.device_mut());
+        }
+        if let Err(e) = sent {
+            return Err(SendError::Uncertain(transport(e)));
+        }
+        if lose {
+            sim.close(conn);
+            return Err(SendError::Uncertain(DeviceError::Gone));
+        }
+        let reply = sim.wait_reply(conn, 3);
+        sim.close(conn);
+        match reply {
+            Ok(r) => Ok(r.map(Bytes::from)),
+            Err(e) => Err(SendError::Uncertain(transport(e))),
+        }
+    }
+
+    async fn reopen(&self) -> Result<Udid, DeviceError> {
+        self.looks.saw_other();
+        let u = self.sim().reopen().map_err(transport)?;
+        Udid::parse(&u).map_err(|_| DeviceError::Protocol("bad udid"))
+    }
+}

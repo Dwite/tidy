@@ -13,6 +13,12 @@ path = "src/main.rs"
 
 [dependencies]
 rune.workspace = true
+tidy-core = { path = "../tidy-core" }
+tidy-engine = { path = "../tidy-engine" }
+tidy-sim = { path = "../tidy-sim" }
+bytes.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -1,0 +1,467 @@
+//! The engine thread (O§12, "Async boundaries"): every device call runs here, never in a Rune
+//! handler.
+//!
+//! The UI holds an [`EngineHandle`]. It sends a command over a channel and reads [`Event`]s that
+//! wake Rune's `poll`. An apply takes the editing `Session` with it and hands it back with the
+//! report, so the pure edits stay synchronous in the UI and only the runner needs the thread.
+//!
+//! [`Backend`] is the seam for real phones: today only the Demo phone exists.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use rune::Waker;
+use tidy_core::{
+    ApplyConfig, BackupId, Backups, BundleId, Device, DeviceError, DeviceInfo, HelperList, Layout,
+    Looks, PageUuid, PngBytes, PrivateText, RawInventory, RawMetrics, RawReply, ReadbackPolicy,
+    Session, Udid, WireFlags, decode_inventory,
+};
+use tidy_engine::{
+    ApplyId, ApplyRequest, Host, MemBackups, MemStore, Report, RestoreOffer, RestoreRequest,
+    SendError, Stores, WriteDevice,
+};
+
+use crate::demo::DemoPhone;
+
+/// Where the phone comes from. Real devices join here: a USB phone needs `tidy-device` to
+/// implement `WriteDevice` first (plan PR 10).
+#[derive(Clone)]
+pub enum Backend {
+    /// The in-memory phone of `tidy-sim`.
+    Demo(Arc<DemoPhone>),
+}
+
+/// A step of an apply the user can watch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Identify the phone, read its grid and inventory.
+    Checking,
+    /// Read the Home Screen the plan starts from.
+    Reading,
+    /// Save the backup of what the phone shows now.
+    BackingUp,
+    /// Send the new layout.
+    Sending,
+    /// Read the phone again; `read` counts from 1.
+    Verifying { read: u8 },
+    /// Send the backup back, after the user approved a Restore.
+    Restoring,
+}
+
+/// App names by bundle id, from the phone's inventory. Labels of text are private (G17).
+pub type AppNames = HashMap<String, PrivateText>;
+
+/// What the UI needs from the first read of a phone.
+pub struct Loaded {
+    pub session: Session,
+    pub names: AppNames,
+}
+
+/// The first read failed. The text is fixed: a phone's error text never reaches the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LoadError {
+    #[error("tidy could not read the Home Screen")]
+    Device,
+    #[error("tidy could not understand the Home Screen the phone sent")]
+    Decode,
+}
+
+/// A write the user approved: the session whose draft is the target, and the draft as shown.
+pub struct ApplyJob {
+    pub session: Session,
+    pub approved: Layout,
+}
+
+/// A Restore the user approved with a click.
+pub struct RestoreJob {
+    pub offer: RestoreOffer,
+}
+
+pub struct Applied {
+    pub session: Session,
+    pub report: Report,
+}
+
+pub struct Restored {
+    pub report: Report,
+}
+
+pub struct Refreshed {
+    pub session: Session,
+    pub loaded: Result<(), LoadError>,
+}
+
+pub enum Event {
+    Stage(Stage),
+    Applied(Box<Applied>),
+    Restored(Box<Restored>),
+    Refreshed(Box<Refreshed>),
+}
+
+enum Command {
+    Apply(ApplyJob),
+    Restore(RestoreJob),
+    Refresh(Session),
+}
+
+/// How the Demo apply paces itself: enough delay for a person to see each step, not the 3 s of a
+/// real phone.
+#[must_use]
+pub fn demo_config() -> ApplyConfig {
+    ApplyConfig {
+        readbacks: 4,
+        first_delay: Duration::from_millis(450),
+        interval: Duration::from_millis(450),
+        deadline: Duration::from_secs(5),
+        force: false,
+    }
+}
+
+/// Read a phone for the first time: grid, Home Screen and inventory.
+pub async fn load<D: Device>(dev: &D) -> Result<Loaded, LoadError> {
+    let grid = dev.read_grid().await.map_err(|_| LoadError::Device)?;
+    let reply = dev.read_icon_state().await.map_err(|_| LoadError::Device)?;
+    let (session, _notes) =
+        Session::read(&reply, Arc::new(grid), dev.looks()).map_err(|_| LoadError::Decode)?;
+    let names = match dev.read_inventory().await {
+        Ok(raw) => decode_inventory(&raw, &HelperList::default())
+            .map(|inv| {
+                inv.iter()
+                    .map(|a| (a.bundle.as_str().to_owned(), a.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => AppNames::new(),
+    };
+    Ok(Loaded { session, names })
+}
+
+/// Load the Demo phone before the first frame. The phone lives in memory, so this takes
+/// microseconds; a real phone goes through [`EngineHandle::refresh`] instead.
+///
+/// # Panics
+/// When the OS refuses to build a single-threaded runtime.
+pub fn load_blocking(backend: &Backend) -> Result<Loaded, LoadError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a current-thread runtime");
+    match backend {
+        Backend::Demo(phone) => rt.block_on(load(phone.as_ref())),
+    }
+}
+
+/// Sends events to the UI and wakes its `poll`.
+#[derive(Clone)]
+struct Notifier {
+    events: Sender<Event>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Notifier {
+    fn send(&self, event: Event) {
+        let _ = self.events.send(event);
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+
+    fn stage(&self, stage: Stage) {
+        self.send(Event::Stage(stage));
+    }
+}
+
+/// The phone, with the steps of an apply reported as they start.
+struct Watched<D> {
+    inner: Arc<D>,
+    notify: Notifier,
+    sent: AtomicBool,
+    reads_after_send: AtomicU8,
+    restoring: AtomicBool,
+}
+
+impl<D: WriteDevice> Device for Watched<D> {
+    fn info(&self) -> &DeviceInfo {
+        self.inner.info()
+    }
+
+    fn looks(&self) -> &Looks {
+        self.inner.looks()
+    }
+
+    async fn identify(&self) -> Result<Udid, DeviceError> {
+        if !self.sent.load(Ordering::SeqCst) {
+            self.notify.stage(Stage::Checking);
+        }
+        self.inner.identify().await
+    }
+
+    async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
+        if self.sent.load(Ordering::SeqCst) {
+            let read = self.reads_after_send.fetch_add(1, Ordering::SeqCst) + 1;
+            self.notify.stage(Stage::Verifying { read });
+        } else {
+            self.notify.stage(Stage::Reading);
+        }
+        self.inner.read_icon_state().await
+    }
+
+    async fn read_inventory(&self) -> Result<RawInventory, DeviceError> {
+        self.inner.read_inventory().await
+    }
+
+    async fn read_metrics(&self) -> Result<RawMetrics, DeviceError> {
+        self.inner.read_metrics().await
+    }
+
+    async fn icon_png(&self, id: &BundleId) -> Result<Option<PngBytes>, DeviceError> {
+        self.inner.icon_png(id).await
+    }
+
+    async fn wallpaper_png(&self) -> Result<Option<PngBytes>, DeviceError> {
+        self.inner.wallpaper_png().await
+    }
+}
+
+impl<D: WriteDevice> WriteDevice for Watched<D> {
+    async fn send_icon_state(
+        &self,
+        framed: &Bytes,
+        reply_wait: Duration,
+    ) -> Result<Option<Bytes>, SendError> {
+        self.notify.stage(if self.restoring.load(Ordering::SeqCst) {
+            Stage::Restoring
+        } else {
+            Stage::Sending
+        });
+        self.sent.store(true, Ordering::SeqCst);
+        self.reads_after_send.store(0, Ordering::SeqCst);
+        self.inner.send_icon_state(framed, reply_wait).await
+    }
+
+    async fn reopen(&self) -> Result<Udid, DeviceError> {
+        self.inner.reopen().await
+    }
+}
+
+/// The backup store, with the save reported.
+struct WatchedBackups {
+    inner: MemBackups,
+    notify: Notifier,
+}
+
+impl Backups for WatchedBackups {
+    type Error = <MemBackups as Backups>::Error;
+
+    fn save(&self, udid: &Udid, reply: &RawReply, at: SystemTime) -> Result<BackupId, Self::Error> {
+        self.notify.stage(Stage::BackingUp);
+        self.inner.save(udid, reply, at)
+    }
+
+    fn load(&self, udid: &Udid, id: &BackupId) -> Result<RawReply, Self::Error> {
+        self.inner.load(udid, id)
+    }
+}
+
+static NEXT_APPLY: AtomicU64 = AtomicU64::new(1);
+
+fn next_apply_id() -> ApplyId {
+    ApplyId::parse(&format!(
+        "apply-{}",
+        NEXT_APPLY.fetch_add(1, Ordering::Relaxed)
+    ))
+    .expect("a counter is a valid apply id")
+}
+
+/// Page ids for new pages. Demo ids only: a real phone needs random UUIDs from the OS.
+fn page_ids() -> impl FnMut() -> PageUuid + Send {
+    let mut n = 0u64;
+    move || {
+        n += 1;
+        PageUuid::parse(&format!("00000DE0-0000-4000-8000-{n:012X}")).expect("a valid UUID")
+    }
+}
+
+/// The UI's side of the engine thread.
+pub struct EngineHandle {
+    commands: Sender<Command>,
+    events: Receiver<Event>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl EngineHandle {
+    /// Start the thread for `backend`, applying with `config`.
+    ///
+    /// # Panics
+    /// When the OS refuses to start a thread.
+    #[must_use]
+    pub fn spawn(backend: Backend, config: ApplyConfig) -> Self {
+        let (commands, command_rx) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        let waker = Arc::new(Mutex::new(None));
+        let notify = Notifier {
+            events: event_tx,
+            waker: waker.clone(),
+        };
+        std::thread::Builder::new()
+            .name("tidy-engine".to_owned())
+            .spawn(move || match backend {
+                Backend::Demo(phone) => run(&phone, &config, &notify, &command_rx),
+            })
+            .expect("the engine thread starts");
+        Self {
+            commands,
+            events,
+            waker,
+        }
+    }
+
+    /// The window's waker, from Rune's `setup`.
+    pub fn set_waker(&self, waker: Waker) {
+        *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+    }
+
+    pub fn apply(&self, job: ApplyJob) {
+        let _ = self.commands.send(Command::Apply(job));
+    }
+
+    pub fn restore(&self, job: RestoreJob) {
+        let _ = self.commands.send(Command::Restore(job));
+    }
+
+    /// Read the phone again into `session`, after a Restore.
+    pub fn refresh(&self, session: Session) {
+        let _ = self.commands.send(Command::Refresh(session));
+    }
+
+    /// The next event, if one is ready.
+    pub fn try_event(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+}
+
+fn run(phone: &Arc<DemoPhone>, config: &ApplyConfig, notify: &Notifier, rx: &Receiver<Command>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a current-thread runtime");
+    let store = MemStore::default();
+    let backups = WatchedBackups {
+        inner: MemBackups::new(),
+        notify: notify.clone(),
+    };
+    while let Ok(command) = rx.recv() {
+        let watched = Watched {
+            inner: phone.clone(),
+            notify: notify.clone(),
+            sent: AtomicBool::new(false),
+            reads_after_send: AtomicU8::new(0),
+            restoring: AtomicBool::new(matches!(command, Command::Restore(_))),
+        };
+        let stores = Stores::new(&backups, &store);
+        match command {
+            Command::Apply(job) => {
+                let applied = rt.block_on(apply_one(&watched, &stores, config, job));
+                notify.send(Event::Applied(Box::new(applied)));
+            }
+            Command::Restore(job) => {
+                let restored = rt.block_on(restore_one(&watched, &stores, config, job));
+                notify.send(Event::Restored(Box::new(restored)));
+            }
+            Command::Refresh(session) => {
+                let refreshed = rt.block_on(refresh_one(&watched, session));
+                notify.send(Event::Refreshed(Box::new(refreshed)));
+            }
+        }
+    }
+}
+
+async fn apply_one<D: WriteDevice>(
+    dev: &Watched<D>,
+    stores: &Stores<'_, WatchedBackups>,
+    config: &ApplyConfig,
+    job: ApplyJob,
+) -> Applied {
+    let ApplyJob {
+        mut session,
+        approved,
+    } = job;
+    let mut ids = page_ids();
+    let now = SystemTime::now;
+    let report = tidy_engine::apply(
+        dev,
+        stores,
+        ApplyRequest {
+            id: next_apply_id(),
+            udid: dev.info().udid.clone(),
+            session: &mut session,
+            approved,
+            flags: WireFlags::default(),
+            policy: ReadbackPolicy::default(),
+            helpers: HelperList::default(),
+            config: *config,
+            reply_wait: Duration::from_secs(3),
+        },
+        Host {
+            page_ids: &mut ids,
+            now: &now,
+            stop_after: None,
+        },
+    )
+    .await
+    .expect("no stop was asked");
+    Applied { session, report }
+}
+
+async fn restore_one<D: WriteDevice>(
+    dev: &Watched<D>,
+    stores: &Stores<'_, WatchedBackups>,
+    config: &ApplyConfig,
+    job: RestoreJob,
+) -> Restored {
+    let mut ids = page_ids();
+    let now = SystemTime::now;
+    let report = tidy_engine::restore(
+        dev,
+        stores,
+        RestoreRequest {
+            id: next_apply_id(),
+            offer: job.offer,
+            flags: WireFlags::default(),
+            policy: ReadbackPolicy::default(),
+            helpers: HelperList::default(),
+            config: *config,
+            reply_wait: Duration::from_secs(3),
+        },
+        Host {
+            page_ids: &mut ids,
+            now: &now,
+            stop_after: None,
+        },
+    )
+    .await
+    .expect("no stop was asked");
+    Restored { report }
+}
+
+async fn refresh_one<D: WriteDevice>(dev: &Watched<D>, mut session: Session) -> Refreshed {
+    let loaded = async {
+        let grid = dev.read_grid().await.map_err(|_| LoadError::Device)?;
+        let reply = dev.read_icon_state().await.map_err(|_| LoadError::Device)?;
+        session
+            .reread(&reply, Arc::new(grid))
+            .map(|_| ())
+            .map_err(|_| LoadError::Decode)
+    }
+    .await;
+    Refreshed { session, loaded }
+}
