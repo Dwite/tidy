@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::replay::{Conflict, ConflictReason, Lost, Part};
-use super::{Change, ChangeSet};
+use super::{Change, ChangeSet, ItemKind};
 use crate::edit::{Container, Place};
 use crate::id::{FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, FolderName, Tile};
@@ -375,8 +375,9 @@ impl Change {
             Change::Added { item, to, .. } => {
                 format!("Add {} at {}", names.item(item), names.place(*to, true))
             }
-            Change::Edited { item, at, .. } => format!(
-                "Put another copy of {} at {}",
+            Change::Edited { item, kind, at } => format!(
+                "{} {} at {}",
+                edited_verb(*kind),
                 names.item(item),
                 names.place(*at, true)
             ),
@@ -420,6 +421,16 @@ impl Change {
     }
 }
 
+/// What an [`Change::Edited`] item gets. An app that went to the App Library and came back
+/// with other data is another copy of it. Any other item keeps its place and changes data the
+/// layout does not show: a widget stack's selection, a widget's size or settings.
+fn edited_verb(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::App => "Put another copy of",
+        _ => "Change the settings of",
+    }
+}
+
 impl Change {
     /// One line for a person in the app: names in curly quotes, escaped as [`Change::describe`]
     /// escapes them, and places as positions (`position 2 on Page 1`). Positions count from 1.
@@ -459,8 +470,9 @@ impl Change {
             Change::Added { item: i, to, .. } => {
                 format!("Add {} at {}", item(i), names.place_shown(*to, true))
             }
-            Change::Edited { item: i, at, .. } => format!(
-                "Put another copy of {} at {}",
+            Change::Edited { item: i, kind, at } => format!(
+                "{} {} at {}",
+                edited_verb(*kind),
                 item(i),
                 names.place_shown(*at, true)
             ),
@@ -607,6 +619,24 @@ impl ConflictReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review r3 of PR 16, P2-3: a widget stack whose selection reset was "Put another copy of
+    /// Widget Stack". Only an app comes back from the App Library as another copy.
+    #[test]
+    fn only_an_app_is_put_back_as_another_copy() {
+        assert_eq!(edited_verb(ItemKind::App), "Put another copy of");
+        for kind in [
+            ItemKind::Stack,
+            ItemKind::Widget,
+            ItemKind::WebClip,
+            ItemKind::WebApp,
+            ItemKind::OtherIcon,
+            ItemKind::Opaque,
+            ItemKind::Folder,
+        ] {
+            assert_eq!(edited_verb(kind), "Change the settings of", "{kind:?}");
+        }
+    }
 
     #[test]
     fn curly_quotes_escape_their_own_marks() {
