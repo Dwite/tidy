@@ -995,3 +995,29 @@ fn a_config_past_a_cap_ends_before_the_lock() {
         assert_eq!(state, ApplyState::Done(aborted));
     }
 }
+
+/// Review of PR 17 (second round), P2-7: `check` added the waits before it compared them with
+/// the caps, so `Duration::MAX` overflowed and panicked. Every extreme value is a refusal now.
+#[test]
+fn p17b_a_config_at_the_extremes_is_refused_without_a_panic() {
+    for (first_delay, interval) in [
+        (Duration::ZERO, Duration::MAX),
+        (Duration::MAX, Duration::MAX),
+        (Duration::MAX, Duration::ZERO),
+        (Duration::from_secs(3), Duration::MAX),
+    ] {
+        for readbacks in [0, 2, 6, 20, u8::MAX] {
+            for deadline in [Duration::ZERO, Duration::MAX] {
+                let cfg = ApplyConfig {
+                    readbacks,
+                    first_delay,
+                    interval,
+                    deadline,
+                    force: false,
+                };
+                let got = std::panic::catch_unwind(|| cfg.check());
+                assert!(matches!(got, Ok(Err(_))), "{cfg:?}: {got:?}");
+            }
+        }
+    }
+}

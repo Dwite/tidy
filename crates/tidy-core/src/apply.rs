@@ -96,18 +96,27 @@ impl ApplyConfig {
     /// hold a settle policy within the bounds ([`SettlePolicy::within_bounds`]): the live window
     /// (`first_delay`, then an `interval` before each later read) is never longer than the
     /// recovery window (an `interval` before each read).
+    ///
+    /// The caps are compared before any arithmetic, and the window is summed with checked
+    /// math: no value panics.
     pub fn check(&self) -> Result<(), ConfigError> {
-        let n = self.settle_policy().readbacks.get();
-        let live = self.first_delay + self.interval * u32::from(n - 1);
         if self.readbacks > SettlePolicy::MAX_READBACKS {
-            Err(ConfigError::TooManyReadbacks)
-        } else if self.readbacks < SettlePolicy::MIN_READBACKS {
-            Err(ConfigError::TooFewReadbacks)
-        } else if self.interval > SettlePolicy::MAX_INTERVAL {
-            Err(ConfigError::IntervalTooLong)
-        } else if self.first_delay > self.interval {
-            Err(ConfigError::FirstDelayTooLong)
-        } else if live < SettlePolicy::MIN_WINDOW {
+            return Err(ConfigError::TooManyReadbacks);
+        }
+        if self.readbacks < SettlePolicy::MIN_READBACKS {
+            return Err(ConfigError::TooFewReadbacks);
+        }
+        if self.interval > SettlePolicy::MAX_INTERVAL {
+            return Err(ConfigError::IntervalTooLong);
+        }
+        if self.first_delay > self.interval {
+            return Err(ConfigError::FirstDelayTooLong);
+        }
+        let live = self
+            .interval
+            .checked_mul(u32::from(self.readbacks - 1))
+            .and_then(|later| later.checked_add(self.first_delay));
+        if live.is_none_or(|live| live < SettlePolicy::MIN_WINDOW) {
             Err(ConfigError::WindowTooShort)
         } else if self.deadline > Self::MAX_DEADLINE {
             Err(ConfigError::DeadlineTooLong)

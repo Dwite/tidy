@@ -84,14 +84,21 @@ impl SettlePolicy {
     /// longest journal always fits. 20 reads 60 s apart, and 42 calls of 30 s: 41 minutes, a
     /// bound for a phone that stalls on every call. With the defaults (6 reads 3 s apart, 15 s
     /// per call) one window holds the lock for 18 s when the phone answers, and 228 s at most.
+    ///
+    /// This is a device-time budget: recovery adds up [`Self::hold`], the waits and device
+    /// deadlines of each journal, before it reads that journal. Time the host spends elsewhere
+    /// (store I/O, a slow disk, a busy machine) is not in that sum, so recovery also checks the
+    /// time that really passed (a monotonic clock) against this bound before each journal.
     pub const MAX_HOLD: Duration = Duration::from_mins(41);
 
     /// The longest time one recovery window of this policy holds the write lock when each
     /// device call may take `deadline`: an identity check before and after, and for each read
-    /// the wait, the metrics and the icon state.
+    /// the wait, the metrics and the icon state. Saturates instead of overflowing.
     pub fn hold(&self, deadline: Duration) -> Duration {
         let n = u32::from(self.readbacks.get());
-        self.interval * n + deadline * (2 * n + 2)
+        self.interval
+            .saturating_mul(n)
+            .saturating_add(deadline.saturating_mul(2 * n + 2))
     }
 }
 
