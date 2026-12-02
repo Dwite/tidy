@@ -1,6 +1,6 @@
 //! The inspector: the change list, live, one readable line per change.
 
-use rune::{El, ScrollSpec, col, el, row, text};
+use rune::{Align, El, ScrollSpec, col, el, row, text};
 
 use super::controls::{Look, button, pill, rule};
 use super::glyphs::{self, glyph};
@@ -22,19 +22,7 @@ fn kind_glyph(kind: ChangeKind) -> &'static [&'static str] {
     }
 }
 
-fn kind_name(kind: ChangeKind) -> &'static str {
-    match kind {
-        ChangeKind::Move => "Moved",
-        ChangeKind::Reorder => "Reordered",
-        ChangeKind::Library => "App Library",
-        ChangeKind::Folder => "Folder",
-        ChangeKind::Page => "Pages",
-        ChangeKind::Pin => "Pinned",
-        ChangeKind::Other => "Edited",
-    }
-}
-
-/// A change as a row: the glyph of its kind, the sentence, and the kind in small type.
+/// A change as a row: the glyph of its kind, the sentence, and where it starts in small type.
 #[must_use]
 pub fn change_row(t: &Theme, tidy: &Tidy, i: usize, line: &ChangeLine) -> El {
     let badge = row()
@@ -45,6 +33,20 @@ pub fn change_row(t: &Theme, tidy: &Tidy, i: usize, line: &ChangeLine) -> El {
         .center()
         .child(glyph(kind_glyph(line.kind), 14.0, 1.6, t.accent_text));
     let _ = tidy;
+    let mut words = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        text(line.text.clone())
+            .font(ty::CALLOUT)
+            .color(t.text)
+            .wrap(),
+    );
+    if let Some(detail) = &line.detail {
+        words = words.child(
+            text(detail.clone())
+                .font(ty::CAPTION)
+                .color(t.text_tertiary)
+                .wrap(),
+        );
+    }
     row()
         .key(format!("change-{i}"))
         .role("listitem")
@@ -55,23 +57,7 @@ pub fn change_row(t: &Theme, tidy: &Tidy, i: usize, line: &ChangeLine) -> El {
         .gap(10.0)
         .items_start()
         .child(badge)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(line.text.clone())
-                        .font(ty::CALLOUT)
-                        .color(t.text)
-                        .wrap(),
-                )
-                .child(
-                    text(kind_name(line.kind))
-                        .font(ty::CAPTION)
-                        .color(t.text_tertiary),
-                ),
-        )
+        .child(words)
 }
 
 fn empty(t: &Theme) -> El {
@@ -90,12 +76,19 @@ fn empty(t: &Theme) -> El {
                 .center()
                 .child(glyph(glyphs::MOVE, 20.0, 1.5, t.text_tertiary)),
         )
-        .child(text("No changes yet").font(ty::HEADLINE).color(t.text))
+        .child(
+            text("No changes yet")
+                .font(ty::HEADLINE)
+                .color(t.text)
+                .align(Align::Center),
+        )
         .child(
             text("Drag an icon to a new place. Every move shows up here before anything reaches the phone.")
                 .font(ty::CALLOUT)
                 .color(t.text_secondary)
-                .wrap(),
+                .wrap()
+                .align(Align::Center)
+                .w_full(),
         )
 }
 
@@ -144,14 +137,6 @@ pub fn inspector(t: &Theme, tidy: &Tidy) -> El {
             Look::Plain,
             !lines.is_empty(),
             |app: &mut Tidy, _| app.revert_all(),
-        ))
-        .child(button(
-            t,
-            "review-inspector",
-            "Review…",
-            Look::Primary,
-            !lines.is_empty(),
-            |app: &mut Tidy, _| app.review(),
         ));
     col()
         .key("inspector")

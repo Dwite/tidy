@@ -145,7 +145,8 @@ fn rows() -> Vec<(&'static str, String, String)> {
         "ChangeLine",
         &ChangeLine {
             kind: ChangeKind::Move,
-            text: format!("Move \"{MARK}\" from page 1 to page 2"),
+            text: format!("Move \u{201c}{MARK}\u{201d} to position 1 on Page 2"),
+            detail: Some(format!("From {MARK} position 1 on Page 1")),
             item: Some(mark_id()),
         },
     );

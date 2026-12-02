@@ -20,7 +20,7 @@ pub struct IconArt {
     pub hue_end: f32,
     /// Lightness of the top tone, 0.70 to 0.82.
     pub light: f32,
-    /// One to two letters.
+    /// One or two capitals.
     pub initials: Arc<str>,
 }
 
@@ -42,8 +42,8 @@ fn fnv1a(text: &str) -> u64 {
     })
 }
 
-/// The letters an icon shows: the initials of the first two words, or the first two letters of
-/// one word.
+/// The letters an icon shows, always capitals: the initials of the first two words, or the first
+/// letter of one word.
 #[must_use]
 pub fn initials(label: &str) -> String {
     let words: Vec<&str> = label.split_whitespace().collect();
@@ -51,12 +51,8 @@ pub fn initials(label: &str) -> String {
     match words.as_slice() {
         [] => out.push('?'),
         [one] => {
-            let mut letters = one.chars().filter(|c| c.is_alphanumeric());
-            if let Some(first) = letters.next() {
+            if let Some(first) = one.chars().find(|c| c.is_alphanumeric()) {
                 out.extend(first.to_uppercase());
-            }
-            if let Some(second) = letters.next() {
-                out.extend(second.to_lowercase());
             }
         }
         [first, second, ..] => {
@@ -142,9 +138,9 @@ mod tests {
     fn initials_of_one_and_two_words() {
         assert_eq!(initials("Notes 2"), "N2");
         assert_eq!(initials("Weather Lab"), "WL");
-        assert_eq!(initials("Calls"), "Ca");
+        assert_eq!(initials("Calls"), "C");
         assert_eq!(initials("  "), "?");
-        assert_eq!(initials("ärger"), "Är");
+        assert_eq!(initials("ärger"), "Ä");
     }
 
     #[test]

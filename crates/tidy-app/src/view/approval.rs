@@ -4,7 +4,7 @@
 //! A person approves here, with a click. The sheet shows tidy's own words for each change
 //! (`Change::describe`), never text from anywhere else.
 
-use rune::{Color, El, LoopSpec, ScrollSpec, col, el, row, text};
+use rune::{Color, Curve, Easing, El, LoopSpec, ScrollSpec, Transition, col, el, row, text};
 
 use super::controls::{Look, button, rule};
 use super::glyphs::{self, glyph};
@@ -13,38 +13,40 @@ use crate::engine::Stage;
 use crate::sheet::{Finish, Job, Review, Sheet, Verdict, Work};
 use crate::state::Tidy;
 
-const WIDTH: f32 = 520.0;
+const WIDTH: f32 = 480.0;
+/// Side padding of every part of the sheet.
+const PAD: f32 = 20.0;
 
 fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> El {
     row()
         .w_full()
-        .px(22.0)
-        .pt(22.0)
-        .pb(16.0)
-        .gap(14.0)
+        .px(PAD)
+        .pt(18.0)
+        .pb(12.0)
+        .gap(12.0)
         .items_start()
         .child(
             row()
-                .size(40.0, 40.0)
-                .radius(20.0)
+                .size(32.0, 32.0)
+                .radius(16.0)
                 .fill(tint.alpha(0.16))
                 .center()
-                .child(glyph(icon, 20.0, 1.8, tint)),
+                .child(glyph(icon, 16.0, 1.8, tint)),
         )
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(4.0)
+                .gap(3.0)
                 .child(
                     text(title.to_owned())
-                        .font(ty::LARGE_TITLE)
+                        .font(ty::SHEET_TITLE)
                         .color(t.text)
                         .wrap(),
                 )
                 .child(
                     text(detail.to_owned())
-                        .font(ty::BODY)
+                        .font(ty::CALLOUT)
                         .color(t.text_secondary)
                         .wrap(),
                 ),
@@ -52,7 +54,7 @@ fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> E
 }
 
 fn footer(t: &Theme, buttons: Vec<El>) -> El {
-    let mut r = row().w_full().px(22.0).py(14.0).gap(10.0).justify_end();
+    let mut r = row().w_full().px(PAD).py(12.0).gap(8.0).justify_end();
     for b in buttons {
         r = r.child(b);
     }
@@ -87,7 +89,7 @@ fn findings(t: &Theme, r: &Review) -> Option<El> {
     let mut list = col()
         .key("review-findings")
         .w_full()
-        .px(22.0)
+        .px(PAD)
         .py(12.0)
         .gap(8.0);
     let rows = r
@@ -138,7 +140,7 @@ fn review(t: &Theme, tidy: &Tidy, r: &Review) -> El {
             glyphs::PHONE,
             t.accent,
             &title,
-            "tidy saves a backup of the Home Screen, sends the new layout, then reads the phone back to check it. If the phone shows something unexpected, tidy stops and asks. It never undoes anything on its own.",
+            "tidy backs up the Home Screen, sends the new layout, then reads the phone back to check it. If the phone shows something unexpected, tidy stops and asks. It never undoes anything by itself.",
         ))
         .child(rule(t, false))
         .child(change_list(t, tidy))
@@ -294,19 +296,25 @@ fn working(t: &Theme, tidy: &Tidy, w: Work) -> El {
             col()
                 .key("progress")
                 .w_full()
-                .px(22.0)
+                .px(PAD)
                 .py(14.0)
                 .child(steps.w_full()),
         )
 }
 
-/// A titled list of lines, each keyed `{key}-{i}` and labelled with its text.
+/// Lines a list shows before it counts the rest.
+const LIST_MAX: usize = 6;
+
+/// A titled list of lines, each keyed `{key}-{i}` and labelled with its text. Past
+/// [`LIST_MAX`] lines it counts the rest.
 fn line_list(t: &Theme, key: &str, title: &str, lines: &[String]) -> El {
-    let mut list = col()
-        .w_full()
-        .gap(4.0)
-        .child(text(title.to_owned()).font(ty::BODY_EMPHASIS).color(t.text));
-    for (i, line) in lines.iter().enumerate() {
+    let mut list = col().w_full().gap(4.0).child(
+        text(title.to_owned())
+            .font(ty::BODY_EMPHASIS)
+            .color(t.text)
+            .wrap(),
+    );
+    for (i, line) in lines.iter().enumerate().take(LIST_MAX) {
         list = list.child(
             row()
                 .key(format!("{key}-{i}"))
@@ -330,6 +338,17 @@ fn line_list(t: &Theme, key: &str, title: &str, lines: &[String]) -> El {
                 ),
         );
     }
+    if lines.len() > LIST_MAX {
+        let more = lines.len() - LIST_MAX;
+        list = list.child(
+            text(format!(
+                "{more} more change{} in the same places.",
+                if more == 1 { "" } else { "s" }
+            ))
+            .font(ty::CAPTION)
+            .color(t.text_tertiary),
+        );
+    }
     list
 }
 
@@ -345,7 +364,7 @@ fn verdict_style(t: &Theme, v: Verdict) -> (&'static [&'static str], Color) {
 
 fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     let (icon, tint) = verdict_style(t, f.verdict);
-    let mut body = col().key("outcome").w_full().px(22.0).py(12.0).gap(8.0);
+    let mut body = col().key("outcome").w_full().px(PAD).py(12.0).gap(8.0);
     if f.verdict == Verdict::NeedsAttention {
         body = body.child(if f.differences.is_empty() {
             text("The phone differs from both layouts.")
@@ -467,33 +486,48 @@ fn outcome_buttons(t: &Theme, tidy: &Tidy, f: &Finish) -> Vec<El> {
     buttons
 }
 
-/// The sheet over a scrim, or nothing.
+/// The sheet over a scrim, or nothing. It hangs from the toolbar as a macOS sheet does. Each
+/// state of the sheet is its own keyed body: the old one fades out, the card takes the new size,
+/// then the new one fades in, so two bodies never overlap.
 #[must_use]
 pub fn approval(t: &Theme, tidy: &Tidy) -> Option<El> {
-    let content = match tidy.sheet() {
+    let (key, content) = match tidy.sheet() {
         Sheet::Closed => return None,
-        Sheet::Review(r) => review(t, tidy, r),
-        Sheet::Working(w) => working(t, tidy, *w),
-        Sheet::Done(f) => done(t, tidy, f),
+        Sheet::Review(r) => ("sheet-review", review(t, tidy, r)),
+        Sheet::Working(w) => ("sheet-working", working(t, tidy, *w)),
+        Sheet::Done(f) => ("sheet-done", done(t, tidy, f)),
+    };
+    let body = content
+        .key(key)
+        .transition(Transition::opacity())
+        .transition_motion(
+            Curve::tween(0.14, Easing::EASE_OUT),
+            Curve::tween(0.1, Easing::EASE_IN),
+        );
+    // A body that replaces another waits for it to leave.
+    let body = if tidy.sheet_fresh() {
+        body
+    } else {
+        body.enter_delay(0.12)
     };
     let card = col()
         .key("sheet")
         .role("dialog")
         .label("Apply changes")
         .w(WIDTH)
-        .radius(18.0)
+        .corners([0.0, 0.0, 12.0, 12.0])
         .continuous_corners()
-        .clip_rounded(18.0)
         .fill(t.card)
         .border(1.0, t.separator)
-        .shadow(22.0, 60.0, t.shadow)
-        .child(content);
+        .shadow(16.0, 40.0, t.shadow)
+        .child(body);
     Some(
         col()
             .key("sheet-scrim")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(t.scrim)
-            .center()
+            .items_center()
+            .pt(super::toolbar::HEIGHT + 1.0)
             .modal(false, |app: &mut Tidy| app.close_sheet())
             .child(card),
     )

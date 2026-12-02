@@ -28,23 +28,17 @@ fn tone(art: &IconArt, dark: bool) -> (Color, Color) {
 fn art_el(t: &Theme, art: &IconArt, size: f32, faded: bool) -> El {
     let (top, bottom) = tone(art, t.dark);
     let radius = size * 0.2237;
-    let glow = el()
-        .absolute(-size * 0.25, -size * 0.35)
-        .size(size * 1.1, size * 1.1)
-        .radius(size * 0.55)
-        .fill(oklcha(1.0, 0.0, 0.0, 0.16));
     let mark = text(art.initials.to_string())
-        .font(TextStyle::new(size * 0.35, 680.0))
-        .color(oklcha(1.0, 0.0, 0.0, 0.94));
+        .font(TextStyle::new(size * 0.3, 560.0))
+        .color(oklcha(1.0, 0.0, 0.0, 0.88));
     let base = el()
         .size(size, size)
         .radius(radius)
         .continuous_corners()
         .clip_rounded(radius)
         .gradient(top, bottom)
-        .border(0.75, oklcha(1.0, 0.0, 0.0, 0.28))
+        .border(0.5, oklcha(1.0, 0.0, 0.0, 0.18))
         .center()
-        .child(glow)
         .child(mark);
     if faded { base.opacity(0.55) } else { base }
 }
@@ -254,24 +248,6 @@ fn dock_el(t: &Theme) -> El {
         .border(0.75, t.glass_edge)
 }
 
-fn screen_dots(t: &Theme, count: usize, current: usize) -> El {
-    let mut dots = row()
-        .absolute(0.0, geo::DOTS_Y)
-        .w(geo::SCREEN_W)
-        .h(8.0)
-        .center()
-        .gap(7.0 * geo::S);
-    for i in 0..count {
-        let fill = if i == current {
-            t.label
-        } else {
-            t.label.alpha(0.4)
-        };
-        dots = dots.child(el().size(7.0 * geo::S, 7.0 * geo::S).radius(4.0).fill(fill));
-    }
-    dots
-}
-
 fn panel_els(t: &Theme, p: &Panel) -> (El, El) {
     let scrim = el()
         .key("folder-scrim")
@@ -322,7 +298,6 @@ fn screen(t: &Theme, tidy: &Tidy, w: &World) -> El {
     )
     .child(status_bar(t))
     .child(island(t))
-    .child(screen_dots(t, w.pages, w.page))
     .child(dock_el(t));
     if let Some(g) = w.ghost {
         s = s.child(
@@ -352,7 +327,7 @@ fn screen(t: &Theme, tidy: &Tidy, w: &World) -> El {
     s
 }
 
-/// One switcher dot, with the generous hit area a drag aims at.
+/// One page dot inside the screen, with the hit area a drag aims at.
 fn switch_dot(t: &Theme, tidy: &Tidy, w: &World, i: usize) -> El {
     let [cx, cy] = geo::dot_center(i, w.dots);
     let is_new = i >= w.pages;
@@ -366,15 +341,16 @@ fn switch_dot(t: &Theme, tidy: &Tidy, w: &World, i: usize) -> El {
     let mark = if is_new {
         glyph(
             glyphs::PLUS,
-            10.0,
+            8.0,
             1.6,
-            if aimed { t.accent } else { t.text_secondary },
+            t.label.alpha(if aimed { 1.0 } else { 0.5 }),
         )
+        .scale(if aimed { 1.4 } else { 1.0 })
     } else {
         el().size(geo::DOT, geo::DOT)
             .radius(geo::DOT / 2.0)
-            .fill(if current { t.text } else { t.text_tertiary })
-            .scale(if aimed { 1.5 } else { 1.0 })
+            .fill(t.label.alpha(if current || aimed { 1.0 } else { 0.4 }))
+            .scale(if aimed { 1.6 } else { 1.0 })
     };
     let _ = tidy;
     let dot = row()
@@ -382,10 +358,10 @@ fn switch_dot(t: &Theme, tidy: &Tidy, w: &World, i: usize) -> El {
         .role("button")
         .label(label)
         .absolute(
-            cx + geo::BEZEL - geo::DOT_HIT / 2.0,
-            cy + geo::BEZEL - geo::DOT_HIT / 2.0,
+            cx + geo::BEZEL - geo::DOT_HIT[0] / 2.0,
+            cy + geo::BEZEL - geo::DOT_HIT[1] / 2.0,
         )
-        .size(geo::DOT_HIT, geo::DOT_HIT)
+        .size(geo::DOT_HIT[0], geo::DOT_HIT[1])
         .center()
         .child(mark);
     if is_new {
@@ -395,7 +371,7 @@ fn switch_dot(t: &Theme, tidy: &Tidy, w: &World, i: usize) -> El {
     }
 }
 
-/// The phone with its page switcher and the notice under it.
+/// The phone with its page dots and the notice under it.
 #[must_use]
 pub fn stage(t: &Theme, tidy: &Tidy) -> El {
     let w = world(tidy);
@@ -412,14 +388,14 @@ pub fn stage(t: &Theme, tidy: &Tidy) -> El {
     let mut switcher = el()
         .key("switcher")
         .absolute(0.0, 0.0)
-        .size(geo::PHONE_W, geo::PHONE_H + geo::SWITCH_GAP + geo::SWITCH_H);
+        .size(geo::PHONE_W, geo::PHONE_H);
     for i in 0..w.dots {
         switcher = switcher.child(switch_dot(t, tidy, &w, i));
     }
     let notice = tidy.notice().map(|text_| {
         row()
             .key("notice")
-            .absolute(0.0, geo::PHONE_H + geo::SWITCH_GAP + geo::SWITCH_H + 10.0)
+            .absolute(0.0, geo::PHONE_H + 14.0)
             .w(geo::PHONE_W)
             .center()
             .child(
@@ -442,10 +418,7 @@ pub fn stage(t: &Theme, tidy: &Tidy) -> El {
     });
     let mut stage = el()
         .key("stage")
-        .size(
-            geo::PHONE_W,
-            geo::PHONE_H + geo::SWITCH_GAP + geo::SWITCH_H + 46.0,
-        )
+        .size(geo::PHONE_W, geo::PHONE_H + 50.0)
         .child(frame)
         .child(switcher);
     if let Some(n) = notice {

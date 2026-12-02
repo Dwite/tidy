@@ -95,8 +95,6 @@ pub struct Tidy {
     base: Layout,
     draft: Layout,
     lines: Vec<ChangeLine>,
-    can_undo: bool,
-    can_redo: bool,
     art: IconCache,
     page: usize,
     open_folder: Option<FolderKey>,
@@ -104,6 +102,8 @@ pub struct Tidy {
     /// Travel of the held icon, drawn by the frame without running the view (O§12).
     offset: Live<[f32; 2]>,
     sheet: Sheet,
+    /// The sheet opened on its present body: no other body showed before it.
+    sheet_fresh: bool,
     attention: Option<Attention>,
     /// A write may have landed unseen, or an earlier one is open: no review until Check Phone.
     unchecked: bool,
@@ -116,6 +116,8 @@ pub struct Tidy {
     clock: f64,
     /// Times a drag ran the aim and its preview.
     aims: u64,
+    /// The window is the key window: the sidebar draws its selection in the accent.
+    window_active: bool,
 }
 
 impl Default for Tidy {
@@ -146,14 +148,13 @@ impl Tidy {
             base: empty_layout(),
             draft: empty_layout(),
             lines: Vec::new(),
-            can_undo: false,
-            can_redo: false,
             art: IconCache::default(),
             page: 0,
             open_folder: None,
             carry: None,
             offset: Live::new([0.0, 0.0]),
             sheet: Sheet::Closed,
+            sheet_fresh: false,
             attention: None,
             unchecked: false,
             applying: None,
@@ -162,6 +163,7 @@ impl Tidy {
             load_error: None,
             clock: 0.0,
             aims: 0,
+            window_active: true,
         };
         match loaded {
             Ok(loaded) => {
@@ -218,12 +220,12 @@ impl Tidy {
 
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        self.can_undo && self.session.is_some()
+        self.session.as_ref().is_some_and(Session::can_undo)
     }
 
     #[must_use]
     pub fn can_redo(&self) -> bool {
-        self.can_redo && self.session.is_some()
+        self.session.as_ref().is_some_and(Session::can_redo)
     }
 
     #[must_use]
@@ -249,6 +251,27 @@ impl Tidy {
     #[must_use]
     pub fn sheet(&self) -> &Sheet {
         &self.sheet
+    }
+
+    /// Whether the sheet opened on what it shows now, rather than moving to it from another
+    /// state: a body that replaces another waits for the old one to fade out.
+    #[must_use]
+    pub fn sheet_fresh(&self) -> bool {
+        self.sheet_fresh
+    }
+
+    fn show(&mut self, sheet: Sheet) {
+        self.sheet_fresh = matches!(self.sheet, Sheet::Closed);
+        self.sheet = sheet;
+    }
+
+    #[must_use]
+    pub fn window_active(&self) -> bool {
+        self.window_active
+    }
+
+    pub fn set_window_active(&mut self, active: bool) {
+        self.window_active = active;
     }
 
     /// Whether tidy must read the phone (Check Phone) before the next review.
@@ -338,8 +361,6 @@ impl Tidy {
         let Some(session) = &self.session else { return };
         self.draft = session.layout().clone();
         self.base = session.base().clone();
-        self.can_undo = session.can_undo();
-        self.can_redo = session.can_redo();
         self.lines = changes::lines(&self.base, &self.draft, &self.names);
         let art = &mut self.art;
         each_item(&self.draft, &self.names, |id, label| {
@@ -578,7 +599,8 @@ impl Tidy {
             return;
         }
         let Some(session) = &self.session else { return };
-        self.sheet = Sheet::Review(self.check(session));
+        let review = self.check(session);
+        self.show(Sheet::Review(review));
     }
 
     /// Validate the draft as the engine will before the send (O§4), with the inventory of the
@@ -630,7 +652,8 @@ impl Tidy {
             return;
         }
         if let Some(a) = &self.attention {
-            self.sheet = Sheet::Done(a.finish.clone());
+            let finish = a.finish.clone();
+            self.show(Sheet::Done(finish));
         }
     }
 
@@ -645,10 +668,10 @@ impl Tidy {
         let approved = session.layout().clone();
         self.applying = Some((session.base().clone(), approved.clone()));
         self.engine.apply(ApplyJob { session, approved });
-        self.sheet = Sheet::Working(Work {
+        self.show(Sheet::Working(Work {
             job: Job::Apply,
             stage: Stage::Checking,
-        });
+        }));
     }
 
     /// Check Phone: close a write left open by reading the phone, then read it again. It never
@@ -661,10 +684,10 @@ impl Tidy {
             return;
         };
         self.engine.check(session);
-        self.sheet = Sheet::Working(Work {
+        self.show(Sheet::Working(Work {
             job: Job::Check,
             stage: Stage::Checking,
-        });
+        }));
     }
 
     /// The Restore button. It only runs from the ended sheet that shows the offer, so tidy never
@@ -677,10 +700,10 @@ impl Tidy {
             return;
         };
         self.engine.restore(RestoreJob { offer });
-        self.sheet = Sheet::Working(Work {
+        self.show(Sheet::Working(Work {
             job: Job::Restore,
             stage: Stage::Checking,
-        });
+        }));
     }
 
     // ---- poll ------------------------------------------------------------------------------
@@ -766,7 +789,7 @@ impl Tidy {
                     finish.lost = changes::lost(&base, &approved, &self.names, report.conflicts());
                 }
                 self.offered(report.take_restore_offer(), &finish);
-                self.sheet = Sheet::Done(finish);
+                self.show(Sheet::Done(finish));
                 self.sync();
                 true
             }
@@ -797,7 +820,7 @@ impl Tidy {
                         .push("tidy could not read the phone again after the restore.".to_owned());
                 }
                 if let Some(f) = finish {
-                    self.sheet = Sheet::Done(f);
+                    self.show(Sheet::Done(f));
                 }
                 true
             }
@@ -837,7 +860,7 @@ impl Tidy {
         }
         self.unchecked = open || loaded.is_err();
         self.offered(offer, &finish);
-        self.sheet = Sheet::Done(finish);
+        self.show(Sheet::Done(finish));
         self.sync();
     }
 

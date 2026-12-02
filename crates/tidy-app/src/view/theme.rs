@@ -19,6 +19,8 @@ pub struct Theme {
     pub accent: Color,
     pub accent_text: Color,
     pub accent_soft: Color,
+    /// A selected sidebar row while the window is in the background.
+    pub selection_inactive: Color,
     pub control: Color,
     pub control_border: Color,
     pub hover: Color,
@@ -45,17 +47,18 @@ impl Theme {
             Self {
                 dark,
                 window: oklch(0.2, 0.004, 270.0),
-                canvas: oklch(0.215, 0.005, 270.0),
+                canvas: oklch(0.185, 0.004, 270.0),
                 canvas_glow: oklcha(0.4, 0.05, 265.0, 0.28),
-                sidebar: oklcha(0.255, 0.006, 270.0, 0.78),
-                inspector: oklch(0.245, 0.005, 270.0),
-                separator: oklcha(1.0, 0.0, 0.0, 0.1),
+                sidebar: oklcha(0.275, 0.006, 270.0, 0.82),
+                inspector: oklch(0.235, 0.005, 270.0),
+                separator: oklcha(0.0, 0.0, 0.0, 0.55),
                 text: oklch(0.96, 0.002, 270.0),
                 text_secondary: oklcha(0.96, 0.002, 270.0, 0.62),
                 text_tertiary: oklcha(0.96, 0.002, 270.0, 0.38),
                 accent: oklch(0.64, 0.19, 256.0),
                 accent_text: oklch(0.75, 0.15, 250.0),
                 accent_soft: oklcha(0.64, 0.19, 256.0, 0.22),
+                selection_inactive: oklcha(1.0, 0.0, 0.0, 0.12),
                 control: oklcha(1.0, 0.0, 0.0, 0.1),
                 control_border: oklcha(1.0, 0.0, 0.0, 0.12),
                 hover: oklcha(1.0, 0.0, 0.0, 0.07),
@@ -92,6 +95,7 @@ impl Theme {
                 accent: oklch(0.6, 0.2, 257.0),
                 accent_text: oklch(0.55, 0.2, 257.0),
                 accent_soft: oklcha(0.6, 0.2, 257.0, 0.13),
+                selection_inactive: oklcha(0.0, 0.0, 0.0, 0.1),
                 control: oklch(1.0, 0.0, 0.0),
                 control_border: oklcha(0.0, 0.0, 0.0, 0.12),
                 hover: oklcha(0.0, 0.0, 0.0, 0.055),
@@ -121,7 +125,8 @@ impl Theme {
 pub mod ty {
     use super::TextStyle;
 
-    pub const LARGE_TITLE: TextStyle = TextStyle::new(22.0, 700.0);
+    /// A sheet's title.
+    pub const SHEET_TITLE: TextStyle = TextStyle::new(15.0, 700.0);
     pub const TITLE: TextStyle = TextStyle::new(15.0, 650.0);
     pub const HEADLINE: TextStyle = TextStyle::new(13.0, 650.0);
     pub const BODY: TextStyle = TextStyle::new(13.0, 450.0);

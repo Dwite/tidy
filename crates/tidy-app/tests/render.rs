@@ -89,33 +89,38 @@ fn the_screens_render() {
     cam.shoot(&mut drag, "mid-drag-light");
     drag.drop_at(to);
 
-    let mut changes = Ui::scaled(DemoPhone::new(), false, SCALE);
-    changes.edit(tidy_app::scenes::edited);
-    changes.settle();
-    cam.shoot(&mut changes, "change-list-light");
-    changes.click("review");
-    changes.settle();
-    cam.shoot(&mut changes, "approval-sheet-light");
-    changes.click("apply");
-    changes.frames(4);
-    cam.shoot(&mut changes, "applying-light");
-    changes.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
-    changes.settle();
-    cam.shoot(&mut changes, "apply-result-light");
+    for (dark, theme) in [(false, "light"), (true, "dark")] {
+        let mut changes = Ui::scaled(DemoPhone::new(), dark, SCALE);
+        changes.edit(tidy_app::scenes::edited);
+        changes.settle();
+        cam.shoot(&mut changes, &format!("change-list-{theme}"));
+        changes.click("review");
+        changes.settle();
+        cam.shoot(&mut changes, &format!("approval-sheet-{theme}"));
+        changes.click("apply");
+        changes.frames(30);
+        cam.shoot(&mut changes, &format!("applying-{theme}"));
+        changes.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+        changes.settle();
+        cam.shoot(&mut changes, &format!("apply-result-{theme}"));
 
-    let mut hurt = Ui::scaled(DemoPhone::new(), true, SCALE);
-    hurt.edit(tidy_app::scenes::edited);
-    hurt.phone.interfere_after_send(|dev| {
-        if let Some(page) = dev.state_mut().pages.get_mut(0) {
-            page.slots.reverse();
-            for (i, slot) in page.slots.iter_mut().enumerate() {
-                slot.cell = u8::try_from(i).unwrap_or(0);
+        let mut hurt = Ui::scaled(DemoPhone::new(), dark, SCALE);
+        hurt.edit(tidy_app::scenes::edited);
+        hurt.phone.interfere_after_send(|dev| {
+            if let Some(page) = dev.state_mut().pages.get_mut(0) {
+                page.slots.reverse();
+                for (i, slot) in page.slots.iter_mut().enumerate() {
+                    slot.cell = u8::try_from(i).unwrap_or(0);
+                }
             }
-        }
-    });
-    hurt.click("review");
-    hurt.click("apply");
-    hurt.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
-    hurt.settle();
-    cam.shoot(&mut hurt, "recovery-required-dark");
+        });
+        hurt.click("review");
+        hurt.click("apply");
+        hurt.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+        hurt.settle();
+        cam.shoot(&mut hurt, &format!("recovery-required-{theme}"));
+        hurt.click("keep-current");
+        hurt.settle();
+        cam.shoot(&mut hurt, &format!("restore-offer-kept-{theme}"));
+    }
 }

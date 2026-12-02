@@ -55,13 +55,12 @@ pub const fn p_dock_slop() -> f32 {
 /// The page dots above the dock.
 pub const DOTS_Y: f32 = DOCK_Y - p(26.0);
 
-/// The page switcher under the phone, in screen points (it sits below the screen's bottom).
-pub const SWITCH_H: f32 = 34.0;
-pub const SWITCH_GAP: f32 = 14.0;
-pub const DOT: f32 = 8.0;
-pub const DOT_GAP: f32 = 10.0;
-/// A hit area around each switcher dot.
-pub const DOT_HIT: f32 = 26.0;
+/// The page dots: one row inside the screen above the dock, the "+" dot last. They are the
+/// page switcher too: a click turns the page, a drop lands on that page.
+pub const DOT: f32 = 6.0;
+pub const DOT_GAP: f32 = 7.0;
+/// The hit area of a dot: as wide as its step, so neighbours never overlap, and taller than it.
+pub const DOT_HIT: [f32; 2] = [DOT + DOT_GAP, 22.0];
 
 /// An open folder: a rounded panel over the page, three icons across.
 pub const PANEL_W: f32 = 3.0 * PITCH_X + p(30.0);
@@ -206,7 +205,7 @@ pub fn dock_slot_at(x: f32, slots: u8) -> usize {
     }
 }
 
-/// The centre of switcher dot `index` of `count` (the "+" dot included), in screen points.
+/// The centre of page dot `index` of `count` (the "+" dot included), in screen points.
 #[must_use]
 pub fn dot_center(index: usize, count: usize) -> [f32; 2] {
     #[expect(clippy::cast_precision_loss, reason = "at most 16 dots")]
@@ -214,17 +213,18 @@ pub fn dot_center(index: usize, count: usize) -> [f32; 2] {
     let width = n * DOT + (n - 1.0).max(0.0) * DOT_GAP;
     [
         (SCREEN_W - width) / 2.0 + DOT / 2.0 + i * (DOT + DOT_GAP),
-        SCREEN_H + BEZEL + SWITCH_GAP + SWITCH_H / 2.0,
+        DOTS_Y + DOT / 2.0,
     ]
 }
 
-/// The switcher dot under a point, of `count` dots. Dots are hit generously: a drag aims at them
+/// The page dot under a point, of `count` dots. Dots are hit generously: a drag aims at them
 /// from far away.
 #[must_use]
 pub fn dot_at(point: [f32; 2], count: usize) -> Option<usize> {
     (0..count).find(|&i| {
         let [cx, cy] = dot_center(i, count);
-        Rect::new(cx - DOT_HIT / 2.0, cy - DOT_HIT / 2.0, DOT_HIT, DOT_HIT).contains(point)
+        let [w, h] = DOT_HIT;
+        Rect::new(cx - w / 2.0, cy - h / 2.0, w, h).contains(point)
     })
 }
 

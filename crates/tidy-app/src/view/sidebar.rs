@@ -9,7 +9,43 @@ use crate::state::Tidy;
 
 pub const WIDTH: f32 = 232.0;
 
-fn row_el(t: &Theme, key: String, label: String, selected: bool) -> El {
+/// How a sidebar row is selected: as macOS draws it, accent with white text in the key window,
+/// grey when the window is in the background.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    No,
+    Active,
+    Inactive,
+}
+
+impl Pick {
+    fn of(selected: bool, tidy: &Tidy) -> Self {
+        match (selected, tidy.window_active()) {
+            (false, _) => Pick::No,
+            (true, true) => Pick::Active,
+            (true, false) => Pick::Inactive,
+        }
+    }
+
+    fn fill(self, t: &Theme) -> rune::Color {
+        match self {
+            Pick::No => rune::Color::TRANSPARENT,
+            Pick::Active => t.accent,
+            Pick::Inactive => t.selection_inactive,
+        }
+    }
+
+    /// The colour of the row's text and glyph.
+    fn ink(self, normal: rune::Color) -> rune::Color {
+        match self {
+            Pick::Active => rune::Color::WHITE,
+            _ => normal,
+        }
+    }
+}
+
+fn row_el(t: &Theme, key: String, label: String, pick: Pick) -> El {
+    let fill = pick.fill(t);
     row()
         .key(key)
         .role("button")
@@ -21,13 +57,9 @@ fn row_el(t: &Theme, key: String, label: String, selected: bool) -> El {
         .continuous_corners()
         .items_center()
         .gap(8.0)
-        .fill(if selected {
-            t.accent_soft
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .hover_fill(if selected { t.accent_soft } else { t.hover })
-        .press_fill(t.pressed)
+        .fill(fill)
+        .hover_fill(if pick == Pick::No { t.hover } else { fill })
+        .press_fill(if pick == Pick::No { t.pressed } else { fill })
 }
 
 fn device_row(t: &Theme, tidy: &Tidy) -> El {
@@ -55,7 +87,7 @@ fn device_row(t: &Theme, tidy: &Tidy) -> El {
         t,
         "device-demo".to_owned(),
         tidy.device_name().to_owned(),
-        true,
+        Pick::No,
     )
     .h(44.0)
     .child(badge)
@@ -65,43 +97,30 @@ fn device_row(t: &Theme, tidy: &Tidy) -> El {
 
 fn page_row(t: &Theme, tidy: &Tidy, i: usize) -> El {
     let page = &tidy.draft().pages()[i];
-    let selected = i == tidy.page();
+    let pick = Pick::of(i == tidy.page(), tidy);
     let items = page.tiles().len();
     let changed = tidy.page_changed(page.key());
-    let mut r = row_el(
-        t,
-        format!("page-row-{i}"),
-        format!("Page {}", i + 1),
-        selected,
-    )
-    .child(glyph(
-        glyphs::PAGE,
-        15.0,
-        1.5,
-        if selected {
-            t.accent_text
-        } else {
-            t.text_secondary
-        },
-    ))
-    .child(
-        text(format!("Page {}", i + 1))
-            .font(ty::BODY)
-            .color(if selected { t.accent_text } else { t.text })
-            .grow(1.0),
-    );
+    let mut r = row_el(t, format!("page-row-{i}"), format!("Page {}", i + 1), pick)
+        .child(glyph(glyphs::PAGE, 15.0, 1.5, pick.ink(t.text_secondary)))
+        .child(
+            text(format!("Page {}", i + 1))
+                .font(ty::BODY)
+                .color(pick.ink(t.text))
+                .grow(1.0),
+        );
     if changed {
         r = r.child(
             el().key(format!("page-changed-{i}"))
                 .size(7.0, 7.0)
                 .radius(3.5)
-                .fill(t.accent),
+                .fill(pick.ink(t.accent)),
         );
     }
     r.child(
-        text(items.to_string())
-            .font(ty::CAPTION)
-            .color(t.text_tertiary),
+        text(items.to_string()).font(ty::CAPTION).color(
+            pick.ink(t.text_tertiary)
+                .alpha(if pick == Pick::Active { 0.8 } else { 1.0 }),
+        ),
     )
     .on_press(move |app: &mut Tidy| app.set_page(i))
 }

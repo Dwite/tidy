@@ -27,6 +27,14 @@ pub fn button<S: 'static>(
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
     let (fill, ink, edge, hover, press) = match look {
+        // A disabled button of either look is a plain one with grey text: no accent fill.
+        _ if !enabled => (
+            t.control,
+            t.text_tertiary,
+            t.control_border,
+            t.control,
+            t.control,
+        ),
         Look::Primary => (
             t.accent,
             Color::WHITE,
@@ -48,7 +56,7 @@ pub fn button<S: 'static>(
         .border(1.0, edge)
         .center()
         .child(text(label.to_owned()).font(ty::BODY_EMPHASIS).color(ink));
-    if look != Look::Primary {
+    if look != Look::Primary || !enabled {
         b = b.shadow(0.5, 1.5, t.shadow.alpha(if t.dark { 0.0 } else { 0.1 }));
     }
     if enabled {
@@ -57,7 +65,7 @@ pub fn button<S: 'static>(
             .press_fill(press)
             .on_press_tx(on_press)
     } else {
-        b.opacity(0.42).disabled(true)
+        b.disabled(true)
     }
 }
 

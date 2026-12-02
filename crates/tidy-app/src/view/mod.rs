@@ -66,6 +66,7 @@ pub fn view(tidy: &Tidy, cx: &mut Cx<Tidy>) -> El {
         .w_full()
         .h_full()
         .fill(t.window)
+        .on_window_focus(|app: &mut Tidy, focused, _tx: &mut Tx| app.set_window_active(focused))
         .child(sidebar::sidebar(&t, tidy))
         .child(sidebar::divider(&t))
         .child(main);

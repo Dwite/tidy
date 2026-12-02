@@ -1,7 +1,8 @@
 //! The change list: the diff from the phone's layout to the draft, one readable line each.
 //!
-//! The words come from `tidy-core` (`Change::describe`). This module adds what the list needs to
-//! draw: a kind for the glyph, and the item a line is about.
+//! The words come from `tidy-core` (`Change::headline` and `Change::origin`, the app's form of
+//! `Change::describe`). This module adds what the list needs to draw: a kind for the glyph, and
+//! the item a line is about.
 
 use tidy_core::{Change, Conflict, ItemId, Layout, Names, diff};
 
@@ -26,8 +27,10 @@ pub enum ChangeKind {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChangeLine {
     pub kind: ChangeKind,
-    /// The sentence, with names quoted by `describe`.
+    /// The sentence, with names quoted by `headline`.
     pub text: String,
+    /// Where the change starts, for the caption: `From position 7 on Page 1`.
+    pub detail: Option<String>,
     /// The item the change is about, when there is one.
     pub item: Option<ItemId>,
 }
@@ -62,6 +65,10 @@ impl std::fmt::Debug for ChangeLine {
         f.debug_struct("ChangeLine")
             .field("kind", &self.kind)
             .field("text", &format_args!("<{} bytes>", self.text.len()))
+            .field(
+                "detail",
+                &format_args!("<{} bytes>", self.detail.as_ref().map_or(0, String::len)),
+            )
             .field("item", &self.item)
             .finish()
     }
@@ -79,22 +86,14 @@ pub fn names(base: &Layout, draft: &Layout, names: &AppNames) -> Names {
     n
 }
 
-/// Edits a reread could not keep, one line each, without the `Not applied: ` lead.
+/// Edits a reread could not keep, one line each, in the words of the change list.
 #[must_use]
 pub fn lost(base: &Layout, draft: &Layout, app_names: &AppNames, lost: &[Conflict]) -> Vec<String> {
     if lost.is_empty() {
         return Vec::new();
     }
     let n = names(base, draft, app_names);
-    lost.iter()
-        .map(|c| {
-            let line = c.describe(&n);
-            match line.strip_prefix("Not applied: ") {
-                Some(rest) => rest.to_owned(),
-                None => line,
-            }
-        })
-        .collect()
+    lost.iter().map(|c| c.headline(&n)).collect()
 }
 
 /// The lines for `base` to `draft`, in the order `diff` gives.
@@ -110,7 +109,8 @@ pub fn lines(base: &Layout, draft: &Layout, app_names: &AppNames) -> Vec<ChangeL
             let (kind, item) = kind_of(c);
             ChangeLine {
                 kind,
-                text: c.describe(&n),
+                text: c.headline(&n),
+                detail: c.origin(&n),
                 item,
             }
         })

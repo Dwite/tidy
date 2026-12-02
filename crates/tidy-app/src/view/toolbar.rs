@@ -2,7 +2,7 @@
 
 use rune::{El, col, el, row, text};
 
-use super::controls::{Look, button, icon_button, pill};
+use super::controls::{Look, button, icon_button};
 use super::glyphs;
 use super::theme::{Theme, ty};
 use crate::state::Tidy;
@@ -76,9 +76,6 @@ pub fn toolbar(t: &Theme, tidy: &Tidy) -> El {
             )
             .mr(6.0),
         );
-    }
-    if count > 0 {
-        right = right.child(pill(&count.to_string(), t.accent_text, t.accent_soft));
     }
     right = right.child(button(
         t,

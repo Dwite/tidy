@@ -79,7 +79,8 @@ fn dragging_an_icon_moves_it_and_the_change_list_says_so() {
     let texts = ui.change_texts();
     assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(
-        texts[0].contains("Notes 2") && texts[0].starts_with("Reorder"),
+        texts[0].starts_with("Move \u{201c}Notes 2\u{201d} to position ")
+            && texts[0].ends_with(" on Page 1"),
         "{texts:?}"
     );
     assert!(ui.has("changes-count"));
@@ -101,11 +102,15 @@ fn dropping_on_a_page_dot_moves_an_icon_to_that_page() {
     ui.drop_at(dot);
     let texts = ui.change_texts();
     assert_eq!(texts.len(), 1, "{texts:?}");
-    assert!(
-        texts[0].starts_with("Move \"Notes 2\" from page 1"),
-        "{texts:?}"
+    assert_eq!(
+        texts[0], "Move \u{201c}Notes 2\u{201d} to position 19 on Page 3",
+        "a human place, in curly quotes"
     );
-    assert!(texts[0].contains("to page 3"), "{texts:?}");
+    assert_eq!(
+        ui.rt.state.lines()[0].detail.as_deref(),
+        Some("From position 1 on Page 1"),
+        "the caption says where it came from, not the verb again"
+    );
     let third = page_order(ui.rt.state.draft(), 2);
     assert_eq!(third.len(), 19);
 }
