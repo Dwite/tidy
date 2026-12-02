@@ -29,13 +29,20 @@
 //! - A phone that cannot be read after the send, or another phone that answers after it, leaves
 //!   the journal open: no end line, so new writes to the first phone stay blocked until recovery
 //!   reads it.
+//! - The runner checks the look again right before the send, after the backup, the intent and
+//!   the pin book are durable: the phone gave no answer since the look, and the approved content
+//!   is still what goes out. If not, it answers [`Event::Withheld`]: nothing left the host, and
+//!   the apply ends with the reason.
 
 use std::num::NonZeroU8;
 use std::time::Duration;
 
 use crate::compare::{Tolerance, Unproven, Unverifiable};
+use crate::decode::DecodeError;
 use crate::device::DeviceError;
+use crate::inventory::InventoryError;
 use crate::journal::{Ended, WriteKind};
+use crate::layout::ReadOnly;
 use crate::payload::PayloadError;
 use crate::settle::{SettlePolicy, SettleWindow, judge};
 use crate::validate::Rejection;
@@ -199,7 +206,8 @@ pub enum Effect {
     Journal(Mark),
     /// Save the pin book. → [`Event::PinsSaved`]
     MarkPins(PinMark),
-    /// Send the payload once, on its own connection. → [`Event::Sent`]
+    /// Check the look again, then send the payload once, on its own connection.
+    /// → [`Event::Sent`], or [`Event::Withheld`] when the check fails
     Send,
     /// Wait, then reconnect and identify. → [`Event::Reopened`]
     Reopen {
@@ -224,6 +232,8 @@ pub enum Event {
     Journaled(Result<(), Storage>),
     PinsSaved(Result<(), Storage>),
     Sent(Sent),
+    /// The send did not go out: the check right before it failed. Nothing left the host.
+    Withheld(AbortReason),
     Reopened(Identity),
     ReadBack(Seen),
     Released,
@@ -254,6 +264,13 @@ pub enum AbortReason {
     Rejected(Rejection),
     Payload(PayloadError),
     Device(DeviceError),
+    /// The inventory did not decode (G7: no write without a complete inventory).
+    Inventory(InventoryError),
+    /// The icon state read before the write did not decode.
+    Unreadable(DecodeError),
+    /// The phone's read is view-only (G3): a shape or a top-level key tidy does not model. A
+    /// Restore does not write over it.
+    ViewOnly(ReadOnly),
     Storage(Storage),
     /// The send's connection never opened.
     NotSent,
@@ -415,6 +432,8 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
         }
         // G11: nothing left the host. Only a new approval, with its own look, sends again.
         (S::Sending(_), E::Sent(Sent::NotSent)) => close(Outcome::Aborted(AbortReason::NotSent)),
+        // The phone answered, or the content changed, while the write prepared: nothing went out.
+        (S::Sending(_), E::Withheld(r)) => close(Outcome::Aborted(r)),
         (S::Sending(p), E::Sent(send)) => (
             S::Reopening {
                 w: Write {

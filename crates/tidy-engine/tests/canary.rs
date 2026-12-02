@@ -1,5 +1,6 @@
-//! G17 for tidy-engine: no `Debug` or `Display` text of a store, a store error, a lock or an
-//! apply id shows the UDID, a store's root or an app id of a pin book.
+//! G17 for tidy-engine: no `Debug` or `Display` text of a store, a store error, a lock, an apply
+//! id, a runner's report, a Restore offer, a recovery or a send error shows the UDID, a store's
+//! root, an app id of a pin book or a folder name of the phone.
 //!
 //! The oracle is a substring search over every value the stores give, formatted with `{:?}`,
 //! `{:#?}` and, where there is one, `{}`. The table must hold exactly the entries [`COVERED`]
@@ -13,6 +14,7 @@
 //! The texts the stores keep (a journal, a pin book) must hold the real values: the last checks
 //! read them back.
 
+mod common;
 #[path = "../../tidy-core/tests/common/registry.rs"]
 mod registry;
 
@@ -20,11 +22,17 @@ use std::collections::BTreeSet;
 use std::fmt::{Debug, Display};
 use std::path::PathBuf;
 
+use common::{Bench, SimPhone, edit_move, session, widgets_alone};
 use tidy_core::{
     BackupId, Cell, ContentDigest, GridDigest, ItemId, Layout, Looks, PinBook, RawReply, Record,
     Session, Udid, WriteKind,
 };
-use tidy_engine::{ApplyId, FileStore, Journals, Locks, MemStore, PinLedger, StoreError};
+use tidy_core::{Backups, Detail, DeviceError, Outcome};
+use tidy_engine::{
+    ApplyId, FileStore, Journals, Locks, MemBackups, MemStore, PinLedger, RecoverError, SendError,
+    StoreError,
+};
+use tidy_sim::{Quirks, SimDevice};
 
 /// Every canary holds this.
 const MARK: &str = "qzk";
@@ -38,6 +46,17 @@ const APP: &str = "qzk.engine.app";
 /// Every entry of the table, by name. Each must be there, and nothing else.
 const COVERED: &[&str] = &[
     "BadApplyId",
+    "MemBackups",
+    "NoBackup",
+    "RecoverError LockBusy",
+    "RecoverError Store",
+    "Recovered",
+    "Report changed",
+    "Report restored",
+    "RestoreOffer",
+    "SendError NotSent",
+    "SendError Uncertain",
+    "Stopped",
     "FileStore",
     "MemStore",
     "StoreError BadKey",
@@ -52,10 +71,16 @@ const COVERED: &[&str] = &[
 ];
 
 /// Public types of tidy-engine that no row formats, and why none can print text of the phone.
-const SAFE: &[(&str, &str)] = &[(
-    "ApplyId",
-    "an id the app makes for one apply; parse takes only [a-z0-9-], and no read gives one",
-)];
+const SAFE: &[(&str, &str)] = &[
+    (
+        "ApplyId",
+        "an id the app makes for one apply; parse takes only [a-z0-9-], and no read gives one",
+    ),
+    ("ApplyRequest", "no Debug and no Display"),
+    ("Host", "no Debug and no Display"),
+    ("RestoreRequest", "no Debug and no Display"),
+    ("Stores", "no Debug and no Display"),
+];
 
 /// Variants of public enums with a field of a raw type (`registry::RAW`).
 const RAW_VARIANTS: &[(&str, &str)] = &[];
@@ -175,8 +200,89 @@ fn intent() -> Record {
     }
 }
 
-#[test]
-fn no_text_of_tidy_engine_shows_the_phone() {
+/// The folder name of the phone, and the one a person gives it while a write runs.
+const FOLDER: &str = "qzkFolderName";
+const RENAMED: &str = "qzkRenamedByHand";
+
+/// The Demo phone with the canary UDID and a canary folder name.
+fn canary_phone() -> SimPhone {
+    let mut state = widgets_alone(tidy_sim::fixture::demo());
+    UDID.clone_into(&mut state.udid);
+    rename_folder(&mut state.pages, FOLDER);
+    SimPhone::new(state, Quirks::ios27_2())
+}
+
+fn rename_folder(pages: &mut [tidy_sim::Page], name: &str) {
+    let folder = pages
+        .iter_mut()
+        .flat_map(|p| p.slots.iter_mut())
+        .find(|s| s.icon.is_folder())
+        .expect("the Demo has a folder");
+    folder.icon.raw.insert("displayName".into(), name.into());
+}
+
+/// The runner on the canary phone: a write a person's rename turns into `RecoveryRequired`, the
+/// Restore they approve, a crash and its recovery, and the errors on the way.
+async fn runner_values(shown: &mut Shown) {
+    let p = canary_phone();
+    let b = Bench::new();
+    let mut s = session(&p).await;
+    assert!(edit_move(&mut s, 0, 2, 0), "the edit applies");
+    p.hooks().after_send.push((
+        1,
+        Box::new(|d: &mut SimDevice| rename_folder(&mut d.state_mut().pages, RENAMED)),
+    ));
+    let mut r = b.run(&p, &mut s).await;
+    assert!(matches!(r.outcome, Outcome::Failed(_)), "{:?}", r.outcome);
+    assert!(
+        !r.difference().is_empty(),
+        "the difference names the folder"
+    );
+    shown.add("Report changed", &r);
+    let offer = r.take_restore_offer().expect("a Restore is offered");
+    shown.add("RestoreOffer", &offer);
+    let r = b.restore(&p, offer).await;
+    assert!(
+        matches!(r.outcome, Outcome::Restored { .. }),
+        "{:?}",
+        r.outcome
+    );
+    shown.add("Report restored", &r);
+
+    let mut s = session(&p).await;
+    assert!(edit_move(&mut s, 0, 2, 0), "the edit applies");
+    let stopped = b
+        .run_with(&p, &mut s, common::config(), Some(9))
+        .await
+        .expect_err("stopped after the send");
+    shown.add("Stopped", &stopped);
+    for one in b.recover(&p).await {
+        shown.add("Recovered", &one);
+    }
+    let held = b.store.try_lock(&p.udid()).expect("opens").expect("free");
+    let busy = tidy_engine::recover(&p, &b.stores(), &p.udid(), &common::config())
+        .await
+        .expect_err("the lock is held");
+    assert!(matches!(busy, RecoverError::LockBusy));
+    shown.add_display("RecoverError LockBusy", &busy);
+    drop(held);
+    shown.add_display(
+        "RecoverError Store",
+        &RecoverError::from(StoreError::from(std::io::Error::other(format!(
+            "qzk {UDID}"
+        )))),
+    );
+    let said = || DeviceError::Transport(Detail::new(format!("qzkSendSaid {UDID}")));
+    shown.add_display("SendError NotSent", &SendError::NotSent(said()));
+    shown.add_display("SendError Uncertain", &SendError::Uncertain(said()));
+    shown.add("MemBackups", &b.backups);
+    let missing = tidy_core::BackupId::parse("qzk-missing").expect("a backup id");
+    let none = Backups::load(&MemBackups::new(), &p.udid(), &missing).expect_err("no backup");
+    shown.add_display("NoBackup", &none);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_text_of_tidy_engine_shows_the_phone() {
     let udid = Udid::parse(UDID).expect("a UDID");
     let apply = ApplyId::parse("apply-1").expect("an apply id");
     let root: PathBuf =
@@ -245,6 +351,8 @@ fn no_text_of_tidy_engine_shows_the_phone() {
         "BadApplyId",
         &ApplyId::parse("qzk/apply").expect_err("not an apply id"),
     );
+
+    runner_values(&mut shown).await;
 
     shown.assert_clean(root.to_str().expect("a UTF-8 path"));
     shown.assert_every_type_checked();

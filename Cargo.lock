@@ -4015,11 +4015,15 @@ dependencies = [
 name = "tidy-engine"
 version = "0.0.1"
 dependencies = [
+ "bytes",
  "getrandom 0.4.3",
  "plist",
+ "proptest",
  "sha2",
  "thiserror 2.0.21",
  "tidy-core",
+ "tidy-sim",
+ "tokio",
 ]
 
 [[package]]

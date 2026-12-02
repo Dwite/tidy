@@ -435,6 +435,8 @@ Rules:
 >
 > **Review round 3 (PR 14).** One rule decides a settle window, live and in recovery: `tidy_core::judge` (module `settle`). Live, the runner turns each read into a `Seen` with the session (tolerances, G9); in recovery each read becomes a `Seen` by exact content on the approved grid. Then, in order: a mismatch anywhere, or any read on another grid, is `RecoveryRequired(Changed)`; a short window or a failed read anywhere is `RecoveryRequired(Unreadable)`; an `Inconclusive` read is `Failed(Inconclusive)`; a pin-only change in recovery is `PinsUnknown`; every read the state before is `NotApplied`; the state before and then only the target, at least once, is `Verified` (`Restored`); anything else (the target, then the state before) is `Changed`. The journal closes only when the window is complete and every read of it succeeded, also after a mismatch. The live readback reads the whole window after a match too. A success lists the target's limits (`Unverifiable`): the plan carries them (`Session::target_limits`) and the intent keeps them. The pin book keys every entry by grid digest and page signature (`tidy-pins-2`): before a send every target page, pinned or not, is unknown, and a layout is settled only when every entry is known, on its grid, and one of its pages with exactly those pins. On Unix every `begin`, pin book `save` and new key syncs each directory up to the file system's root.
 
+> **Review round 2 (PR 15).** Right before the send, after the backup, the intent and the pin book are durable, the runner checks the look again: the phone gave no answer since the reply the look planned from (its number in `Looks`), and the approved content is still what goes out. Otherwise nothing is sent (`Event::Withheld`, the apply ends `Aborted` with an end line). Evidence comes only from a reply that is still the phone's last answer when it is used: a superseded readback is `Unreadable` and never becomes the session's base, and a superseded read in recovery keeps the journal open. A Restore offer names its phone (UDID) and the content digest of its backup: a Restore runs only on that phone, refuses a backup that loads with other content, and refuses a phone whose read is view-only (G3). When a verified write's pins are unknown (G13), every page that went out with pins is in `cells_not_claimed`.
+
 Pure `step` in `tidy-core::apply`, async runner in `tidy-engine`. Same pattern as `rune::machine`: each state carries only what is valid in it, `step` returns effects instead of doing them.
 
 ```rust
@@ -477,7 +479,7 @@ Transitions (happy path first):
 | Approved | `LockTaken` | (await) | `Identify` |
 | Approved | `Identity(Ok(u))`, `u == plan.udid` | Gated | `ReadState`, `ReadInventory` |
 | Approved | `Identity` other or Err | Aborted(OtherDevice) | `ReleaseLock` |
-| Gated | `Read(s)` + `Inventory(i)` | checked in this order: AlreadyApplied if `canon(s) == canon(target)`; Aborted(Drift) if `s.fingerprint != plan.source` and not `force`; else BackedUp | `SaveBackup(s)` (always, before any write) |
+| Gated | `Read(s)` + `Inventory(i)` | checked in this order: AlreadyApplied if `canon(s) == canon(target)`; Aborted(Drift) if the read content digest differs from the approved base and `force` is off; else BackedUp | `SaveBackup(s)` (always, before any write) |
 | BackedUp | `BackupSaved` | Sending, or Aborted(Rejected / PlanChanged) | revalidate with fresh inventory and grid, build payload, `Journal(Sending{hash})`, `Send` |
 | Sending | `Sent(Ok(r))` | Written | `Reopen` |
 | Sending | `Sent(Err)` | Written (unknown) | `Reopen`. A send error does not prove the write failed |
@@ -490,7 +492,7 @@ Transitions (happy path first):
 | ReadingBack{N} | every read of the window = Unchanged | NotApplied | journal end |
 | ReadingBack{N} | Unchanged reads, then only Match, at least one | Verified{tolerated, unverified = target's limits} | pin book, journal end, `ReleaseLock` |
 | ReadingBack{N} | else (a Match, then Unchanged) | Failed(RecoveryRequired(Changed)) | journal end |
-| Restore (own apply, human-approved) | readback == backup | Restored{tolerated, unverified} | fresh lock, identity, inventory and read first; refused if the phone changed since the human saw it |
+| Restore (own apply, human-approved) | readback == backup | Restored{tolerated, unverified} | fresh lock, identity of the offer's phone, inventory and read first; refused if the phone changed since the human saw it, if the backup loads with other content than the offer's, or if the read is view-only (G3) |
 
 Crash and retry (idempotency):
 

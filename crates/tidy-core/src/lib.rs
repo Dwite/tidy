@@ -16,6 +16,7 @@
 )]
 
 pub mod apply;
+pub mod backup;
 pub mod canon;
 pub mod change;
 pub mod compare;
@@ -52,6 +53,7 @@ pub use apply::{
     AbortReason, ApplyConfig, ApplyState, Effect, Event, FailKind, Identity, Lock, Looked, Mark,
     Outcome, PinChange, PinMark, PinStatus, Plan, Recovery, Seen, Sent, Storage, Write, step,
 };
+pub use backup::Backups;
 pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};
 pub use change::{
     Change, ChangeSet, Conflict, ConflictReason, ItemKind, Lost, Names, Part, ReplayRefused,

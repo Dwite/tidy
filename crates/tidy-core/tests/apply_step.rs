@@ -298,6 +298,26 @@ fn a_send_that_never_left_ends_the_apply() {
     assert_eq!(outcome(&eff), &Outcome::Aborted(AbortReason::NotSent));
 }
 
+/// Review round 2 (PR 15), finding 1: the runner checks the look again right before the send.
+/// A failed check is no send: the apply ends `Aborted` with the reason, and the intent gets its
+/// end line.
+#[test]
+fn a_withheld_send_ends_the_apply_with_its_reason() {
+    for why in [AbortReason::Drift, AbortReason::PlanChanged] {
+        let (eff, _) = run(script(&[
+            to_send(PinChange::WithLayout),
+            vec![Event::Withheld(why.clone())],
+            closing(),
+        ]));
+        assert_eq!(outcome(&eff), &Outcome::Aborted(why));
+        assert!(eff.contains(&Effect::Journal(Mark::End(Ended::Aborted))));
+        assert!(
+            !eff.iter()
+                .any(|e| matches!(e, Effect::Reopen { .. } | Effect::ReadBack { .. }))
+        );
+    }
+}
+
 #[test]
 fn an_uncertain_send_is_read_back_and_never_sent_again() {
     let (eff, _) = run(script(&[
@@ -653,6 +673,8 @@ fn arb_event() -> impl Strategy<Value = Event> {
         st().prop_map(Event::Journaled),
         st().prop_map(Event::PinsSaved),
         arb_sent().prop_map(Event::Sent),
+        prop_oneof![Just(AbortReason::Drift), Just(AbortReason::PlanChanged)]
+            .prop_map(Event::Withheld),
         arb_identity().prop_map(Event::Reopened),
         arb_seen().prop_map(Event::ReadBack),
         Just(Event::Released),
@@ -668,7 +690,7 @@ fn answer(eff: &Effect, pick: &Event) -> Option<Event> {
         Effect::SaveBackup => matches!(pick, Event::BackupSaved(_)),
         Effect::Journal(_) => matches!(pick, Event::Journaled(_)),
         Effect::MarkPins(_) => matches!(pick, Event::PinsSaved(_)),
-        Effect::Send => matches!(pick, Event::Sent(_)),
+        Effect::Send => matches!(pick, Event::Sent(_) | Event::Withheld(_)),
         Effect::Reopen { .. } => matches!(pick, Event::Reopened(_)),
         Effect::ReadBack { .. } => matches!(pick, Event::ReadBack(_)),
         Effect::ReleaseLock => matches!(pick, Event::Released),
@@ -743,6 +765,15 @@ proptest! {
         let unreadable = end == Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable));
         if (unreadable || end == Outcome::Failed(FailKind::DeviceChanged)) && sends(&effects) == 1 {
             prop_assert_eq!(end_lines(&effects), 0, "an unreadable or other phone closed the journal");
+        }
+        // Review round 2 (PR 15): a withheld send ends the apply with its reason and an end line.
+        if let Some(Event::Withheld(why)) = fed.iter().find(|e| matches!(e, Event::Withheld(_))) {
+            prop_assert_eq!(&end, &Outcome::Aborted(why.clone()));
+            prop_assert!(effects.contains(&Effect::Journal(Mark::End(Ended::Aborted))));
+            let after = effects
+                .iter()
+                .any(|e| matches!(e, Effect::ReadBack { .. } | Effect::Reopen { .. }));
+            prop_assert!(!after, "a withheld send was read back");
         }
         // Review round 3: a success only on a complete window, the state before and then only
         // the target, and it lists the target's limits.

@@ -365,7 +365,7 @@ impl Page {
 
     /// No items at all. A locked page is never empty: it holds the item that locked it, even
     /// when that item has no tile (a bare string, say).
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.lock.is_none() && self.tiles.is_empty()
     }
 }

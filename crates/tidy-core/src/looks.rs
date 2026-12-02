@@ -78,6 +78,13 @@ impl Looks {
         last.reply = Some(digest);
     }
 
+    /// The number of the last look when `reply` is its reply, else `None`: the phone answered
+    /// since `reply`, so it may not be what the phone holds. The number goes up with every
+    /// answer, so the same number later means no answer came in between.
+    pub fn look_of(&self, reply: &RawReply) -> Option<u64> {
+        self.last_is(&digest(reply))
+    }
+
     /// The number of the last look when `digest` is its reply, else `None`.
     pub(crate) fn last_is(&self, digest: &[u8; 32]) -> Option<u64> {
         let last = self.lock();
