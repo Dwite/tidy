@@ -5,6 +5,7 @@
 //! the real apply runner against it. Real-device mode is not wired yet: the seam is
 //! [`crate::engine::Backend`].
 
+pub mod parts;
 mod phone;
 mod seed;
 

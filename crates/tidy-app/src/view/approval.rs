@@ -10,7 +10,7 @@ use super::controls::{Look, button, rule};
 use super::glyphs::{self, glyph};
 use super::theme::{Theme, ty};
 use crate::engine::Stage;
-use crate::sheet::{Finish, Job, Review, Sheet, Verdict, Work};
+use crate::sheet::{Finish, Job, Review, Sheet, Verdict, Work, unread_text};
 use crate::state::Tidy;
 
 const WIDTH: f32 = 480.0;
@@ -20,8 +20,11 @@ const PAD: f32 = 20.0;
 const BOTTOM: f32 = 24.0;
 
 /// The part of a sheet between its header and its buttons. It scrolls when the sheet would
-/// pass the window's bottom, so the header and the buttons always show.
-fn middle(key: &str) -> El {
+/// pass the window's bottom, so the header and the buttons always show. While content is hidden
+/// under an edge, that edge fades: a cue at rest that more is there.
+fn middle(t: &Theme, tidy: &Tidy, key: &str) -> El {
+    let cue = tidy.more_below().clone();
+    let shown = t.text_secondary;
     col()
         .key(key.to_owned())
         .w_full()
@@ -30,7 +33,16 @@ fn middle(key: &str) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .scroll_edge_fade(SCROLL_FADE)
+        .scroll_margin(SCROLL_FADE)
+        .on_scroll_offset(move |at: rune::ScrollPos| {
+            let hidden = at.max[1] - at.offset[1] > 1.0;
+            cue.set(if hidden { shown } else { shown.alpha(0.0) });
+        })
 }
+
+/// How far a scroll edge fades while content is hidden under it.
+const SCROLL_FADE: f32 = 36.0;
 
 fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> El {
     row()
@@ -68,8 +80,23 @@ fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> E
         )
 }
 
-fn footer(t: &Theme, buttons: Vec<El>) -> El {
-    let mut r = row().w_full().px(PAD).py(12.0).gap(8.0).justify_end();
+/// The buttons of a sheet, with a cue at the left that shows while the middle hides content
+/// under its bottom edge: at rest, a person sees that the list goes on.
+fn footer(t: &Theme, tidy: &Tidy, buttons: Vec<El>) -> El {
+    let mut r = row()
+        .w_full()
+        .px(PAD)
+        .py(12.0)
+        .gap(8.0)
+        .items_center()
+        .justify_end()
+        .child(
+            text("More below \u{2193}".to_owned())
+                .key("more-below")
+                .font(ty::CALLOUT)
+                .live_text_color(tidy.more_below())
+                .grow(1.0),
+        );
     for b in buttons {
         r = r.child(b);
     }
@@ -114,15 +141,30 @@ fn findings(t: &Theme, r: &Review) -> Option<El> {
     let rows = r
         .problems
         .iter()
-        .map(|p| ("problem", p, glyphs::ALERT, t.danger))
+        .map(|p| ("problem", &p.text, Some(&p.code), glyphs::ALERT, t.danger))
         .chain(
             r.warnings
                 .iter()
-                .map(|w| ("warning", w, glyphs::INFO, t.warning)),
+                .map(|w| ("warning", w, None, glyphs::INFO, t.warning)),
         );
     let mut counts = [0usize; 2];
-    for (kind, line, icon, tint) in rows {
+    for (kind, line, code, icon, tint) in rows {
         let n = &mut counts[usize::from(kind == "warning")];
+        let mut words = col().grow(1.0).min_w(0.0).gap(1.0).child(
+            text(line.clone())
+                .font(ty::CALLOUT)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+        if let Some(code) = code {
+            words = words.child(
+                text(code.clone())
+                    .key(format!("{kind}-{n}-code"))
+                    .font(ty::CAPTION)
+                    .color(t.text_tertiary)
+                    .wrap(),
+            );
+        }
         list = list.child(
             row()
                 .key(format!("{kind}-{n}"))
@@ -132,17 +174,55 @@ fn findings(t: &Theme, r: &Review) -> Option<El> {
                 .gap(8.0)
                 .items_start()
                 .child(glyph(icon, 14.0, 1.7, tint).mt(1.0))
+                .child(words),
+        );
+        *n += 1;
+    }
+    Some(col().w_full().child(rule(t, false)).child(list))
+}
+
+/// What a send writes that no read can check, one line per part, under `title`. Each line is
+/// keyed `unchecked-{i}`.
+fn unchecked_list(t: &Theme, title: &str, parts: &[tidy_core::Written]) -> Option<El> {
+    let lines: Vec<&str> = parts.iter().filter_map(|w| unread_text(*w)).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut list = col().key("unchecked").w_full().gap(6.0).child(
+        row()
+            .key("unchecked-title")
+            .role("heading")
+            .label(title.to_owned())
+            .w_full()
+            .child(
+                text(title.to_owned())
+                    .font(ty::BODY_EMPHASIS)
+                    .color(t.text)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            ),
+    );
+    for (i, line) in lines.into_iter().enumerate() {
+        list = list.child(
+            row()
+                .key(format!("unchecked-{i}"))
+                .role("listitem")
+                .label(line.to_owned())
+                .w_full()
+                .gap(8.0)
+                .items_start()
+                .child(glyph(glyphs::INFO, 13.0, 1.6, t.text_tertiary).mt(1.0))
                 .child(
-                    text(line.clone())
+                    text(line.to_owned())
                         .font(ty::CALLOUT)
                         .color(t.text_secondary)
                         .wrap()
                         .grow(1.0),
                 ),
         );
-        *n += 1;
     }
-    Some(col().w_full().child(rule(t, false)).child(list))
+    Some(list)
 }
 
 fn review(t: &Theme, tidy: &Tidy, r: &Review) -> El {
@@ -163,12 +243,21 @@ fn review(t: &Theme, tidy: &Tidy, r: &Review) -> El {
         ))
         .child(rule(t, false))
         .child(
-            middle("review-body")
+            middle(t, tidy, "review-body")
                 .child(change_list(t, tidy))
-                .children(findings(t, r)),
+                .children(findings(t, r))
+                .children(
+                    unchecked_list(
+                        t,
+                        "A read cannot check these, and the write may change them:",
+                        &r.unchecked,
+                    )
+                    .map(|l| col().w_full().px(PAD).pt(4.0).pb(14.0).child(l)),
+                ),
         )
         .child(footer(
             t,
+            tidy,
             vec![
                 button(t, "cancel", "Cancel", Look::Plain, true, |app: &mut Tidy, _| app.close_sheet()),
                 button(t, "apply", "Apply", Look::Primary, r.problems.is_empty(), |app: &mut Tidy, _| app.apply())
@@ -475,6 +564,16 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
                 ),
         );
     }
+    let offer = f.verdict == Verdict::NeedsAttention && f.shows.is_some();
+    body = body.children(unchecked_list(
+        t,
+        if offer {
+            "A read cannot check these, and the Restore may change them:"
+        } else {
+            "What the read did not check:"
+        },
+        &f.unchecked,
+    ));
     for (i, note) in f.notes.iter().enumerate() {
         body = body.child(
             row()
@@ -501,16 +600,17 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
         && f.latest.is_none()
         && f.lost.is_empty()
         && f.backup.is_none()
-        && f.notes.is_empty();
+        && f.notes.is_empty()
+        && f.unchecked.is_empty();
     let mut sheet = col()
         .w_full()
         .child(header(t, icon, tint, &f.title, &f.detail));
     if !empty {
         sheet = sheet
             .child(rule(t, false))
-            .child(middle("outcome-body").child(body));
+            .child(middle(t, tidy, "outcome-body").child(body));
     }
-    sheet.child(footer(t, outcome_buttons(t, tidy, f)))
+    sheet.child(footer(t, tidy, outcome_buttons(t, tidy, f)))
 }
 
 /// Check Phone after an unconfirmed write, or while a write's journal is open; Keep or Restore

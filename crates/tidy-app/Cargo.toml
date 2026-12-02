@@ -23,6 +23,8 @@ tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 serde_json.workspace = true
+# The coverage test reads the payload's plist keys.
+plist.workspace = true
 # `test-util`: `start_paused`, for the paused engine clock the headless tests pass as
 # `engine::Pace` (a settle window with no real waits). Tests only: the app never enables it.
 tokio = { workspace = true, features = ["rt", "time", "test-util"] }

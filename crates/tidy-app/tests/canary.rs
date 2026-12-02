@@ -67,6 +67,7 @@ const SAFE: &[(&str, &str)] = &[
     ("Refusal", "a fieldless enum"),
     ("Restored", "no Debug and no Display"),
     ("Review", "no Debug and no Display"),
+    ("Problem", "no Debug and no Display"),
     ("RestoreJob", "no Debug and no Display"),
     ("ApplyJob", "no Debug and no Display"),
     ("Scene", "holds a core Layout and numbers"),
@@ -83,9 +84,10 @@ const SAFE: &[(&str, &str)] = &[
     ("Latest", "a fieldless enum"),
     (
         "SendRecord",
-        "two PhoneReads: digests, whose Debug shows hex only",
+        "two PhoneReads (digests, whose Debug shows hex only), fieldless parts and field names",
     ),
     ("Work", "a stage and a flag"),
+    ("Unwritten", "a fixed field name of the sim"),
     ("Zone", "an ItemId, which prints no text, or a side"),
     (
         "AppNames",

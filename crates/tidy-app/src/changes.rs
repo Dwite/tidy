@@ -4,10 +4,10 @@
 //! `Change::describe`). This module adds what the list needs to draw: a kind for the glyph, and
 //! the item a line is about.
 
-use tidy_core::{Change, Conflict, ItemId, Layout, Names, diff};
+use tidy_core::{Change, Conflict, DockTile, ItemId, Layout, Names, RawDict, Tile, diff};
 
 use crate::engine::AppNames;
-use crate::labels::each_item;
+use crate::labels::{dock_label, each_item, folder_label, icon_label, tile_label};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -115,4 +115,69 @@ pub fn lines(base: &Layout, draft: &Layout, app_names: &AppNames) -> Vec<ChangeL
             }
         })
         .collect()
+}
+
+/// Items both layouts hold whose own keys differ, one line each, in `base`'s order: what the
+/// canonical form leaves out (an app's `bundleVersion`, say) and a readback still counts.
+/// `iconModDate` is left out (no read compares it), and so is a folder's `iconLists` (its
+/// items are compared one by one).
+#[must_use]
+pub fn details(base: &Layout, approved: &Layout, app_names: &AppNames) -> Vec<String> {
+    let want: std::collections::HashMap<ItemId, &RawDict> = item_dicts(approved, app_names)
+        .into_iter()
+        .map(|(id, _, d)| (id, d))
+        .collect();
+    let mut out = Vec::new();
+    for (id, label, now) in item_dicts(base, app_names) {
+        let Some(want) = want.get(&id) else { continue };
+        let (now, want) = (now.as_dictionary(), want.as_dictionary());
+        let mut keys: Vec<&str> = now
+            .keys()
+            .chain(want.keys())
+            .map(String::as_str)
+            .filter(|k| !matches!(*k, "iconModDate" | "iconLists"))
+            .filter(|k| now.get(k) != want.get(k))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if !keys.is_empty() {
+            out.push(format!(
+                "{label}: the phone shows other details than you approved ({}).",
+                keys.join(", ")
+            ));
+        }
+    }
+    out
+}
+
+/// Every item of `l` with its label and its own keys: dock, pages, folders and their icons.
+fn item_dicts<'a>(l: &'a Layout, names: &AppNames) -> Vec<(ItemId, String, &'a RawDict)> {
+    let mut out = Vec::new();
+    let folder = |f: &'a tidy_core::Folder, out: &mut Vec<(ItemId, String, &'a RawDict)>| {
+        out.push((f.id(), folder_label(f), f.rest()));
+        for i in f.icons() {
+            out.push((i.id().clone(), icon_label(names, i), i.raw()));
+        }
+    };
+    for t in l.dock() {
+        match t {
+            DockTile::Icon(i) => out.push((i.id().clone(), dock_label(names, t), i.raw())),
+            DockTile::Folder(f) => folder(f, &mut out),
+        }
+    }
+    for p in l.pages() {
+        for t in p.tiles() {
+            let raw = match t {
+                Tile::Folder(f) => {
+                    folder(f, &mut out);
+                    continue;
+                }
+                Tile::Icon(i) => i.raw(),
+                Tile::Widget(w) => w.raw(),
+                Tile::Opaque(o) => o.raw(),
+            };
+            out.push((t.id(), tile_label(names, t), raw));
+        }
+    }
+    out
 }

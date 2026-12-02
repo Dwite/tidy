@@ -179,5 +179,32 @@ fn the_screens_render() {
         unread.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
         unread.settle();
         cam.shoot(&mut unread, &format!("check-unconfirmed-{theme}"));
+
+        review_r4(&mut cam, dark, theme);
     }
+}
+
+fn review_r4(cam: &mut Camera, dark: bool, theme: &str) {
+    // Review r4 of PR 16: an offer over a metadata change lists it, and a verified result
+    // names what its read did not check.
+    let mut meta = Ui::scaled(common::exact_phone(), dark, SCALE);
+    meta.edit(|t| common::move_many(t, 1));
+    meta.phone.interfere_after_send(|d| {
+        d.state_mut().dock[0]
+            .raw
+            .insert("bundleVersion".to_owned(), "99.9".into());
+    });
+    meta.click("review");
+    meta.click("apply");
+    meta.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    meta.settle();
+    cam.shoot(&mut meta, &format!("offer-metadata-{theme}"));
+
+    let mut verified = Ui::scaled(common::exact_phone(), dark, SCALE);
+    verified.edit(tidy_app::scenes::edited);
+    verified.click("review");
+    verified.click("apply");
+    verified.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    verified.settle();
+    cam.shoot(&mut verified, &format!("apply-verified-{theme}"));
 }

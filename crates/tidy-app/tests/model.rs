@@ -1,9 +1,11 @@
 //! Model check of the editor against the Demo phone (review r3 of PR 16): random sequences of
 //! a person's steps and of changes on the phone, through the real window, engine thread and
-//! journals. Steps: a grid-only change, two icons swapped, an edit, Apply (with or without a
-//! change right after the send, a change after a later read of its window, a failed read after
-//! the send), Restore (the same options), Keep, Check Phone (with or without a failed read), and
-//! closing the sheet.
+//! journals. Steps: a grid-only change, two icons swapped, a page hidden or shown, the stack
+//! moved between cells, an edit, Apply (with or without a change right after the send, a change
+//! after a later read of its window, a failed read after the send), Restore (the same options),
+//! Keep, Check Phone (with or without a failed read, a change after one of its reads, or the
+//! newest verified journal cut back to `ending verified` and the phone changed first), and
+//! closing the sheet. A hidden page and a cell are parts a read does not show.
 //!
 //! The phone changes between steps, or by a change scripted inside a step after its send or
 //! after one of its reads. A scripted change or failure belongs to its step: what did not run is
@@ -18,22 +20,32 @@
 //! 2. the sheet never says a write landed or a Restore restored (title, detail or verdict) when
 //!    the editor's latest successful read differs from the state the last send left.
 //! 3. an edit in the draft survives a step that sent nothing, or the sheet names lost edits.
-//! 4. while a journal of the phone has no end, no review opens and the sheet offers neither
-//!    Keep nor Restore: Check Phone first.
+//! 4. while a journal of the phone has no end (pending, or closing: `ending` with no `end`), no
+//!    review opens and the sheet offers neither Keep nor Restore: Check Phone first.
+//! 5. every part of the phone a send changed (the sim's whole state, `SendRecord::changed`) is
+//!    one a read shows or one the sheet named before the click; a claim names every part a
+//!    read does not show.
+//! 6. a check that ends a journal `verified`, `restored` or `not-applied` shows that result.
+//!
+//! Each sequence starts with one of four fixed prefixes (review r4), then random steps: a grid
+//! change between recovery's last read and the check's own read; a Restore over an open offer
+//! with a change before its first readback and a failed second one; a hidden page and a moved
+//! stack before a Restore; a verified apply stopped at `ending verified`, a change, then Check
+//! Phone.
 //!
 //! Odd seeds run on the iOS 27.2 profile (it adjusts a write, so a check by exact content never
 //! verifies it); even seeds on a phone that keeps a write exactly, so a check can verify.
 //!
 //! `TIDY_MODEL_CASES` sets the number of sequences (default 100); `TIDY_MODEL_SEED` the first
-//! seed (default 1). Each sequence is 8 steps.
+//! seed (default 1). Each sequence is its prefix and 8 random steps.
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::{Ui, page_of, reverse_first_page, set_columns, swap_first_two};
 use tidy_app::sheet::{Sheet, Verdict};
-use tidy_core::{ItemId, PhoneRead};
+use tidy_core::{Ended, ItemId, PhoneRead, Record, Written};
 
 /// xorshift64*: a fixed, dependency-free stream per seed.
 struct Rng(u64);
@@ -61,6 +73,10 @@ impl Rng {
 enum Step {
     Grid,
     Swap,
+    /// Page 2 is hidden, or shown again: a read does not show it.
+    Hide,
+    /// The stack moves from its first cell to cell 4, or back: a read does not show it.
+    Cell,
     Edit,
     /// `hurt`: a change right after the send. `later`: two icons swap after this read after
     /// the send. `fail`: this read after the send fails.
@@ -70,15 +86,19 @@ enum Step {
         fail: Option<usize>,
     },
     Restore {
+        hurt: bool,
         later: Option<usize>,
         fail: Option<usize>,
     },
     Keep,
     /// `fail`: this read of the check fails (recovery's first, then the check's own).
     /// `later`: the phone changes after this read of the check, its grid (`true`) or two icons.
+    /// `ending`: first the newest journal that ended `verified` is cut back to its intent and
+    /// `ending verified` (an apply stopped there), and two icons swap.
     Check {
         fail: Option<usize>,
         later: Option<(usize, bool)>,
+        ending: bool,
     },
     Close,
 }
@@ -88,6 +108,8 @@ impl Step {
         match self {
             Self::Grid => "grid",
             Self::Swap => "swap",
+            Self::Hide => "hide",
+            Self::Cell => "cell",
             Self::Edit => "edit",
             Self::Apply { .. } => "apply",
             Self::Restore { .. } => "restore",
@@ -103,27 +125,91 @@ fn step(r: &mut Rng) -> Step {
     let some = |r: &mut Rng, odds: u64| {
         (r.below(odds) == 0).then(|| 1 + usize::try_from(r.below(3)).unwrap())
     };
-    match r.below(22) {
+    match r.below(25) {
         0..=2 => Step::Grid,
         3..=4 => Step::Swap,
-        5..=6 => Step::Edit,
-        7..=10 => Step::Apply {
+        5 => Step::Hide,
+        6 => Step::Cell,
+        7..=8 => Step::Edit,
+        9..=12 => Step::Apply {
             hurt: r.below(2) == 0,
             later: some(r, 2),
             fail: some(r, 2),
         },
-        11..=14 => Step::Restore {
+        13..=16 => Step::Restore {
+            hurt: r.below(3) == 0,
             later: some(r, 2),
             fail: some(r, 2),
         },
-        15..=16 => Step::Keep,
-        17..=20 => Step::Check {
+        17..=18 => Step::Keep,
+        19..=23 => Step::Check {
             fail: some(r, 3),
             later: some(r, 2).map(|k| (k, r.below(2) == 0)),
+            ending: r.below(4) == 0,
         },
         _ => Step::Close,
     }
 }
+
+const PLAIN: Step = Step::Apply {
+    hurt: false,
+    later: None,
+    fail: None,
+};
+const HURT: Step = Step::Apply {
+    hurt: true,
+    later: None,
+    fail: None,
+};
+
+/// The fixed starts of a sequence (review r4), each a case the random part found rarely.
+const PREFIXES: [&[Step]; 4] = [
+    // A write left open by a failed read; Check Phone's recovery reads, then the grid changes
+    // before the check's own read.
+    &[
+        Step::Edit,
+        Step::Apply {
+            hurt: false,
+            later: None,
+            fail: Some(1),
+        },
+        Step::Check {
+            fail: None,
+            later: Some((2, true)),
+            ending: false,
+        },
+    ],
+    // An open offer; the Restore meets a change before its first readback and a failed second.
+    &[
+        HURT,
+        Step::Restore {
+            hurt: true,
+            later: None,
+            fail: Some(2),
+        },
+    ],
+    // An open offer; the phone hides a page and moves the stack; Restore.
+    &[
+        HURT,
+        Step::Hide,
+        Step::Cell,
+        Step::Restore {
+            hurt: false,
+            later: None,
+            fail: None,
+        },
+    ],
+    // A verified apply stopped at `ending verified`, a change on the phone, Check Phone.
+    &[
+        Step::Edit,
+        PLAIN,
+        Step::Check {
+            fail: None,
+            later: None,
+            ending: true,
+        },
+    ],
+];
 
 /// What the oracle tracks across steps.
 #[derive(Default)]
@@ -160,6 +246,10 @@ fn finish(ui: &mut Ui, what: &str) -> bool {
     true
 }
 
+/// What the person was shown when they asked for a send: the phone state, and the parts no
+/// read shows that the sheet named.
+type Shown = Option<(PhoneRead, BTreeSet<Written>)>;
+
 /// Apply, when the gate lets a review open and the review finds no problem.
 fn apply_step(
     ui: &mut Ui,
@@ -167,7 +257,7 @@ fn apply_step(
     hurt: bool,
     later: Option<usize>,
     fail: Option<usize>,
-) -> Option<PhoneRead> {
+) -> Shown {
     close(ui);
     if !ui.rt.state.can_review() {
         ui.edit(tidy_app::state::Tidy::review);
@@ -190,7 +280,8 @@ fn apply_step(
         close(ui);
         return None;
     }
-    let shown = ui.rt.state.observed();
+    let named: BTreeSet<Written> = r.unchecked.iter().copied().collect();
+    let shown = ui.rt.state.observed().map(|s| (s, named));
     if hurt {
         ui.phone.interfere_after_send(reverse_first_page);
     }
@@ -205,8 +296,107 @@ fn apply_step(
     shown
 }
 
-/// Run one step. Returns the state the person was shown when they asked for a send, if any.
-fn run(ui: &mut Ui, o: &mut Oracle, s: Step) -> Option<PhoneRead> {
+/// The page the lone widget stack is on, if the phone has it.
+fn stack_page(d: &tidy_sim::SimDevice) -> Option<usize> {
+    d.state().pages.iter().position(|p| {
+        p.slots.len() == 1
+            && matches!(&p.slots[0].icon.kind, tidy_sim::model::IconKind::Widget(w) if w.stack)
+    })
+}
+
+/// The newest journal of the phone, by its number.
+fn newest_journal(ui: &Ui) -> Option<tidy_engine::ApplyId> {
+    use tidy_core::Device as _;
+    use tidy_engine::Journals as _;
+    let udid = ui.phone.info().udid.clone();
+    ui.store.applies(&udid).ok()?.into_iter().max_by_key(|a| {
+        a.as_str()
+            .trim_start_matches("apply-")
+            .parse::<u64>()
+            .unwrap_or(0)
+    })
+}
+
+/// Cut the newest journal back to its intent and `ending verified` when it ended `verified`:
+/// an apply stopped after it fixed its end. `true` when it did.
+fn stop_at_ending(ui: &Ui) -> bool {
+    use tidy_core::Device as _;
+    use tidy_engine::Journals as _;
+    let udid = ui.phone.info().udid.clone();
+    let Some(id) = newest_journal(ui) else {
+        return false;
+    };
+    let Ok(records) = ui.store.records(&udid, &id) else {
+        return false;
+    };
+    if records.last() != Some(&Record::End(Ended::Verified)) {
+        return false;
+    }
+    let text = format!(
+        "{}{}",
+        records[0].encode(),
+        Record::Ending(Ended::Verified).encode()
+    );
+    ui.store.set_journal_bytes(&udid, &id, text.into_bytes());
+    true
+}
+
+/// Restore from the sheet that shows the offer, or ask for one with no button: the app must
+/// refuse by itself.
+fn restore_step(
+    ui: &mut Ui,
+    o: &mut Oracle,
+    hurt: bool,
+    later: Option<usize>,
+    fail: Option<usize>,
+) -> Shown {
+    if !sheet_done(ui) {
+        close(ui);
+        ui.edit(tidy_app::state::Tidy::show_restore);
+    }
+    let shown = match ui.rt.state.sheet() {
+        Sheet::Done(f) if ui.has("restore") => {
+            f.shows.map(|s| (s, f.unchecked.iter().copied().collect()))
+        }
+        _ => None,
+    };
+    if hurt {
+        ui.phone.interfere_after_send(reverse_first_page);
+    }
+    if let Some(k) = later {
+        ui.phone.interfere_after_send_reads(k, swap_first_two);
+    }
+    if let Some(n) = fail {
+        ui.phone.fail_read_after_send(n);
+    }
+    ui.edit(tidy_app::state::Tidy::restore);
+    if finish(ui, "the restore ends") {
+        o.count("restore ran");
+    }
+    shown
+}
+
+/// A change a read does not show: page 2 hidden or shown again, or the stack moved between its
+/// first cell and cell 4.
+fn unread_change(d: &mut tidy_sim::SimDevice, s: Step) {
+    match s {
+        Step::Hide => {
+            if let Some(p) = d.state_mut().pages.get_mut(1) {
+                p.hidden = !p.hidden;
+            }
+        }
+        Step::Cell => {
+            if let Some(i) = stack_page(d) {
+                let slot = &mut d.state_mut().pages[i].slots[0];
+                slot.cell = if slot.cell == 0 { 4 } else { 0 };
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Run one step. Returns what the person was shown when they asked for a send, if any.
+fn run(ui: &mut Ui, o: &mut Oracle, s: Step) -> Shown {
     ui.phone.forget_script();
     match s {
         Step::Grid => {
@@ -220,6 +410,10 @@ fn run(ui: &mut Ui, o: &mut Oracle, s: Step) -> Option<PhoneRead> {
         }
         Step::Swap => {
             ui.phone.edit(swap_first_two);
+            None
+        }
+        Step::Hide | Step::Cell => {
+            ui.phone.edit(|d| unread_change(d, s));
             None
         }
         Step::Edit => {
@@ -244,28 +438,7 @@ fn run(ui: &mut Ui, o: &mut Oracle, s: Step) -> Option<PhoneRead> {
             None
         }
         Step::Apply { hurt, later, fail } => apply_step(ui, o, hurt, later, fail),
-        Step::Restore { later, fail } => {
-            if !sheet_done(ui) {
-                close(ui);
-                ui.edit(tidy_app::state::Tidy::show_restore);
-            }
-            let shown = match ui.rt.state.sheet() {
-                Sheet::Done(f) if ui.has("restore") => f.shows,
-                _ => None,
-            };
-            if let Some(k) = later {
-                ui.phone.interfere_after_send_reads(k, swap_first_two);
-            }
-            if let Some(n) = fail {
-                ui.phone.fail_read_after_send(n);
-            }
-            // Also when no Restore button shows: the app must refuse by itself.
-            ui.edit(tidy_app::state::Tidy::restore);
-            if finish(ui, "the restore ends") {
-                o.count("restore ran");
-            }
-            shown
-        }
+        Step::Restore { hurt, later, fail } => restore_step(ui, o, hurt, later, fail),
         Step::Keep => {
             if !sheet_done(ui) {
                 close(ui);
@@ -275,7 +448,12 @@ fn run(ui: &mut Ui, o: &mut Oracle, s: Step) -> Option<PhoneRead> {
             ui.frames(30);
             None
         }
-        Step::Check { fail, later } => {
+        // `ending` runs before the step, so the oracle counts that journal as open: see `case`.
+        Step::Check {
+            fail,
+            later,
+            ending: _,
+        } => {
             close(ui);
             if let Some(n) = fail {
                 ui.phone.fail_read(n);
@@ -325,16 +503,52 @@ fn claims_done(ui: &Ui) -> Option<String> {
     .then_some(words)
 }
 
-/// Whether a journal of the phone has an intent and no end, from its raw lines.
-fn any_pending(ui: &Ui) -> bool {
+/// Every journal of the phone from its raw lines, `None` for one that does not decode.
+fn journals(ui: &Ui) -> BTreeMap<String, Option<Vec<Record>>> {
     use tidy_core::Device as _;
     use tidy_engine::Journals as _;
     let udid = ui.phone.info().udid.clone();
-    ui.store.applies(&udid).unwrap_or_default().iter().any(|a| {
-        ui.store
-            .journal_bytes(&udid, a)
-            .and_then(|b| tidy_core::decode_journal(&b).ok())
-            .is_none_or(|r| tidy_core::pending(&r).is_some())
+    ui.store
+        .applies(&udid)
+        .unwrap_or_default()
+        .iter()
+        .map(|a| {
+            let records = ui
+                .store
+                .journal_bytes(&udid, a)
+                .and_then(|b| tidy_core::decode_journal(&b).ok());
+            (a.as_str().to_owned(), records)
+        })
+        .collect()
+}
+
+/// Whether a journal of the phone has an intent and no end (pending, or closing with an
+/// `ending` and no `end`), from its raw lines.
+fn any_open(ui: &Ui) -> bool {
+    journals(ui)
+        .values()
+        .any(|r| r.as_ref().is_none_or(|r| tidy_core::unended(r).is_some()))
+}
+
+/// The journals open now, by name.
+fn open_now(ui: &Ui) -> BTreeSet<String> {
+    journals(ui)
+        .into_iter()
+        .filter(|(_, r)| r.as_ref().is_none_or(|r| tidy_core::unended(r).is_some()))
+        .map(|(a, _)| a)
+        .collect()
+}
+
+/// The number of a journal name, `apply-N`.
+fn number(a: &str) -> u64 {
+    a.trim_start_matches("apply-").parse().unwrap_or(0)
+}
+
+/// The end word of a journal, if it has one.
+fn end_of(records: &[Record]) -> Option<Ended> {
+    records.iter().find_map(|r| match r {
+        Record::End(e) => Some(*e),
+        _ => None,
     })
 }
 
@@ -352,6 +566,67 @@ fn lost_named(ui: &Ui) -> bool {
     matches!(ui.rt.state.sheet(), Sheet::Done(f) if !f.lost.is_empty())
 }
 
+/// Oracles 1 and 5 for the sends of one step: each went over the state the person was shown,
+/// and each part it changed is read or was named on the sheet they clicked.
+fn check_sends(
+    o: &mut Oracle,
+    s: Step,
+    new: &[tidy_app::demo::SendRecord],
+    shown: Option<&(PhoneRead, BTreeSet<Written>)>,
+    at: &str,
+) {
+    if !matches!(s, Step::Apply { .. } | Step::Restore { .. }) {
+        assert!(new.is_empty(), "{at}: {} sent", s.name());
+        return;
+    }
+    for rec in new {
+        let (over, named) = shown.unwrap_or_else(|| panic!("{at}: a send nobody was shown"));
+        assert_eq!(
+            rec.over, *over,
+            "{at}: a send over a state nobody was shown"
+        );
+        assert!(
+            rec.unwritten.is_empty(),
+            "{at}: a send changed {:?}",
+            rec.unwritten
+        );
+        for w in &rec.changed {
+            assert!(
+                w.read_shows() || named.contains(w),
+                "{at}: a {} changed {w:?}, which no read shows and the sheet did not name \
+                 ({named:?})",
+                s.name()
+            );
+            if !w.read_shows() {
+                o.count(&format!("unread {w:?} written, named"));
+            }
+        }
+    }
+}
+
+/// Oracle 6: when a check ended the newest open journal `verified`, `restored` or
+/// `not-applied`, and none stays open, the sheet shows that result.
+fn check_result(ui: &Ui, o: &mut Oracle, open_before: &BTreeSet<String>, at: &str) {
+    if any_open(ui) {
+        return;
+    }
+    let all = journals(ui);
+    let newest = open_before
+        .iter()
+        .filter_map(|a| Some((number(a), end_of(all.get(a)?.as_ref()?)?)))
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, e)| e);
+    if let Some(ended) =
+        newest.filter(|e| matches!(e, Ended::Verified | Ended::Restored | Ended::NotApplied))
+    {
+        o.count("check ended a journal with a result");
+        assert!(
+            matches!(ui.rt.state.sheet(), Sheet::Done(f) if f.result.is_some()),
+            "{at}: the check ended {ended:?}, and the sheet shows no result"
+        );
+    }
+}
+
 fn case(seed: u64, o: &mut Oracle) {
     let mut r = Rng::new(seed);
     let mut ui = if seed.is_multiple_of(2) {
@@ -361,28 +636,28 @@ fn case(seed: u64, o: &mut Oracle) {
     };
     o.edit = None;
     let mut trail = Vec::new();
-    for _ in 0..8 {
-        let s = step(&mut r);
+    let prefix = PREFIXES[usize::try_from(seed / 2 % 4).unwrap()];
+    let random: Vec<Step> = (0..8).map(|_| step(&mut r)).collect();
+    for &s in prefix.iter().chain(&random) {
         trail.push(s);
         let sends = ui.phone.sent().len();
+        if matches!(s, Step::Check { ending: true, .. }) && stop_at_ending(&ui) {
+            o.count("stopped at ending");
+            ui.phone.edit(swap_first_two);
+        }
+        let open_before = open_now(&ui);
         let shown = run(&mut ui, o, s);
         let sent = ui.phone.sent();
         let new = &sent[sends..];
         o.count(s.name());
 
-        // 1. A send goes only over the state the person was shown.
-        match s {
-            Step::Apply { .. } | Step::Restore { .. } => {
-                for rec in new {
-                    assert_eq!(
-                        Some(rec.over),
-                        shown,
-                        "seed {seed}, {trail:?}: a send over a state nobody was shown"
-                    );
-                }
-            }
-            _ => assert!(new.is_empty(), "seed {seed}, {trail:?}: {} sent", s.name()),
-        }
+        check_sends(
+            o,
+            s,
+            new,
+            shown.as_ref(),
+            &format!("seed {seed}, {trail:?}"),
+        );
         if !new.is_empty() {
             o.count("sent");
         } else if matches!(s, Step::Apply { .. } | Step::Restore { .. }) && shown.is_some() {
@@ -399,6 +674,19 @@ fn case(seed: u64, o: &mut Oracle) {
                 "seed {seed}, {trail:?}: the sheet says \"{words}\" but the latest read \
                  {latest:?} is not the state the send left {left:?}"
             );
+            if let Sheet::Done(f) = ui.rt.state.sheet() {
+                let named: BTreeSet<Written> = f.unchecked.iter().copied().collect();
+                assert!(
+                    Written::unread().all(|w| named.contains(&w)),
+                    "seed {seed}, {trail:?}: the claim \"{words}\" does not name what no read \
+                     shows: {named:?}"
+                );
+            }
+        }
+
+        // 6. A check that ends a journal with a result shows it.
+        if matches!(s, Step::Check { .. }) {
+            check_result(&ui, o, &open_before, &format!("seed {seed}, {trail:?}"));
         }
         if matches!(ui.rt.state.sheet(), Sheet::Done(f) if f.verdict == Verdict::MovedOn) {
             o.count("moved on");
@@ -408,7 +696,7 @@ fn case(seed: u64, o: &mut Oracle) {
         }
 
         // 4. An open journal closes the gate and the offer's choices.
-        if any_pending(&ui) {
+        if any_open(&ui) {
             o.count("journal open");
             assert!(
                 !ui.rt.state.can_review() && !ui.has("keep-current") && !ui.has("restore"),
@@ -461,6 +749,10 @@ fn every_send_and_every_claim_is_bound_to_what_the_person_saw() {
         "restore ran",
         "check ran",
         "needs attention",
+        "stopped at ending",
+        "check ended a journal with a result",
+        "unread HiddenPages written, named",
+        "unread Cells written, named",
     ] {
         assert!(o.counts.contains_key(want), "never {want}: {:?}", o.counts);
     }

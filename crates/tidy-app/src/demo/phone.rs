@@ -4,17 +4,20 @@
 //! The sim imports nothing from core. This file connects them: the sim's bytes go to core's
 //! decoders, and every answer is recorded in the phone's [`Looks`], as a real device does.
 
+use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use tidy_core::{
     BundleId, Detail, Device, DeviceError, DeviceInfo, Grid, Looks, PhoneRead, PngBytes,
-    RawInventory, RawMessage, RawMetrics, RawReply, Transport, Udid,
+    RawInventory, RawMessage, RawMetrics, RawReply, Transport, Udid, Written,
 };
 use tidy_engine::{SendError, WriteDevice};
 use tidy_sim::fixture::add_app_predictions_if;
 use tidy_sim::{LookupOptions, NoFaults, Quirks, SbState, SimDevice, SimSession};
+
+use super::parts::{Unwritten, changed};
 
 /// What the Demo phone is called in the device picker. Real phones have no name in `tidy-core`
 /// (it is personal data): the picker shows what discovery gives it.
@@ -44,12 +47,18 @@ struct Script {
     fail_in: Option<usize>,
 }
 
-/// One `setIconState` that reached the phone: the state it went over, and the state it left
-/// before any scripted change. For tests that check what a send was bound to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One `setIconState` that reached the phone: the state it went over, the state it left before
+/// any scripted change, and what it changed of the phone's whole state, read or not. For tests
+/// that check what a send was bound to and what it wrote unseen.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendRecord {
     pub over: PhoneRead,
     pub left: PhoneRead,
+    /// The parts of the phone the send changed ([`super::parts::changed`]).
+    pub changed: BTreeSet<Written>,
+    /// Fields of the phone the send changed that no part covers. Empty unless a send changes
+    /// something it is not meant to.
+    pub unwritten: BTreeSet<Unwritten>,
 }
 
 /// The Demo phone. No file, no network, no real phone.
@@ -330,16 +339,23 @@ impl WriteDevice for DemoPhone {
             .map_err(|e| SendError::NotSent(transport(e)))?;
         self.looks.saw_other();
         let over = state_of(sim.device());
-        let kept = lose.then(|| sim.device().state().clone());
+        let whole = sim.device().state().clone();
+        let kept = lose.then(|| whole.clone());
         let sent = sim.set_icon_state(conn, framed);
         if let Some(state) = kept {
             *sim.device_mut().state_mut() = state;
         }
         let left = state_of(sim.device());
+        let (parts, unwritten) = changed(&whole, sim.device().state());
         self.sent
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(SendRecord { over, left });
+            .push(SendRecord {
+                over,
+                left,
+                changed: parts,
+                unwritten,
+            });
         if let Some(change) = after {
             change(sim.device_mut());
         }

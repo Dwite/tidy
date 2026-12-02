@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use rune::{Drag, Live, Phase, Tx};
 use tidy_core::{
-    DockTile, Folder, FolderKey, Inventory, ItemId, Layout, Outcome, PageKey, PhoneRead, Session,
-    Source, Tile, WireFlags, WriteContext, validate,
+    DockTile, Folder, FolderKey, Inventory, ItemId, Layout, Outcome, PageKey, PhoneRead, Seen,
+    Session, Source, Tile, WireFlags, WriteContext, validate,
 };
 use tidy_engine::{ApplyId, Approval, MemStore, RestoreOffer};
 
@@ -24,7 +24,7 @@ use crate::geo::{self, Rect};
 use crate::labels::{each_item, icon_label, item_key};
 use crate::sheet::{
     Finish, Job, Latest, Review, Sheet, Verdict, Work, finish_checked, finish_for, finish_from,
-    finish_moved_offer, needs_check, warning_text, with_latest,
+    finish_moved_offer, needs_check, problem, unchecked, warning_text, with_latest,
 };
 
 /// Pointer travel before a press becomes a lift.
@@ -85,6 +85,9 @@ struct Attention {
     /// The draft the person approved for the write that made the offer, when this run sent it:
     /// the sheet lists what the phone still lacks of it.
     approved: Option<Layout>,
+    /// How each read of the window that made the offer was judged, when this run saw it: the
+    /// sheet explains an offer from these verdicts, never from a guess.
+    reads: Vec<Seen>,
 }
 
 /// A Restore that ended, waiting for the editor to read the phone again: only that read says
@@ -118,6 +121,9 @@ pub struct Tidy {
     carry: Option<Carry>,
     /// Travel of the held icon, drawn by the frame without running the view (O§12).
     offset: Live<[f32; 2]>,
+    /// The colour of the sheet's "More below" cue: clear unless its middle hides content under
+    /// the bottom edge. Set by the scroll, drawn without running the view.
+    more_below: Live<rune::Color>,
     sheet: Sheet,
     /// The sheet opened on its present body: no other body showed before it.
     sheet_fresh: bool,
@@ -128,8 +134,9 @@ pub struct Tidy {
     applying: Option<(Layout, Layout)>,
     /// The drafts of writes this run sent, by journal name, newest last.
     sent: Vec<(ApplyId, Layout)>,
-    /// The words and the draft of the offer a Restore in flight spends, in case it does not land.
-    restoring: Option<(Finish, Option<Layout>)>,
+    /// The words, the draft and the reads of the offer a Restore in flight spends, in case it
+    /// does not land.
+    restoring: Option<(Finish, Option<Layout>, Vec<Seen>)>,
     /// The outcome of a Restore, waiting for the phone to be read again.
     restored: Option<AfterRestore>,
     /// Lists of the sheet the person expanded past their first lines.
@@ -194,6 +201,7 @@ impl Tidy {
             open_folder: None,
             carry: None,
             offset: Live::new([0.0, 0.0]),
+            more_below: Live::new(rune::Color::TRANSPARENT),
             sheet: Sheet::Closed,
             sheet_fresh: false,
             attention: None,
@@ -308,6 +316,8 @@ impl Tidy {
         self.sheet_fresh = matches!(self.sheet, Sheet::Closed);
         self.sheet = sheet;
         self.expanded.clear();
+        // A new body reports its own scroll; until it does, no cue from the old one shows.
+        self.more_below.set(rune::Color::TRANSPARENT);
     }
 
     /// Whether the person opened the whole of the sheet's list `key`.
@@ -389,6 +399,12 @@ impl Tidy {
     #[must_use]
     pub fn offset(&self) -> &Live<[f32; 2]> {
         &self.offset
+    }
+
+    /// The colour of the sheet's "More below" cue (see `view::approval`).
+    #[must_use]
+    pub fn more_below(&self) -> &Live<rune::Color> {
+        &self.more_below
     }
 
     /// The art of an item, made on first use.
@@ -704,6 +720,7 @@ impl Tidy {
                         .to_owned(),
                 ],
                 problems: Vec::new(),
+                unchecked: unchecked(),
             };
         };
         let draft = session.layout();
@@ -715,17 +732,36 @@ impl Tidy {
         };
         match validate(draft, &cx) {
             Ok(v) => Review {
-                warnings: v.warnings().iter().map(warning_text).collect(),
+                warnings: v.warnings().iter().filter_map(warning_text).collect(),
                 problems: Vec::new(),
+                unchecked: unchecked(),
             },
-            Err(rejection) => Review {
-                warnings: Vec::new(),
-                problems: rejection
-                    .violations()
-                    .iter()
-                    .map(|v| v.reveal().to_string())
-                    .collect(),
-            },
+            Err(rejection) => {
+                let mut labels = std::collections::HashMap::new();
+                for layout in [session.base(), draft] {
+                    each_item(layout, &self.names, |id, label| {
+                        labels.insert(id, label);
+                    });
+                }
+                let label = |id: &ItemId| {
+                    labels.get(id).cloned().unwrap_or_else(|| match id {
+                        ItemId::Display(d) => self
+                            .names
+                            .get(d.as_str())
+                            .map_or_else(|| d.as_str().to_owned(), |n| n.reveal().to_owned()),
+                        _ => "An item".to_owned(),
+                    })
+                };
+                Review {
+                    warnings: Vec::new(),
+                    problems: rejection
+                        .violations()
+                        .iter()
+                        .map(|v| problem(v, &label))
+                        .collect(),
+                    unchecked: Vec::new(),
+                }
+            }
         }
     }
 
@@ -766,29 +802,29 @@ impl Tidy {
             moved.backup = f.backup;
             return Some(moved);
         }
-        // Keys of folders the write made differ between the draft and a read, so the lines
-        // are listed only when the canonical forms differ: the same layout lists nothing.
-        f.differences = a
-            .approved
-            .as_ref()
-            .filter(|approved| tidy_core::canon(session.base()) != tidy_core::canon(approved))
-            .map_or_else(Vec::new, |approved| {
-                changes::lines(session.base(), approved, &self.names)
-                    .into_iter()
-                    .map(|l| l.text)
-                    .collect()
-            });
-        if f.differences.is_empty() {
-            f.differences_note = Some(
-                if a.approved.is_some() {
-                    "The latest read shows the layout you approved, but the reads before it did not agree, so tidy cannot call the write done."
-                } else {
-                    "tidy has no record of the layout you approved for this write, so it cannot list what differs."
-                }
-                .to_owned(),
-            );
-        }
+        // Placement by canonical form: keys of folders the write made differ between the draft
+        // and a read, so placement lines show only when the canonical forms differ. Then every
+        // item whose own keys differ (an app's `bundleVersion`, say), which the canonical form
+        // leaves out and a readback still counts.
+        f.differences = a.approved.as_ref().map_or_else(Vec::new, |approved| {
+            let base = session.base();
+            let placement = if tidy_core::canon(base) == tidy_core::canon(approved) {
+                Vec::new()
+            } else {
+                changes::lines(base, approved, &self.names)
+            };
+            placement
+                .into_iter()
+                .map(|l| l.text)
+                .chain(changes::details(base, approved, &self.names))
+                .collect()
+        });
+        f.differences_note = f
+            .differences
+            .is_empty()
+            .then(|| offer_note(a.approved.is_some(), &a.reads).to_owned());
         f.shows = Some(read);
+        f.unchecked = unchecked();
         Some(f)
     }
 
@@ -849,11 +885,12 @@ impl Tidy {
             offer,
             finish,
             approved,
+            reads,
         }) = self.attention.take()
         else {
             return;
         };
-        self.restoring = Some((finish, approved));
+        self.restoring = Some((finish, approved, reads));
         self.engine.restore(RestoreJob { offer });
         self.show(Sheet::Working(Work {
             job: Job::Restore,
@@ -959,11 +996,15 @@ impl Tidy {
                     Latest::Holds,
                     Job::Restore,
                 );
-                let (words, approved) = self.restoring.take().unzip();
+                let (words, approved, reads) = match self.restoring.take() {
+                    Some((words, approved, reads)) => (Some(words), approved, reads),
+                    None => (None, None, Vec::new()),
+                };
                 self.attention = offer.map(|offer| Attention {
                     offer,
                     finish: words.unwrap_or_else(|| finish.clone()),
-                    approved: approved.flatten(),
+                    approved,
+                    reads,
                 });
                 self.restored = Some(AfterRestore {
                     finish,
@@ -1035,6 +1076,7 @@ impl Tidy {
             offer,
             finish: finish.clone(),
             approved,
+            reads: report.reads().to_vec(),
         });
         let shown = self
             .offer_sheet()
@@ -1129,8 +1171,10 @@ impl Tidy {
         if made_here && let Some(a) = self.attention.as_mut() {
             a.finish = finish.clone();
         }
+        // An offer is shown over the check's own read only: a check whose read failed keeps
+        // its words, since what the phone shows is not known.
         let shown = match self.offer_sheet() {
-            Some(f) if !open => Finish {
+            Some(f) if !open && loaded.is_ok() => Finish {
                 lost: finish.lost.clone(),
                 notes: finish.notes.clone(),
                 ..f
@@ -1152,17 +1196,39 @@ impl Tidy {
             .iter()
             .find(|(id, _)| id == offer.source())
             .map(|(_, l)| l.clone());
-        let finish = match self.attention.take() {
-            Some(a) if a.offer == offer => a.finish,
-            _ => finish_for(&tidy_core::Outcome::Failed(
-                tidy_core::FailKind::RecoveryRequired(tidy_core::Recovery::Changed),
-            )),
+        let (finish, reads) = match self.attention.take() {
+            Some(a) if a.offer == offer => (a.finish, a.reads),
+            _ => (
+                finish_for(&tidy_core::Outcome::Failed(
+                    tidy_core::FailKind::RecoveryRequired(tidy_core::Recovery::Changed),
+                )),
+                Vec::new(),
+            ),
         };
         self.attention = Some(Attention {
             offer,
             finish,
             approved,
+            reads,
         });
+    }
+}
+
+/// Why an offer lists no difference, from the verdicts of the reads that made it.
+fn offer_note(approved: bool, reads: &[Seen]) -> &'static str {
+    if !approved {
+        return "tidy has no record of the layout you approved for this write, so it cannot list what differs.";
+    }
+    match reads.last() {
+        Some(Seen::Match { .. }) => {
+            "The latest read shows the layout you approved, but the reads before it did not agree, so tidy cannot call the write done."
+        }
+        Some(_) => {
+            "The latest read differs from the layout you approved in a way tidy cannot list here."
+        }
+        None => {
+            "tidy did not see the reads that made this offer, and it lists no difference from the layout you approved, so it cannot call the write done."
+        }
     }
 }
 

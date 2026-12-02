@@ -20,7 +20,7 @@ use tidy_core::{
     ApplyConfig, BackupId, Backups, BundleId, Conflict, Device, DeviceError, DeviceInfo,
     HelperList, Inventory, Looks, Outcome, PageUuid, PhoneRead, PngBytes, PrivateText,
     RawInventory, RawMetrics, RawReply, ReadbackPolicy, Session, Udid, WireFlags, decode_inventory,
-    pending,
+    unended,
 };
 use tidy_engine::{
     ApplyId, ApplyRequest, Approval, Host, Journals, MemBackups, MemStore, RecoverError, Recovered,
@@ -129,7 +129,7 @@ pub struct Reconciled {
     /// A write stays open: recovery could not run (another writer holds the phone, or the store
     /// failed), or a journal stays pending. Writes wait for Check Phone.
     pub open: bool,
-    /// How each write that was pending before this recovery ended, oldest first, when its
+    /// How each write that was open before this recovery ended, oldest first, when its
     /// journal closed.
     pub closed: Vec<Closed>,
     /// The offers the journals hold open now, oldest first.
@@ -580,12 +580,13 @@ fn run(
     }
 }
 
-/// Whether the journal `id` is open: it has an intent and no end, or it cannot be read. A write
-/// that never began a journal (refused before its intent) has none, and is not open.
+/// Whether the journal `id` is open: it has an intent and no end (pending, or closing with an
+/// `ending` line and no end), or it cannot be read. A write that never began a journal (refused
+/// before its intent) has none, and is not open.
 fn journal_open(journals: &dyn Journals, udid: &Udid, id: &ApplyId) -> bool {
     journals
         .records(udid, id)
-        .map_or(true, |records| pending(&records).is_some())
+        .map_or(true, |records| unended(&records).is_some())
 }
 
 async fn apply_one<D: WriteDevice>(
@@ -672,8 +673,9 @@ async fn restore_one<D: WriteDevice>(
     }
 }
 
-/// Run a recovery and sort what it found for the app. Each journal pending before it names the
-/// state its outcome stands for, from its intent: a content on the write's grid.
+/// Run a recovery and sort what it found for the app. Each journal open before it, pending or
+/// closing, names the state its outcome stands for, from its intent: a content on the write's
+/// grid. Recovery finishes a closing journal with the end it fixed, and that result shows too.
 async fn reconcile<D: WriteDevice>(
     dev: &Watched<D>,
     journals: &dyn Journals,
@@ -681,12 +683,12 @@ async fn reconcile<D: WriteDevice>(
     udid: &Udid,
     config: &ApplyConfig,
 ) -> Reconciled {
-    let was_pending: HashMap<ApplyId, (PhoneRead, PhoneRead)> = journals
+    let was_open: HashMap<ApplyId, (PhoneRead, PhoneRead)> = journals
         .applies(udid)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|id| {
-            let p = pending(&journals.records(udid, &id).ok()?)?;
+            let p = unended(&journals.records(udid, &id).ok()?)?;
             let on_grid = |content| PhoneRead {
                 content,
                 grid: p.grid,
@@ -712,7 +714,7 @@ async fn reconcile<D: WriteDevice>(
         ..
     } in recovered
     {
-        if let (true, Some(&(before, target))) = (ended, was_pending.get(&apply)) {
+        if let (true, Some(&(before, target))) = (ended, was_open.get(&apply)) {
             let holds = match outcome {
                 Outcome::Verified { .. } | Outcome::Restored { .. } => Some(target),
                 Outcome::NotApplied => Some(before),
@@ -773,7 +775,11 @@ async fn refresh_one<D: WriteDevice>(dev: &Watched<D>, mut session: Session) -> 
 mod tests {
     use std::collections::HashSet;
 
-    use super::page_ids;
+    use super::{journal_open, page_ids};
+    use tidy_core::{
+        ApplyConfig, BackupId, ContentDigest, Ended, GridDigest, Record, Udid, WriteKind,
+    };
+    use tidy_engine::{ApplyId, MemStore};
 
     #[test]
     fn page_ids_of_two_applies_never_repeat() {
@@ -784,6 +790,45 @@ mod tests {
                 let id = next();
                 assert!(seen.insert(id.as_str().to_owned()), "a page id came twice");
             }
+        }
+    }
+
+    /// P2-a (r4): a journal with an `ending` line and no end is open: its end is fixed but not
+    /// written, so no new write may start until Check Phone finishes it.
+    #[test]
+    fn a_journal_with_an_ending_and_no_end_is_open() {
+        let udid = Udid::parse("00000000-0000000000000001").expect("a udid");
+        let id = ApplyId::parse("apply-1").expect("an id");
+        let intent = Record::Intent {
+            kind: WriteKind::Apply,
+            source: None,
+            backup: BackupId::parse("b").expect("a backup id"),
+            payload: [3; 32],
+            before: ContentDigest::from_hex(&"01".repeat(32)).expect("hex"),
+            target: ContentDigest::from_hex(&"02".repeat(32)).expect("hex"),
+            grid: GridDigest::from_hex(&"05".repeat(32)).expect("hex"),
+            pins_only: false,
+            limits: Vec::new(),
+            settle: ApplyConfig::default().settle_policy(),
+        };
+        let store = MemStore::new();
+        for (tail, open) in [
+            (Vec::new(), true),
+            (vec![Record::Ending(Ended::Verified)], true),
+            (
+                vec![
+                    Record::Ending(Ended::Verified),
+                    Record::End(Ended::Verified),
+                ],
+                false,
+            ),
+        ] {
+            let text: String = std::iter::once(&intent)
+                .chain(&tail)
+                .map(Record::encode)
+                .collect();
+            store.set_journal_bytes(&udid, &id, text.into_bytes());
+            assert_eq!(journal_open(&store, &udid, &id), open, "{tail:?}");
         }
     }
 }

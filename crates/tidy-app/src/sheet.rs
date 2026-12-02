@@ -8,8 +8,15 @@
 //! A result names two facts apart ([`Finish::result`], [`Finish::latest`]): what the write did,
 //! as its journal closed it, and whether the editor's latest read still shows that state. The
 //! sheet never calls a write landed or restored when a later read shows another state.
+//!
+//! A send writes parts of the Home Screen that no read shows ([`Written::unread`]): where icons
+//! sit on a page, hidden pages, a stack's widget, icon dates. Every sheet that leads to a send
+//! (the review before Apply, a Restore offer) names them before the click, and every result
+//! that claims a state names them with it ([`Review::unchecked`], [`Finish::unchecked`]).
 
-use tidy_core::{AbortReason, FailKind, Outcome, PhoneRead, Recovery, Seen, Unverifiable, Warning};
+use tidy_core::{
+    AbortReason, FailKind, ItemId, Outcome, PhoneRead, Recovery, Seen, Violation, Warning, Written,
+};
 use tidy_engine::Report;
 
 use crate::engine::Stage;
@@ -33,7 +40,17 @@ pub struct Review {
     /// Things the write may change on its own. They do not block.
     pub warnings: Vec<String>,
     /// Reasons the phone would refuse the layout. Apply stays off while there is one.
-    pub problems: Vec<String>,
+    pub problems: Vec<Problem>,
+    /// What the write may change that no read can check: named before Apply.
+    pub unchecked: Vec<Written>,
+}
+
+/// A reason the phone would refuse the layout: a sentence with the names a person knows, and
+/// the raw id and rule code behind it, shown smaller. No `Debug`: both hold names and ids (G17).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub text: String,
+    pub code: String,
 }
 
 /// What the engine is doing for the sheet.
@@ -100,6 +117,9 @@ pub struct Finish {
     /// is the Restore offer's `seen`. Restore runs only from a sheet that has it, over exactly
     /// that state. `None`: the sheet shows no state a Restore may send over.
     pub shows: Option<PhoneRead>,
+    /// The parts no read shows: on a Restore offer, what the Restore may change unchecked; on a
+    /// result, what its reads did not check.
+    pub unchecked: Vec<Written>,
 }
 
 /// What the editor's latest read says of a result's state.
@@ -126,39 +146,115 @@ impl Latest {
     }
 }
 
-/// A validation warning in words.
+/// A validation warning in words. `None` for a warning a line of [`unchecked`] already says
+/// (hidden pages show again, pins cannot be checked): the review names those for every write.
 #[must_use]
-pub fn warning_text(w: &Warning) -> String {
-    match w {
+pub fn warning_text(w: &Warning) -> Option<String> {
+    Some(match w {
         Warning::GapsMayClose { pages } => format!(
             "Empty spots on {} page{} may close up.",
             pages.len(),
             plural(pages.len())
         ),
-        Warning::HiddenPagesShown => "Pages hidden on the phone will show again.".to_owned(),
+        Warning::HiddenPagesShown | Warning::PinsUnverifiable => return None,
         Warning::StackSelectionMayReset { stacks } => format!(
             "{} widget stack{} may forget which widget shows.",
             stacks.len(),
             plural(stacks.len())
         ),
-        Warning::PinsUnverifiable => "Pinned spots cannot be checked after the write.".to_owned(),
         Warning::GridFromDefaults => {
             "The grid size is a default, not read from the phone.".to_owned()
         }
         _ => "tidy noted something about this write that it cannot show here.".to_owned(),
+    })
+}
+
+/// A refusal in words: the sentence names the item as the person knows it (`label`), and the
+/// code keeps the raw id and the rule, for someone who needs them.
+#[must_use]
+pub fn problem(v: &Violation, label: &dyn Fn(&ItemId) -> String) -> Problem {
+    let app = |d: &tidy_core::DisplayId| label(&ItemId::Display(d.clone()));
+    let text = match v {
+        Violation::NotInstalled(d) => {
+            format!(
+                "{} is not installed on the phone, so the phone would drop it.",
+                app(d)
+            )
+        }
+        Violation::HelperPlaced(d) => {
+            format!("{} is a hidden helper app and cannot go on a page.", app(d))
+        }
+        Violation::DuplicateId(d) => format!("{} would be on the Home Screen twice.", app(d)),
+        Violation::LibraryIconMismatch(d) => format!(
+            "{} is not in the form the App Library gives, so the phone would change it.",
+            app(d)
+        ),
+        Violation::WebItemRemoved(i) => format!(
+            "{} would leave the Home Screen, and a web clip cannot go to the App Library.",
+            label(i)
+        ),
+        Violation::ItemCreated(i) => {
+            format!(
+                "{} is new here and is not an app from the App Library.",
+                label(i)
+            )
+        }
+        Violation::WidgetCreated(i) => {
+            format!(
+                "{} would be a new widget. tidy only moves widgets.",
+                label(i)
+            )
+        }
+        Violation::PinNotPinnable(i) => format!("{} cannot be pinned.", label(i)),
+        Violation::OpaqueMoved(i) => format!("{} must stay where it is.", label(i)),
+        Violation::OverWriteLimit(i) => format!("{} is too large to send.", label(i)),
+        Violation::NotKept { item, .. } => {
+            format!("The phone would not keep {} as tidy sends it.", label(item))
+        }
+        other => {
+            let raw = other.reveal().to_string();
+            let mut c = raw.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or(raw)
+        }
+    };
+    Problem {
+        text,
+        code: v.reveal().to_string(),
+    }
+}
+
+/// The parts of the Home Screen a send writes that no read shows: a sheet that leads to a send
+/// names each, and so does a result that claims a state.
+#[must_use]
+pub fn unchecked() -> Vec<Written> {
+    Written::unread().collect()
+}
+
+/// A part no read shows, in words: what tidy cannot check, and what a send does to it. `None`
+/// for a part a read shows.
+#[must_use]
+pub fn unread_text(w: Written) -> Option<&'static str> {
+    match w {
+        Written::Items | Written::Library => None,
+        Written::Cells => Some(
+            "Where icons sit on a page: a read gives their order, not empty or pinned spots. A send can move icons to close gaps.",
+        ),
+        Written::HiddenPages => Some(
+            "Hidden pages: a read shows a hidden page as a normal one, and a send shows every page again.",
+        ),
+        Written::StackChoice => {
+            Some("Which widget a stack shows: a read does not check it, and a send can reset it.")
+        }
+        Written::IconDates => Some(
+            "Icon dates iOS keeps for itself: a read does not compare them, and a send can round them to the second.",
+        ),
     }
 }
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
-}
-
-fn unverified_text(u: Unverifiable) -> &'static str {
-    match u {
-        Unverifiable::Pins => "Pinned spots cannot be read back, so they are not checked.",
-        Unverifiable::HiddenPages => "Hidden pages read as normal pages, so they are not checked.",
-        Unverifiable::StackSelection => "Which widget a stack shows cannot be read back.",
-    }
 }
 
 fn abort_text(reason: &AbortReason) -> (&'static str, &'static str) {
@@ -215,6 +311,7 @@ fn finish(verdict: Verdict, title: &str, detail: &str) -> Finish {
         lost: Vec::new(),
         backup: None,
         shows: None,
+        unchecked: Vec::new(),
     }
 }
 
@@ -301,9 +398,12 @@ pub fn with_latest(mut f: Finish, outcome: &Outcome, latest: Latest, job: Job) -
         _ => return f,
     };
     f.result = Some(format!("{word} result: {result}"));
+    f.unchecked = unchecked();
     f.latest = Some(
         match latest {
-            Latest::Holds => "Phone now: the latest read still shows it.",
+            Latest::Holds => {
+                "Phone now: the latest read still shows the same icons, order and grid."
+            }
             Latest::Differs => "Phone now: the latest read shows a different Home Screen.",
             Latest::Unread => "Phone now: unconfirmed. tidy could not read the phone after that.",
         }
@@ -367,18 +467,13 @@ pub fn finish_moved_offer() -> Finish {
 #[must_use]
 pub fn finish_for(outcome: &Outcome) -> Finish {
     match outcome {
-        Outcome::Verified {
-            tolerated,
-            unverified,
-            ..
-        } => {
+        Outcome::Verified { tolerated, .. } => {
             let mut f = finish(
                 Verdict::Verified,
                 "Applied and verified",
-                "The phone shows your new Home Screen. tidy read it back and it matches.",
+                "tidy read the phone back: its icons, their order and the grid match your new layout.",
             );
-            f.notes
-                .extend(unverified.iter().map(|u| unverified_text(*u).to_owned()));
+            f.unchecked = unchecked();
             if !tolerated.is_empty() {
                 f.notes.push(format!(
                     "The phone adjusted {} thing{} on its own. tidy allowed it.",
@@ -388,29 +483,27 @@ pub fn finish_for(outcome: &Outcome) -> Finish {
             }
             f
         }
-        Outcome::Restored {
-            tolerated,
-            unverified,
-            ..
-        } => {
+        Outcome::Restored { tolerated, .. } => {
             let mut f = finish(
                 Verdict::Restored,
                 "Backup restored",
-                "The phone shows the Home Screen it had before the write.",
+                "tidy read the phone back: its icons, their order and the grid match the backup.",
             );
-            f.notes
-                .extend(unverified.iter().map(|u| unverified_text(*u).to_owned()));
+            f.unchecked = unchecked();
             if !tolerated.is_empty() {
                 f.notes
                     .push("The phone adjusted a few things on its own.".to_owned());
             }
             f
         }
-        Outcome::AlreadyApplied => finish(
-            Verdict::AlreadyApplied,
-            "Nothing to apply",
-            "The phone already shows this Home Screen. Nothing was sent.",
-        ),
+        Outcome::AlreadyApplied => Finish {
+            unchecked: unchecked(),
+            ..finish(
+                Verdict::AlreadyApplied,
+                "Nothing to apply",
+                "The phone already shows these icons in this order on this grid. Nothing was sent.",
+            )
+        },
         Outcome::NotApplied => finish(
             Verdict::NotApplied,
             "Not applied",
@@ -465,7 +558,7 @@ pub fn finish_checked(outcome: Option<&Outcome>, latest: Latest, open: bool) -> 
                 ..finish(
                     Verdict::Verified,
                     "The write landed",
-                    "tidy read the phone: it shows the Home Screen you approved.",
+                    "tidy read the phone: its icons, their order and the grid match the Home Screen you approved.",
                 )
             },
             o,

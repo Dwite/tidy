@@ -250,3 +250,237 @@ fn a_keep_that_is_not_recorded_asks_for_check_phone() {
     assert!(ui.has("restore"), "the journal still holds the offer");
     assert_eq!(ui.phone.sends(), 1);
 }
+
+// ---- review r4 ----------------------------------------------------------------------------
+
+/// Every label of the window and the ended sheet's words, in lower case.
+fn words(ui: &Ui) -> String {
+    let mut out: Vec<String> = ui
+        .rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.label)
+        .collect();
+    if let Sheet::Done(f) = ui.rt.state.sheet() {
+        out.extend([f.title.clone(), f.detail.clone()]);
+        out.extend(f.notes.iter().cloned());
+        out.extend(f.latest.iter().cloned());
+    }
+    out.join("\n").to_lowercase()
+}
+
+/// The phone hides page `i` (from 0): a read shows it as before.
+fn hide_page(i: usize) -> impl FnOnce(&mut tidy_sim::SimDevice) {
+    move |d| d.state_mut().pages[i].hidden = true
+}
+
+/// The page that holds the lone widget stack moves it from its first cell to cell 4: a read
+/// shows the same list.
+fn move_stack(d: &mut tidy_sim::SimDevice) {
+    let page = d
+        .state_mut()
+        .pages
+        .iter_mut()
+        .find(|p| {
+            p.slots.len() == 1
+                && matches!(&p.slots[0].icon.kind, tidy_sim::model::IconKind::Widget(w) if w.stack)
+        })
+        .expect("the stack page");
+    page.slots[0].cell = 4;
+}
+
+/// P1 (r4): the offer is open; on the phone a page is hidden and the stack moves to cell 4.
+/// The read is the same, so tidy cannot see either change: the offer names both before the
+/// click, and the Restore's result claims only what its reads checked.
+#[test]
+fn a_restore_offer_names_what_a_read_cannot_check() {
+    let mut ui = needs_attention();
+    let shown = ui.phone.observe();
+    ui.phone.edit(hide_page(1));
+    ui.phone.edit(move_stack);
+    assert_eq!(ui.phone.observe(), shown, "a read shows neither change");
+    let before = words(&ui);
+    for part in ["hidden pages", "where icons sit"] {
+        assert!(
+            before.contains(part),
+            "the offer does not name {part}:\n{before}"
+        );
+    }
+    ui.click("restore");
+    done(&mut ui, "the restore ends");
+    assert_eq!(
+        ui.phone.sends(),
+        2,
+        "the Restore sent over the read it showed"
+    );
+    let after = words(&ui);
+    for part in ["hidden pages", "where icons sit"] {
+        assert!(
+            after.contains(part),
+            "the result does not name {part}:\n{after}"
+        );
+    }
+}
+
+/// P1 (r4): recovery's reads match the target, then a page is hidden before the check's own
+/// read. The read cannot show it: the sheet names what it did not check, and its "Phone now"
+/// line claims only what a read shows.
+#[test]
+fn a_check_names_what_its_read_cannot_show() {
+    let mut ui = unconfirmed(exact_phone());
+    ui.phone.speak_again();
+    ui.phone.interfere_after_reads(2, hide_page(1));
+    ui.click("check-phone");
+    done(&mut ui, "the check ends");
+    assert_eq!(verdict(&ui), Some(Verdict::Verified));
+    let w = words(&ui);
+    for part in ["hidden pages", "where icons sit"] {
+        assert!(w.contains(part), "the check does not name {part}:\n{w}");
+    }
+    let latest = ui.element("fact-latest").and_then(|e| e.label);
+    assert!(
+        latest.as_deref().is_some_and(|l| l.contains("icons")),
+        "{latest:?}"
+    );
+}
+
+/// The journal of the newest apply, cut back to its intent and an `ending <word>` line: an apply
+/// stopped after it fixed its end and before it wrote it.
+fn stop_at_ending(ui: &Ui, ended: tidy_core::Ended) {
+    use tidy_core::Device as _;
+    use tidy_engine::Journals as _;
+    let udid = ui.phone.info().udid.clone();
+    let id = ui
+        .store
+        .applies(&udid)
+        .expect("the store")
+        .into_iter()
+        .max_by_key(|a| {
+            a.as_str()
+                .trim_start_matches("apply-")
+                .parse::<u64>()
+                .unwrap_or(0)
+        })
+        .expect("an apply");
+    let records = ui.store.records(&udid, &id).expect("the journal");
+    let bytes = format!(
+        "{}{}",
+        records[0].encode(),
+        tidy_core::Record::Ending(ended).encode()
+    );
+    ui.store.set_journal_bytes(&udid, &id, bytes.into_bytes());
+    let cut = ui.store.records(&udid, &id).expect("the cut journal");
+    assert!(tidy_core::closing(&cut).is_some(), "{cut:?}");
+}
+
+/// P2-a (r4): a verified apply stops at `ending verified`; the phone changes; Check Phone
+/// finishes the journal with its fixed outcome. The sheet shows that result and that the phone
+/// shows another Home Screen now, not a bare "Phone checked".
+#[test]
+fn a_check_that_finishes_a_closing_journal_shows_its_result() {
+    let mut ui = Ui::on(exact_phone(), false);
+    ui.edit(tidy_app::scenes::edited);
+    ui.click("review");
+    ui.click("apply");
+    done(&mut ui, "the apply ends");
+    assert_eq!(verdict(&ui), Some(Verdict::Verified));
+    ui.escape();
+    stop_at_ending(&ui, tidy_core::Ended::Verified);
+    ui.phone.edit(swap_first_two);
+    ui.edit(tidy_app::state::Tidy::check_phone);
+    done(&mut ui, "the check ends");
+    let result = ui.element("fact-result").and_then(|e| e.label);
+    assert!(
+        result.as_deref().is_some_and(|r| r.contains("Verified")),
+        "{}: {result:?}",
+        headline(&ui)
+    );
+    assert_eq!(verdict(&ui), Some(Verdict::MovedOn), "{}", headline(&ui));
+    assert_eq!(ui.phone.sends(), 1);
+}
+
+/// P2-a (r4): an offer is open and the check's own read fails. The sheet keeps the failed
+/// read's headline: what the phone shows is not known, so it shows no offer over it.
+#[test]
+fn a_failed_check_read_keeps_its_headline_over_an_open_offer() {
+    let mut ui = needs_attention();
+    ui.escape();
+    ui.phone.fail_read(1);
+    ui.edit(tidy_app::state::Tidy::check_phone);
+    done(&mut ui, "the check ends");
+    assert_eq!(
+        verdict(&ui),
+        Some(Verdict::Unconfirmed),
+        "{}",
+        headline(&ui)
+    );
+    assert!(
+        headline(&ui).contains("could not read"),
+        "{}",
+        headline(&ui)
+    );
+    assert!(!ui.has("restore") && !ui.has("keep-current"));
+    assert_eq!(ui.phone.sends(), 1);
+}
+
+/// P2-b (r4): one move, then a dock app's `bundleVersion` changes before both readbacks. Both
+/// reads show the same mismatch. The offer lists that difference and never says the reads
+/// disagreed.
+#[test]
+fn an_offer_over_a_metadata_change_names_it() {
+    let mut ui = Ui::on(exact_phone(), false);
+    ui.edit(|t| common::move_many(t, 1));
+    ui.phone.interfere_after_send(|d| {
+        d.state_mut().dock[0]
+            .raw
+            .insert("bundleVersion".to_owned(), "99.9".into());
+    });
+    ui.click("review");
+    ui.click("apply");
+    done(&mut ui, "the apply ends");
+    assert_eq!(
+        verdict(&ui),
+        Some(Verdict::NeedsAttention),
+        "{}",
+        headline(&ui)
+    );
+    let Sheet::Done(f) = ui.rt.state.sheet() else {
+        unreachable!()
+    };
+    let note = f.differences_note.clone().unwrap_or_default();
+    assert!(!note.contains("did not agree"), "{note}");
+    assert!(
+        f.differences
+            .iter()
+            .any(|l| l.contains("Calls") && l.contains("bundleVersion")),
+        "{:?} / {note}",
+        f.differences
+    );
+}
+
+/// Visual (r4): a refusal names the app as the person knows it; the raw id and the rule code
+/// follow on a smaller line.
+#[test]
+fn a_refusal_names_the_app_and_keeps_the_code_secondary() {
+    let mut ui = Ui::on(common::phone_missing_apps(), false);
+    ui.edit(tidy_app::scenes::edited);
+    ui.click("review");
+    ui.settle();
+    let line = ui
+        .element("problem-0")
+        .and_then(|e| e.label)
+        .unwrap_or_default();
+    assert!(!line.contains("app.tidy.demo"), "{line}");
+    assert!(line.contains("is not installed on the phone"), "{line}");
+    let Sheet::Review(r) = ui.rt.state.sheet() else {
+        panic!("the review is open")
+    };
+    let code = &r.problems[0].code;
+    assert!(
+        code.contains("app.tidy.demo") && code.contains("(P4)"),
+        "{code}"
+    );
+    assert!(ui.has("problem-0-code"));
+    assert!(ui.has("more-below"), "the footer holds the scroll cue");
+}
