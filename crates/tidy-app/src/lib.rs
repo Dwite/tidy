@@ -15,5 +15,13 @@
     clippy::unused_async_trait_impl
 )]
 
+pub mod aim;
+pub mod art;
+pub mod changes;
 pub mod demo;
 pub mod engine;
+pub mod geo;
+pub mod labels;
+pub mod scenes;
+pub mod sheet;
+pub mod state;

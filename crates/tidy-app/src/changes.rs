@@ -1,0 +1,82 @@
+//! The change list: the diff from the phone's layout to the draft, one readable line each.
+//!
+//! The words come from `tidy-core` (`Change::describe`). This module adds what the list needs to
+//! draw: a kind for the glyph, and the item a line is about.
+
+use tidy_core::{Change, ItemId, Layout, Names, diff};
+
+use crate::engine::AppNames;
+use crate::labels::each_item;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// An item changed container or page.
+    Move,
+    /// An item moved inside its container.
+    Reorder,
+    /// An app went to, or came from, the App Library.
+    Library,
+    Folder,
+    Page,
+    Pin,
+    /// Anything tidy cannot show in detail.
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeLine {
+    pub kind: ChangeKind,
+    /// The sentence, with names quoted by `describe`.
+    pub text: String,
+    /// The item the change is about, when there is one.
+    pub item: Option<ItemId>,
+}
+
+fn kind_of(change: &Change) -> (ChangeKind, Option<ItemId>) {
+    match change {
+        Change::Moved { item, .. } => (ChangeKind::Move, Some(item.clone())),
+        Change::Reordered { item, .. } => (ChangeKind::Reorder, Some(item.clone())),
+        Change::ToLibrary { item, .. } | Change::FromLibrary { item, .. } => {
+            (ChangeKind::Library, Some(item.clone()))
+        }
+        Change::Removed { item, .. } | Change::Added { item, .. } | Change::Edited { item, .. } => {
+            (ChangeKind::Other, Some(item.clone()))
+        }
+        Change::FolderCreated { key, .. }
+        | Change::FolderRenamed { key, .. }
+        | Change::FolderEdited { key, .. }
+        | Change::FolderDissolved { key, .. } => (ChangeKind::Folder, Some(ItemId::Folder(*key))),
+        Change::PageCount { .. } | Change::PageAdded { .. } | Change::PageEdited { .. } => {
+            (ChangeKind::Page, None)
+        }
+        Change::Pinned { item, .. } | Change::Unpinned { item, .. } => {
+            (ChangeKind::Pin, Some(item.clone()))
+        }
+        Change::DockEdited => (ChangeKind::Other, None),
+    }
+}
+
+/// The lines for `base` to `draft`, in the order `diff` gives.
+#[must_use]
+pub fn lines(base: &Layout, draft: &Layout, names: &AppNames) -> Vec<ChangeLine> {
+    let set = diff(base, draft);
+    if set.is_empty() {
+        return Vec::new();
+    }
+    let mut n = Names::for_layouts(base, draft);
+    for layout in [base, draft] {
+        each_item(layout, names, |id, label| {
+            n = std::mem::take(&mut n).with_label(id, label);
+        });
+    }
+    set.iter()
+        .map(|c| {
+            let (kind, item) = kind_of(c);
+            ChangeLine {
+                kind,
+                text: c.describe(&n),
+                item,
+            }
+        })
+        .collect()
+}

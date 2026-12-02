@@ -1,0 +1,706 @@
+//! The editor's state, and every way the person changes it.
+//!
+//! A handler here does arithmetic and pure edits only. A device call goes through the engine
+//! thread ([`crate::engine`]) and comes back as an [`Event`] that `poll` applies.
+
+use std::sync::Arc;
+
+use rune::{Drag, Live, Phase, Tx};
+use tidy_core::{DockTile, Folder, FolderKey, ItemId, Layout, PageKey, Session, Tile};
+
+use crate::aim::{self, Aim, Refusal, Scene, Target};
+use crate::art::IconCache;
+use crate::changes::{self, ChangeLine};
+use crate::demo::{DEMO_NAME, DemoPhone};
+use crate::engine::{
+    AppNames, Applied, ApplyJob, Backend, EngineHandle, Event, LoadError, Refreshed, RestoreJob,
+    Restored, Stage, demo_config, load_blocking,
+};
+use crate::geo::{self, Rect};
+use crate::labels::{each_item, icon_label, item_key};
+use crate::sheet::{Finish, Sheet, Work, finish_from};
+
+/// Pointer travel before a press becomes a lift.
+const LIFT_DISTANCE: f32 = 4.0;
+/// How long the pointer rests on an icon before the drop makes a folder.
+pub const MERGE_DWELL: f64 = 0.45;
+/// How long the pointer rests at a screen edge before the page turns.
+pub const EDGE_DWELL: f64 = 0.7;
+/// The strip at each side of the screen that turns the page.
+const EDGE: f32 = geo::SCREEN_W * 0.07;
+/// How long a notice shows.
+const NOTICE_SECONDS: f64 = 3.2;
+
+/// Where a held icon rests, so a wait can end in an action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Zone {
+    /// Over an icon the held one could merge with.
+    Tile(ItemId),
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hover {
+    pub zone: Option<Zone>,
+    pub since: f64,
+    pub armed: bool,
+}
+
+/// An icon the pointer holds.
+pub struct Carry {
+    pub item: ItemId,
+    /// The tile box at the press, in screen points. The held tile stays laid out here, and a live
+    /// offset moves it with the pointer.
+    pub origin: Rect,
+    grab: [f32; 2],
+    pub pointer: [f32; 2],
+    pub lifted: bool,
+    pub target: Option<Target>,
+    pub preview: Option<Layout>,
+    pub refusal: Option<Refusal>,
+    pub hover: Hover,
+}
+
+/// A short message under the phone: why a drop was refused.
+pub struct Notice {
+    pub text: &'static str,
+    due: f64,
+}
+
+/// The editor.
+pub struct Tidy {
+    backend: Backend,
+    engine: EngineHandle,
+    readbacks: u8,
+    /// `None` while the engine holds it for an apply, a Restore or a refresh.
+    session: Option<Session>,
+    names: AppNames,
+    base: Layout,
+    draft: Layout,
+    lines: Vec<ChangeLine>,
+    can_undo: bool,
+    can_redo: bool,
+    art: IconCache,
+    page: usize,
+    open_folder: Option<FolderKey>,
+    carry: Option<Carry>,
+    /// Travel of the held icon, drawn by the frame without running the view (O§12).
+    offset: Live<[f32; 2]>,
+    sheet: Sheet,
+    /// The outcome of a Restore, waiting for the phone to be read again.
+    restored: Option<Finish>,
+    notice: Option<Notice>,
+    load_error: Option<LoadError>,
+    clock: f64,
+}
+
+impl Default for Tidy {
+    fn default() -> Self {
+        Self::demo()
+    }
+}
+
+impl Tidy {
+    /// The app on the Demo phone, with the apply paced for a person to watch.
+    #[must_use]
+    pub fn demo() -> Self {
+        Self::on(Backend::Demo(Arc::new(DemoPhone::new())), &demo_config())
+    }
+
+    /// The app on `backend`. The phone is read before the first frame: for Demo it is in memory.
+    #[must_use]
+    pub fn on(backend: Backend, config: &tidy_core::ApplyConfig) -> Self {
+        let loaded = load_blocking(&backend);
+        let engine = EngineHandle::spawn(backend.clone(), *config);
+        let mut tidy = Self {
+            backend,
+            engine,
+            readbacks: config.readbacks.max(1),
+            session: None,
+            names: AppNames::new(),
+            base: empty_layout(),
+            draft: empty_layout(),
+            lines: Vec::new(),
+            can_undo: false,
+            can_redo: false,
+            art: IconCache::default(),
+            page: 0,
+            open_folder: None,
+            carry: None,
+            offset: Live::new([0.0, 0.0]),
+            sheet: Sheet::Closed,
+            restored: None,
+            notice: None,
+            load_error: None,
+            clock: 0.0,
+        };
+        match loaded {
+            Ok(loaded) => {
+                tidy.names = loaded.names;
+                tidy.session = Some(loaded.session);
+                tidy.sync();
+            }
+            Err(e) => tidy.load_error = Some(e),
+        }
+        tidy
+    }
+
+    /// The window's waker, so the engine can wake `poll`.
+    pub fn set_waker(&self, waker: rune::Waker) {
+        self.engine.set_waker(waker);
+    }
+
+    // ---- reading ---------------------------------------------------------------------------
+
+    /// The device picker's one entry today.
+    #[must_use]
+    pub fn device_name(&self) -> &'static str {
+        match self.backend {
+            Backend::Demo(_) => DEMO_NAME,
+        }
+    }
+
+    /// The layout the phone showed at the last read.
+    #[must_use]
+    pub fn base(&self) -> &Layout {
+        &self.base
+    }
+
+    /// The layout the person is building.
+    #[must_use]
+    pub fn draft(&self) -> &Layout {
+        &self.draft
+    }
+
+    /// The layout to draw: the draft, with the held icon moved to where it would land.
+    #[must_use]
+    pub fn shown(&self) -> &Layout {
+        self.carry
+            .as_ref()
+            .and_then(|c| c.preview.as_ref())
+            .unwrap_or(&self.draft)
+    }
+
+    #[must_use]
+    pub fn lines(&self) -> &[ChangeLine] {
+        &self.lines
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.can_undo && self.session.is_some()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.can_redo && self.session.is_some()
+    }
+
+    #[must_use]
+    pub fn page(&self) -> usize {
+        self.page
+    }
+
+    #[must_use]
+    pub fn page_count(&self) -> usize {
+        self.draft.pages().len()
+    }
+
+    #[must_use]
+    pub fn open_folder(&self) -> Option<FolderKey> {
+        self.open_folder
+    }
+
+    #[must_use]
+    pub fn carry(&self) -> Option<&Carry> {
+        self.carry.as_ref().filter(|c| c.lifted)
+    }
+
+    #[must_use]
+    pub fn sheet(&self) -> &Sheet {
+        &self.sheet
+    }
+
+    #[must_use]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().map(|n| n.text)
+    }
+
+    #[must_use]
+    pub fn load_error(&self) -> Option<LoadError> {
+        self.load_error
+    }
+
+    #[must_use]
+    pub fn readbacks(&self) -> u8 {
+        self.readbacks
+    }
+
+    #[must_use]
+    pub fn names(&self) -> &AppNames {
+        &self.names
+    }
+
+    /// The live offset of the held tile.
+    #[must_use]
+    pub fn offset(&self) -> &Live<[f32; 2]> {
+        &self.offset
+    }
+
+    /// The art of an item, made on first use.
+    pub fn art(&mut self, id: &ItemId, label: &str) -> crate::art::IconArt {
+        self.art.get(id, &item_key(id), label).clone()
+    }
+
+    /// The art of an item already shown.
+    #[must_use]
+    pub fn art_of(&self, id: &ItemId) -> Option<&crate::art::IconArt> {
+        self.art.peek(id)
+    }
+
+    /// Whether the page of `key` differs from the phone's: for the sidebar's dot.
+    #[must_use]
+    pub fn page_changed(&self, key: PageKey) -> bool {
+        let Some(page) = self.draft.pages().iter().find(|p| p.key() == key) else {
+            return false;
+        };
+        match self.base.pages().iter().find(|p| p.key() == key) {
+            Some(before) => !Arc::ptr_eq(before, page) && **before != **page,
+            None => true,
+        }
+    }
+
+    /// The folder `key` in the draft.
+    #[must_use]
+    pub fn folder(&self, key: FolderKey) -> Option<&Folder> {
+        find_folder(&self.draft, key)
+    }
+
+    /// The folder `key` in what is shown.
+    #[must_use]
+    pub fn shown_folder(&self, key: FolderKey) -> Option<&Folder> {
+        find_folder(self.shown(), key)
+    }
+
+    // ---- state kept in step with the session -----------------------------------------------
+
+    /// Take the session's layouts and rebuild what depends on them. Run after every edit.
+    pub fn sync(&mut self) {
+        let Some(session) = &self.session else { return };
+        self.draft = session.layout().clone();
+        self.base = session.base().clone();
+        self.can_undo = session.can_undo();
+        self.can_redo = session.can_redo();
+        self.lines = changes::lines(&self.base, &self.draft, &self.names);
+        let art = &mut self.art;
+        each_item(&self.draft, &self.names, |id, label| {
+            art.get(&id, &item_key(&id), &label);
+        });
+        let pages = self.draft.pages().len();
+        self.page = self.page.min(pages.saturating_sub(1));
+        if self
+            .open_folder
+            .is_some_and(|k| find_folder(&self.draft, k).is_none())
+        {
+            self.open_folder = None;
+        }
+    }
+
+    // ---- edits -----------------------------------------------------------------------------
+
+    pub fn undo(&mut self) {
+        if self.carry.is_some() || !matches!(self.sheet, Sheet::Closed) {
+            return;
+        }
+        if self.session.as_mut().is_some_and(Session::undo) {
+            self.sync();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if self.carry.is_some() || !matches!(self.sheet, Sheet::Closed) {
+            return;
+        }
+        if self.session.as_mut().is_some_and(Session::redo) {
+            self.sync();
+        }
+    }
+
+    /// Take every edit back, one undo step each: they stay on the redo stack.
+    pub fn revert_all(&mut self) {
+        if self.carry.is_some() || !matches!(self.sheet, Sheet::Closed) {
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            while session.undo() {}
+        }
+        self.sync();
+    }
+
+    pub fn set_page(&mut self, page: usize) {
+        let last = self.page_count().saturating_sub(1);
+        let page = page.min(last);
+        if page != self.page {
+            self.page = page;
+            self.open_folder = None;
+        }
+    }
+
+    pub fn open_folder_at(&mut self, key: FolderKey) {
+        if find_folder(&self.draft, key).is_some() {
+            self.open_folder = Some(key);
+        }
+    }
+
+    pub fn close_folder(&mut self) {
+        self.open_folder = None;
+    }
+
+    // ---- drag ------------------------------------------------------------------------------
+
+    /// One phase of a drag that started on the tile of `item`, laid out at `origin`.
+    pub fn drag(&mut self, item: &ItemId, origin: Rect, d: &Drag, tx: &mut Tx) {
+        self.clock = tx.clock();
+        if self.session.is_none() || !matches!(self.sheet, Sheet::Closed) {
+            return;
+        }
+        match d.phase {
+            Phase::Down => {
+                self.carry = Some(Carry {
+                    item: item.clone(),
+                    origin,
+                    grab: [d.start_x, d.start_y],
+                    pointer: [origin.x + d.start_x, origin.y + d.start_y],
+                    lifted: false,
+                    target: None,
+                    preview: None,
+                    refusal: None,
+                    hover: Hover {
+                        zone: None,
+                        since: 0.0,
+                        armed: false,
+                    },
+                });
+            }
+            Phase::Move => self.carry_to([d.dx, d.dy], tx),
+            Phase::Up if d.cancelled() => {
+                self.carry = None;
+                self.offset.set([0.0, 0.0]);
+            }
+            Phase::Up => self.drop_held(item, tx),
+        }
+    }
+
+    fn carry_to(&mut self, travel: [f32; 2], tx: &mut Tx) {
+        let Some(c) = self.carry.as_mut() else { return };
+        c.pointer = [
+            c.origin.x + c.grab[0] + travel[0],
+            c.origin.y + c.grab[1] + travel[1],
+        ];
+        if !c.lifted {
+            if travel[0].hypot(travel[1]) < LIFT_DISTANCE {
+                tx.live_only();
+                return;
+            }
+            c.lifted = true;
+        }
+        self.offset.set(travel);
+        if self.retarget(tx) {
+            tx.animated();
+        } else {
+            tx.live_only();
+        }
+    }
+
+    /// Aim the held icon at the pointer again. `true` when the target or the refusal changed.
+    fn retarget(&mut self, tx: &mut Tx) -> bool {
+        let clock = tx.clock();
+        let Self {
+            carry,
+            draft,
+            page,
+            open_folder,
+            ..
+        } = self;
+        let Some(c) = carry.as_mut() else {
+            return false;
+        };
+        let scene = Scene {
+            layout: draft,
+            page: *page,
+            open_folder: *open_folder,
+        };
+        let zone = zone_at(&scene, &c.item, c.pointer, *page, draft.pages().len());
+        if zone != c.hover.zone {
+            c.hover = Hover {
+                zone,
+                since: clock,
+                armed: false,
+            };
+            if c.hover.zone.is_some() {
+                let wait = if matches!(c.hover.zone, Some(Zone::Tile(_))) {
+                    MERGE_DWELL
+                } else {
+                    EDGE_DWELL
+                };
+                tx.wake_at(clock + wait);
+            }
+        }
+        let armed = match &c.hover {
+            Hover {
+                zone: Some(Zone::Tile(id)),
+                armed: true,
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        };
+        let Aim {
+            target,
+            preview,
+            refusal,
+        } = aim::aim(&scene, &c.item, c.pointer, armed.as_ref());
+        let changed = target != c.target || refusal != c.refusal;
+        c.target = target;
+        c.preview = preview;
+        c.refusal = refusal;
+        changed
+    }
+
+    fn drop_held(&mut self, item: &ItemId, tx: &Tx) {
+        let Some(c) = self.carry.take() else { return };
+        self.offset.set([0.0, 0.0]);
+        if !c.lifted {
+            if let Some(Tile::Folder(f)) = self
+                .draft
+                .pages()
+                .iter()
+                .flat_map(|p| p.tiles())
+                .find(|t| &t.id() == item)
+            {
+                self.open_folder = if self.open_folder == Some(f.key()) {
+                    None
+                } else {
+                    Some(f.key())
+                };
+            }
+            return;
+        }
+        let outcome = match (&c.target, self.session.as_mut()) {
+            (Some(target), Some(session)) => aim::commit(session, &c.item, target),
+            (None, _) => Err(c.refusal.unwrap_or(Refusal::Other)),
+            (_, None) => Ok(()),
+        };
+        self.sync();
+        if let Err(refusal) = outcome {
+            self.say(refusal.text(), tx.clock());
+        }
+    }
+
+    fn say(&mut self, text: &'static str, now: f64) {
+        self.notice = Some(Notice {
+            text,
+            due: now + NOTICE_SECONDS,
+        });
+    }
+
+    // ---- the approval sheet ----------------------------------------------------------------
+
+    /// Open the sheet on the change list.
+    pub fn review(&mut self) {
+        if !self.lines.is_empty() && self.session.is_some() && matches!(self.sheet, Sheet::Closed) {
+            self.sheet = Sheet::Review;
+        }
+    }
+
+    /// Cancel, or close an ended sheet. A write in flight cannot be cancelled here.
+    pub fn close_sheet(&mut self) {
+        if matches!(self.sheet, Sheet::Review | Sheet::Done(_)) {
+            self.sheet = Sheet::Closed;
+        }
+    }
+
+    /// The Apply button: send the draft the person approved, through the engine.
+    pub fn apply(&mut self) {
+        if !matches!(self.sheet, Sheet::Review) {
+            return;
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let approved = session.layout().clone();
+        self.engine.apply(ApplyJob { session, approved });
+        self.sheet = Sheet::Working(Work {
+            restoring: false,
+            stage: Stage::Checking,
+        });
+    }
+
+    /// The Restore button. It only runs from an ended sheet that holds an offer, so tidy never
+    /// restores by itself.
+    pub fn restore(&mut self) {
+        let Sheet::Done(finish) = &mut self.sheet else {
+            return;
+        };
+        let Some(offer) = finish.offer.take() else {
+            return;
+        };
+        self.engine.restore(RestoreJob { offer });
+        self.sheet = Sheet::Working(Work {
+            restoring: true,
+            stage: Stage::Checking,
+        });
+    }
+
+    // ---- poll ------------------------------------------------------------------------------
+
+    /// Apply what the engine sent and what the clock owes. `true` when the view must run.
+    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        self.clock = now;
+        let mut dirty = false;
+        while let Some(event) = self.engine.try_event() {
+            dirty |= self.on_event(event);
+        }
+        dirty |= self.dwell(now, tx);
+        if self.notice.as_ref().is_some_and(|n| now >= n.due) {
+            self.notice = None;
+            dirty = true;
+        }
+        dirty
+    }
+
+    fn dwell(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(c) = self.carry.as_mut() else {
+            return false;
+        };
+        let Some(zone) = c.hover.zone.clone() else {
+            return false;
+        };
+        let wait = if matches!(zone, Zone::Tile(_)) {
+            MERGE_DWELL
+        } else {
+            EDGE_DWELL
+        };
+        if c.hover.armed || now < c.hover.since + wait {
+            return false;
+        }
+        match zone {
+            Zone::Tile(_) => {
+                c.hover.armed = true;
+            }
+            Zone::Left | Zone::Right => {
+                c.hover = Hover {
+                    zone: Some(zone.clone()),
+                    since: now,
+                    armed: false,
+                };
+                tx.wake_at(now + EDGE_DWELL);
+                let next = if zone == Zone::Left {
+                    self.page.saturating_sub(1)
+                } else {
+                    self.page + 1
+                };
+                self.set_page(next);
+            }
+        }
+        self.retarget(tx);
+        true
+    }
+
+    fn on_event(&mut self, event: Event) -> bool {
+        match event {
+            Event::Stage(stage) => {
+                if let Sheet::Working(work) = &mut self.sheet {
+                    work.stage = stage;
+                }
+                true
+            }
+            Event::Applied(done) => {
+                let Applied {
+                    session,
+                    mut report,
+                } = *done;
+                self.session = Some(session);
+                self.sheet = Sheet::Done(finish_from(&mut report));
+                self.sync();
+                true
+            }
+            Event::Restored(done) => {
+                let Restored { mut report } = *done;
+                self.restored = Some(finish_from(&mut report));
+                if let Some(session) = self.session.take() {
+                    self.engine.refresh(session);
+                }
+                true
+            }
+            Event::Refreshed(done) => {
+                let Refreshed { session, loaded } = *done;
+                self.session = Some(session);
+                self.sync();
+                let mut finish = self.restored.take();
+                if let (Err(_), Some(f)) = (loaded, finish.as_mut()) {
+                    f.notes
+                        .push("tidy could not read the phone again after the restore.".to_owned());
+                }
+                if let Some(f) = finish {
+                    self.sheet = Sheet::Done(f);
+                }
+                true
+            }
+        }
+    }
+}
+
+fn empty_layout() -> Layout {
+    Layout::new(
+        Arc::new(tidy_core::Grid::default()),
+        Arc::new(Vec::new()),
+        Vec::new(),
+    )
+    .expect("an empty layout is valid")
+}
+
+fn find_folder(layout: &Layout, key: FolderKey) -> Option<&Folder> {
+    layout
+        .dock()
+        .iter()
+        .filter_map(|t| match t {
+            DockTile::Folder(f) => Some(f),
+            DockTile::Icon(_) => None,
+        })
+        .chain(layout.pages().iter().flat_map(|p| {
+            p.tiles().iter().filter_map(|t| match t {
+                Tile::Folder(f) => Some(f),
+                _ => None,
+            })
+        }))
+        .find(|f| f.key() == key)
+}
+
+fn zone_at(scene: &Scene, item: &ItemId, p: [f32; 2], page: usize, pages: usize) -> Option<Zone> {
+    if let Some(onto) = aim::merge_candidate(scene, item, p) {
+        return Some(Zone::Tile(onto));
+    }
+    let on_screen = (0.0..geo::DOCK_Y).contains(&p[1]);
+    if on_screen && p[0] < EDGE && page > 0 {
+        return Some(Zone::Left);
+    }
+    (on_screen && p[0] > geo::SCREEN_W - EDGE && page + 1 < pages).then_some(Zone::Right)
+}
+
+/// The label an icon shows, for tests and the sidebar.
+#[must_use]
+pub fn label_of(tidy: &Tidy, icon: &tidy_core::Icon) -> String {
+    icon_label(&tidy.names, icon)
+}
+
+impl Tidy {
+    /// Run `edit` on the session as one step of the person's work, then take its layouts.
+    /// Scenes and tests use it for edits the pointer would make.
+    pub fn edit(&mut self, edit: impl FnOnce(&mut Session)) {
+        if let Some(session) = self.session.as_mut() {
+            edit(session);
+        }
+        self.sync();
+    }
+}
