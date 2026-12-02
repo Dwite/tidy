@@ -27,28 +27,35 @@
 //!
 //! At the end the faults are cleared and recovery runs until no journal is pending; then every
 //! journal that holds an open offer must be offered (none is lost), and 2 is checked in full.
+//!
+//! Issue 19 (P2-2): 256 cases of 1 to 9 steps never reached a recovery that stops between a
+//! decision line and its end line. The run is now [`CASES`] cases of up to 12 steps, and the
+//! failures that 4096 cases found from the seeds 1, 2, 5, 6 and 987654321 run on every
+//! `cargo test`, shrunk, as fixed cases ([`the_regression_cases_hold`]).
 
 #![allow(clippy::many_single_char_names)]
 
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{Bench, SimPhone, edit_move, phone, session};
+use common::{Bench, Dying, SimPhone, edit_move, phone, session};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use tidy_core::{
     ApplyConfig, ContentDigest, Decision, Ended, Grid, Outcome, PhoneRead, RawMetrics, RawReply,
     Record, Udid,
 };
-use tidy_engine::{
-    ApplyId, Journals, Locks, MemStore, PinLedger, Recovered, Report, RestoreOffer, StoreError,
-    Stores, WriteLock,
-};
+use tidy_engine::{ApplyId, Journals, Recovered, Report, RestoreOffer, Stores};
 use tidy_sim::{Quirks, SimDevice};
+
+/// The cases of the committed run. `PROPTEST_CASES` overrides it.
+const CASES: u32 = 1024;
+
+/// Steps per case: 1 to 12.
+const STEPS: std::ops::Range<usize> = 1..13;
 
 fn cfg() -> ApplyConfig {
     ApplyConfig {
@@ -165,60 +172,10 @@ fn someone_moves_an_app(d: &mut SimDevice) {
     first.slots.push(slot);
 }
 
-/// A store whose process dies after `left` journal lines: every later line fails unwritten.
-struct Dying<'a> {
-    store: &'a MemStore,
-    left: AtomicUsize,
-}
-
-impl Dying<'_> {
-    fn line(&self) -> Result<(), StoreError> {
-        self.left
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .map(drop)
-            .map_err(|_| StoreError::Io(std::io::ErrorKind::Other))
-    }
-}
-
-impl Locks for Dying<'_> {
-    fn try_lock(&self, u: &Udid) -> Result<Option<WriteLock>, StoreError> {
-        self.store.try_lock(u)
-    }
-}
-
-impl Journals for Dying<'_> {
-    fn begin(&self, u: &Udid, a: &ApplyId, r: &Record) -> Result<(), StoreError> {
-        self.line()?;
-        self.store.begin(u, a, r)
-    }
-
-    fn append(&self, u: &Udid, a: &ApplyId, r: &Record) -> Result<(), StoreError> {
-        self.line()?;
-        self.store.append(u, a, r)
-    }
-
-    fn records(&self, u: &Udid, a: &ApplyId) -> Result<Vec<Record>, StoreError> {
-        self.store.records(u, a)
-    }
-
-    fn applies(&self, u: &Udid) -> Result<Vec<ApplyId>, StoreError> {
-        self.store.applies(u)
-    }
-}
-
-impl PinLedger for Dying<'_> {
-    fn load(&self, u: &Udid) -> Result<tidy_core::PinBook, StoreError> {
-        self.store.load(u)
-    }
-
-    fn save(&self, book: &tidy_core::PinBook) -> Result<(), StoreError> {
-        self.store.save(book)
-    }
-}
-
 /// What the oracle knows of one journal, from its raw lines.
 #[derive(Debug, Default)]
 struct Lines {
+    /// No end line yet (an `ending` line does not close the journal).
     pending: bool,
     /// The `changed` line's `seen`, with the intent's state before.
     changed: Option<(ContentDigest, PhoneRead)>,
@@ -297,10 +254,7 @@ impl World {
         let decided = text.lines().filter(|l| l.contains(" decided ")).count();
         assert!(decided <= 1, "{a:?}: {decided} decision lines");
         let records = tidy_core::decode_journal(&bytes).unwrap();
-        let mut out = Lines {
-            pending: records.len() == 1,
-            ..Lines::default()
-        };
+        let mut out = Lines::default();
         let before = match records.first() {
             Some(Record::Intent { before, .. }) => *before,
             other => panic!("{a:?}: {other:?}"),
@@ -313,9 +267,12 @@ impl World {
                     out.changed = Some((before, *seen));
                 }
                 Record::Decided { decision, .. } => out.decisions.push(*decision),
+                // The end is fixed, but the journal is not closed yet.
+                Record::Ending(_) => {}
                 Record::Intent { .. } => panic!("{a:?}: a second intent"),
             }
         }
+        out.pending = out.end.is_none();
         out
     }
 
@@ -571,10 +528,7 @@ impl World {
                     .map_err(|e| fail(format!("{e}")))?,
             ),
             Some(n) => {
-                let dying = Dying {
-                    store: &self.b.store,
-                    left: AtomicUsize::new(n),
-                };
+                let dying = Dying::new(&self.b.store, n);
                 let stores = Stores::new(&self.b.backups, &dying);
                 let _lost = tidy_engine::recover(&self.p, &stores, &self.udid(), &cfg()).await;
                 None
@@ -645,18 +599,131 @@ fn rt() -> tokio::runtime::Runtime {
 }
 
 proptest! {
-    #![proptest_config(common::env::fixed_config(256, 0x0ffe_2017))]
+    #![proptest_config(common::env::fixed_config(CASES, 0x0ffe_2017))]
 
     /// See the module docs.
     #[test]
-    fn the_offer_lifecycle_keeps_its_invariants(steps in proptest::collection::vec(arb_step(), 1..10)) {
-        rt().block_on(async {
-            let mut w = World::new();
-            for (i, step) in steps.iter().enumerate() {
-                w.run(step).await.map_err(|e| fail(format!("step {i} {step:?}: {e}")))?;
-            }
-            w.settle().await
-        })?;
+    fn the_offer_lifecycle_keeps_its_invariants(steps in proptest::collection::vec(arb_step(), STEPS)) {
+        check(&steps)?;
+    }
+}
+
+/// Run `steps`, then settle, checking the invariants after each.
+fn check(steps: &[Step]) -> Result<(), TestCaseError> {
+    rt().block_on(async {
+        let mut w = World::new();
+        for (i, step) in steps.iter().enumerate() {
+            w.run(step)
+                .await
+                .map_err(|e| fail(format!("step {i} {step:?}: {e}")))?;
+        }
+        w.settle().await
+    })
+}
+
+/// Issue 19 (P2-2): what 4096 cases of up to 12 steps found on the code before the fix, from
+/// the seed each line names, shrunk by proptest (987654321: the 817th case the runner draws
+/// in [`the_model_reaches_every_decision`]'s way, shrunk by hand). Each is a decision line
+/// written for an end that a recovery cut short, and that the next recovery did not reach: a
+/// later apply or a Restore stalls, recovery reads its target, writes the decision, and stops
+/// before the end line; the phone changes.
+#[test]
+fn the_regression_cases_hold() {
+    use Fault::{None as Clean, SideEffect, SideEffectThenStall, Stall};
+    use Step::{Apply, Edit, Recover, Restore};
+    let cases: [(u64, Vec<Step>); 5] = [
+        (
+            1,
+            vec![
+                Apply {
+                    mv: (0, 0, 1),
+                    fault: SideEffect,
+                    crash: None,
+                },
+                Apply {
+                    mv: (0, 2, 0),
+                    fault: Stall,
+                    crash: None,
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+        (
+            2,
+            vec![
+                Apply {
+                    mv: (0, 2, 0),
+                    fault: SideEffect,
+                    crash: None,
+                },
+                Apply {
+                    mv: (0, 2, 0),
+                    fault: Clean,
+                    crash: Some(7),
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+        (
+            5,
+            vec![
+                Apply {
+                    mv: (2, 0, 0),
+                    fault: SideEffect,
+                    crash: None,
+                },
+                Restore {
+                    pick: 0,
+                    fault: Stall,
+                    crash: None,
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+        (
+            6,
+            vec![
+                Apply {
+                    mv: (0, 0, 1),
+                    fault: SideEffect,
+                    crash: None,
+                },
+                Recover { die_after: None },
+                Restore {
+                    pick: 0,
+                    fault: Clean,
+                    crash: Some(7),
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+        (
+            987_654_321,
+            vec![
+                Apply {
+                    mv: (37, 5, 11),
+                    fault: SideEffectThenStall,
+                    crash: None,
+                },
+                Recover { die_after: None },
+                Apply {
+                    mv: (38, 2, 7),
+                    fault: Clean,
+                    crash: Some(7),
+                },
+                Recover { die_after: Some(1) },
+                Edit,
+            ],
+        ),
+    ];
+    for (seed, steps) in cases {
+        if let Err(e) = check(&steps) {
+            panic!("seed {seed}: {e}");
+        }
     }
 }
 
@@ -668,7 +735,7 @@ fn the_model_reaches_every_decision() {
         proptest::test_runner::TestRunner::new(common::env::fixed_config(96, 0x0ffe_2017));
     let mut seen = BTreeSet::new();
     for _ in 0..96 {
-        let steps = proptest::collection::vec(arb_step(), 1..10)
+        let steps = proptest::collection::vec(arb_step(), STEPS)
             .new_tree(&mut runner)
             .unwrap()
             .current();

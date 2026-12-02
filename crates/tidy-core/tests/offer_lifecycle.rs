@@ -3,7 +3,7 @@
 //! (no offer code). After each event that writes a line, the journal is encoded, decoded and
 //! folded again, as a restart would: the state must be the same.
 
-use tidy_core::offer::{OfferEvent, OfferKey, OfferState, Refusal, next};
+use tidy_core::offer::{OfferEvent, OfferKey, OfferSource, OfferState, Refusal, next};
 use tidy_core::{
     ApplyConfig, ApplyId, BackupId, ContentDigest, Decision, Ended, GridDigest, PhoneRead, Record,
     WriteKind, decode_journal,
@@ -41,7 +41,10 @@ fn key(seen: (u8, u8)) -> OfferKey {
 fn intent(kind: WriteKind) -> Record {
     Record::Intent {
         kind,
-        source: (kind == WriteKind::Restore).then(|| ApplyId::parse("a-1").unwrap()),
+        source: (kind == WriteKind::Restore).then(|| OfferSource {
+            apply: ApplyId::parse("a-1").unwrap(),
+            key: key(SEEN[0]),
+        }),
         backup: BackupId::parse("b").unwrap(),
         payload: [3; 32],
         // A Restore's intent: its `before` is the state the offer showed, its target the backup.
@@ -87,6 +90,8 @@ fn events() -> Vec<OfferEvent> {
 struct Oracle {
     restore: bool,
     ended: bool,
+    /// The end an `ending` line fixed: an apply's `verified`, a Restore's `restored`.
+    closing: Option<Ended>,
     /// An apply's `changed` end: the `seen` it names.
     offer: Option<PhoneRead>,
     decision: Option<Decision>,
@@ -106,7 +111,12 @@ impl Oracle {
     fn expect(&self, e: OfferEvent) -> (bool, Option<Decision>) {
         match e {
             OfferEvent::End { ended, seen } => {
-                let ok = !self.ended && (self.restore || ended != Ended::Changed || seen.is_some());
+                let ok = match self.closing {
+                    Some(fixed) => ended == fixed,
+                    None => {
+                        !self.ended && (self.restore || ended != Ended::Changed || seen.is_some())
+                    }
+                };
                 (ok, None)
             }
             OfferEvent::Restore { key, phone } => (
@@ -125,8 +135,35 @@ impl Oracle {
         }
     }
 
+    /// An end that closes offers elsewhere: an apply's `verified`, a Restore's `restored`.
+    fn causes(&self, ended: Ended) -> bool {
+        ended
+            == if self.restore {
+                Ended::Restored
+            } else {
+                Ended::Verified
+            }
+    }
+
+    /// The line an accepted end writes, and whether it carries the events for other journals.
+    fn end_line(&self, ended: Ended, seen: Option<PhoneRead>) -> (Record, bool) {
+        match (self.closing, seen) {
+            (None, _) if self.causes(ended) => (Record::Ending(ended), false),
+            (Some(_), _) => (Record::End(ended), true),
+            (None, Some(seen)) if !self.restore && ended == Ended::Changed => {
+                (Record::Changed { seen }, false)
+            }
+            (None, _) => (Record::End(ended), false),
+        }
+    }
+
     fn apply(&mut self, e: OfferEvent, decision: Option<Decision>) {
         if let OfferEvent::End { ended, seen } = e {
+            if self.closing.is_none() && self.causes(ended) {
+                self.closing = Some(ended);
+                return;
+            }
+            self.closing = None;
             self.ended = true;
             if !self.restore && ended == Ended::Changed {
                 self.offer = seen;
@@ -169,6 +206,15 @@ fn walk(
             "{lines:?} + {e:?}: {:?}",
             n.record
         );
+        // An end that closes offers elsewhere fixes itself first (`ending`), and sends what it
+        // causes only with its end line (issue 19).
+        if let OfferEvent::End { ended, seen } = e {
+            let (line, cause) = oracle.end_line(ended, seen);
+            assert_eq!(n.record.as_ref(), Some(&line), "{lines:?} + {e:?}");
+            assert_eq!(n.cause.is_some(), cause, "{lines:?} + {e:?}: {:?}", n.cause);
+        } else {
+            assert_eq!(n.cause, None, "{lines:?} + {e:?}");
+        }
         let mut oracle = oracle.clone();
         oracle.apply(e, decision);
         assert_eq!(
@@ -212,4 +258,40 @@ fn every_event_sequence_keeps_the_rules() {
     }
     // Every accepted path of up to 5 events from either intent is walked.
     assert!(total > 10_000, "{total}");
+}
+
+/// Issue 19 (P2-3): a Restore's journal names the offer it restores by the key its intent
+/// copied from the source journal, never by its own target. A Restore whose target is not the
+/// backup's content (the target tree leaves out what a write cannot keep) still closes that
+/// offer when it lands.
+#[test]
+fn a_landed_restore_closes_the_offer_it_copied_whatever_its_target() {
+    let mut source = vec![intent(WriteKind::Apply)];
+    let changed = OfferEvent::End {
+        ended: Ended::Changed,
+        seen: Some(read(SEEN[0])),
+    };
+    source.extend(next(&OfferState::of(&source), changed).unwrap().record);
+    let open = OfferState::of(&source).open().expect("an open offer").key;
+    let mut restore = intent(WriteKind::Restore);
+    if let Record::Intent { source, target, .. } = &mut restore {
+        *source = Some(OfferSource {
+            apply: ApplyId::parse("a-1").unwrap(),
+            key: open,
+        });
+        *target = d(9);
+    }
+    assert_ne!(d(9), open.before, "the target is not the backup's content");
+    let restored = OfferEvent::End {
+        ended: Ended::Restored,
+        seen: None,
+    };
+    let fixed = next(&OfferState::of(&[restore]), restored).unwrap();
+    let landed = next(&fixed.state, restored).unwrap();
+    let Some(tidy_core::Cause::Decide { key, .. }) = landed.cause else {
+        panic!("a landed Restore closes its offer: {landed:?}");
+    };
+    assert_eq!(key, open);
+    let decided = next(&OfferState::of(&source), OfferEvent::Restored { key }).unwrap();
+    assert_eq!(decided.state, OfferState::Decided(Decision::Restored));
 }

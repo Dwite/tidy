@@ -81,7 +81,10 @@ const SAFE: &[(&str, &str)] = &[
     ("Tidy", "no Debug and no Display"),
     ("Verdict", "a fieldless enum"),
     ("Latest", "a fieldless enum"),
-    ("SendRecord", "two PhoneReads: digests, whose Debug shows hex only"),
+    (
+        "SendRecord",
+        "two PhoneReads: digests, whose Debug shows hex only",
+    ),
     ("Work", "a stage and a flag"),
     ("Zone", "an ItemId, which prints no text, or a side"),
     (
