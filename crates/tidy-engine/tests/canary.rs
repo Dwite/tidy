@@ -45,10 +45,13 @@ const APP: &str = "qzk.engine.app";
 
 /// Every entry of the table, by name. Each must be there, and nothing else.
 const COVERED: &[&str] = &[
+    "Approval",
     "BadApplyId",
     "MemBackups",
     "NoBackup",
+    "RecoverError Config",
     "RecoverError LockBusy",
+    "RecoverError OfferClosed",
     "RecoverError Store",
     "Recovered",
     "Report changed",
@@ -72,10 +75,6 @@ const COVERED: &[&str] = &[
 
 /// Public types of tidy-engine that no row formats, and why none can print text of the phone.
 const SAFE: &[(&str, &str)] = &[
-    (
-        "ApplyId",
-        "an id the app makes for one apply; parse takes only [a-z0-9-], and no read gives one",
-    ),
     ("ApplyRequest", "no Debug and no Display"),
     ("Host", "no Debug and no Display"),
     ("RestoreRequest", "no Debug and no Display"),
@@ -86,7 +85,10 @@ const SAFE: &[(&str, &str)] = &[
 const RAW_VARIANTS: &[(&str, &str)] = &[];
 
 /// Crate-private types with `Debug`, and why it cannot print text of the phone.
-const INTERNAL_DEBUG: &[(&str, &str)] = &[];
+const INTERNAL_DEBUG: &[(&str, &str)] = &[(
+    "DraftDigest",
+    "prints 16 hex digits of a SHA-256 over the draft's canonical form and pins",
+)];
 
 struct Row {
     what: String,
@@ -189,6 +191,7 @@ fn pinned() -> Layout {
 fn intent() -> Record {
     Record::Intent {
         kind: WriteKind::Apply,
+        source: None,
         backup: BackupId::parse("icon-state-000000000001000.plist").expect("a backup id"),
         payload: [3; 32],
         before: ContentDigest::from_hex(&"01".repeat(32)).expect("hex"),
@@ -232,6 +235,7 @@ async fn runner_values(shown: &mut Shown) {
         1,
         Box::new(|d: &mut SimDevice| rename_folder(&mut d.state_mut().pages, RENAMED)),
     ));
+    shown.add("Approval", &tidy_engine::Approval::of(&p.udid(), &s));
     let mut r = b.run(&p, &mut s).await;
     assert!(matches!(r.outcome, Outcome::Failed(_)), "{:?}", r.outcome);
     assert!(
@@ -272,6 +276,11 @@ async fn runner_values(shown: &mut Shown) {
             "qzk {UDID}"
         )))),
     );
+    shown.add_display(
+        "RecoverError Config",
+        &RecoverError::Config(tidy_core::ConfigError::DeadlineTooLong),
+    );
+    shown.add_display("RecoverError OfferClosed", &RecoverError::OfferClosed);
     let said = || DeviceError::Transport(Detail::new(format!("qzkSendSaid {UDID}")));
     shown.add_display("SendError NotSent", &SendError::NotSent(said()));
     shown.add_display("SendError Uncertain", &SendError::Uncertain(said()));

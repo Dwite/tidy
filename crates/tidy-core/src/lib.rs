@@ -33,6 +33,7 @@ pub mod layout;
 mod looks;
 pub mod metrics;
 pub mod nonempty;
+pub mod offer;
 pub mod payload;
 pub mod pins;
 pub mod place;
@@ -50,8 +51,9 @@ pub mod validate;
 pub mod wire;
 
 pub use apply::{
-    AbortReason, ApplyConfig, ApplyState, Effect, Event, FailKind, Identity, Lock, Looked, Mark,
-    Outcome, PinChange, PinMark, PinStatus, Plan, Recovery, Seen, Sent, Storage, Write, step,
+    AbortReason, ApplyConfig, ApplyState, ConfigError, Effect, Event, FailKind, Identity, Lock,
+    Looked, Mark, Outcome, PinChange, PinMark, PinStatus, Plan, Recovery, Seen, Sent, Storage,
+    Write, step,
 };
 pub use backup::Backups;
 pub use canon::{Canon, CanonKey, ElemKey, Fingerprint, KindTag, WidgetKey, canon, fingerprint};
@@ -81,8 +83,9 @@ pub use item::{
     WidgetBody, WidgetSize,
 };
 pub use journal::{
-    BackupId, BadBackupId, Ended, JournalError, Observed, Pending, PhoneRead, Readback, Record,
-    WriteKind, append_point, begins_journal, decode_journal, pending, reconcile,
+    ApplyId, BackupId, BadApplyId, BadBackupId, Decision, Ended, JournalError, Observed, Pending,
+    PhoneRead, Readback, Record, WriteKind, append_point, begins_journal, decode_journal, pending,
+    reconcile,
 };
 pub use layout::{
     DEVICE_MAX_PAGES, Grid, GridDigest, GridSource, Layout, LayoutError, MAX_PLACES, Page,
@@ -91,6 +94,7 @@ pub use layout::{
 pub use looks::Looks;
 pub use metrics::{METRICS_KEYS, MetricsError};
 pub use nonempty::NonEmptyVec;
+pub use offer::{Cause, Next, Offer, OfferEvent, OfferKey, OfferState, Refusal};
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
 pub use payload::{KeepRule, SelfCheckError};
 pub use pins::{PagePins, PinBook, PinBookError};

@@ -30,6 +30,7 @@ fn apply(n: &str) -> ApplyId {
 fn intent() -> Record {
     Record::Intent {
         kind: WriteKind::Apply,
+        source: None,
         backup: BackupId::parse("icon-state-1.plist").unwrap(),
         payload: [3; 32],
         before: ContentDigest::from_hex(&"01".repeat(32)).unwrap(),
@@ -121,6 +122,28 @@ fn journal_contract(j: &dyn Journals) {
     assert_eq!(
         j.records(&udid(), &apply("a1")).unwrap(),
         vec![intent(), Record::End(Ended::Verified)]
+    );
+    // Review of PR 17 (second round), P2-5: a decision lands only on the journal whose offer
+    // it names, checked on the bytes the store appends to.
+    let seen = |n: &str| ContentDigest::from_hex(&n.repeat(32)).unwrap();
+    j.begin(&udid(), &apply("o1"), &intent()).unwrap();
+    j.append(&udid(), &apply("o1"), &Record::Changed { seen: seen("09") })
+        .unwrap();
+    let decided = |s: &str| Record::Decided {
+        decision: tidy_core::Decision::Kept,
+        offer: tidy_core::OfferKey {
+            before: ContentDigest::from_hex(&"01".repeat(32)).unwrap(),
+            seen: seen(s),
+        },
+    };
+    assert!(matches!(
+        j.append(&udid(), &apply("o1"), &decided("08")),
+        Err(StoreError::Journal(JournalError::OutOfOrder))
+    ));
+    j.append(&udid(), &apply("o1"), &decided("09")).unwrap();
+    assert_eq!(
+        tidy_core::OfferState::of(&j.records(&udid(), &apply("o1")).unwrap()),
+        tidy_core::OfferState::Decided(tidy_core::Decision::Kept)
     );
 }
 

@@ -38,6 +38,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo deny --locked check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: The real-phone read test compiles (it runs only with a phone, by hand)
+        if: runner.os == 'macOS'
+        run: cargo check --locked -p tidy-device --features usb-read-tests --tests
       - name: cargo doc (warnings are errors)
         run: cargo doc --locked --workspace --no-deps
         env:

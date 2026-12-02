@@ -403,6 +403,86 @@ async fn restore_holds(
     Ok(())
 }
 
+/// The shrunk case of the seed `8a4a2908...` in `proptest_apply.proptest-regressions`, as a
+/// named test. A write landed and the user moved an app right after it (`UserEdit`):
+/// `RecoveryRequired`. The old approval, run again on a session of the backup, must not send.
+/// Drift was checked on the canonical form of the approved base, and the phone's canonical form
+/// was the base's while its content was not: no drift, and the stale approval was sent a
+/// second time. Drift now compares the base's raw content digest.
+#[test]
+fn a_stale_approval_after_recovery_required_is_drift() {
+    rt().block_on(async {
+        let moves = [(31, 1, 0)];
+        let Case { p, mut s, .. } = setup(1, Script::UserEdit, &moves).await.unwrap();
+        let b = Bench::new();
+        let full = b.run_with(&p, &mut s, cfg(), None).await.unwrap();
+        assert_eq!(
+            full.outcome,
+            Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+        );
+        b.recover(&p).await;
+        let calls = p.send_calls();
+        let old = b
+            .backups
+            .load(&p.udid(), full.backup.as_ref().unwrap())
+            .unwrap();
+        let grid = p.read_grid().await.unwrap();
+        let (mut stale, _) = Session::read(&old, Arc::new(grid), p.looks()).unwrap();
+        draft(&mut stale, &moves).unwrap();
+        let now = session(&p).await;
+        assert_eq!(
+            tidy_core::fingerprint(&tidy_core::canon(now.base())),
+            tidy_core::fingerprint(&tidy_core::canon(stale.base())),
+            "the phone's canonical form is the stale base's"
+        );
+        assert_ne!(
+            now.base_reply().content_digest(),
+            stale.base_reply().content_digest()
+        );
+        // Review of PR 17, P1 finding 3: the same approval again, with the same id and the
+        // same approved layout. The first try refreshed the session's base, and the second
+        // was sent. Drift needs a fresh approval.
+        let approved = tidy_engine::Approval::of(&p.udid(), &stale);
+        let id = common::apply_id();
+        for round in 0..2 {
+            let mut ids = common::uuids();
+            let now = common::now;
+            let r = tidy_engine::apply(
+                &p,
+                &b.stores(),
+                tidy_engine::ApplyRequest {
+                    id: id.clone(),
+                    udid: p.udid(),
+                    session: &mut stale,
+                    approved: approved.clone(),
+                    flags: tidy_core::WireFlags::default(),
+                    policy: tidy_core::ReadbackPolicy::default(),
+                    helpers: tidy_core::HelperList::default(),
+                    config: cfg(),
+                    reply_wait: std::time::Duration::from_secs(3),
+                },
+                tidy_engine::Host {
+                    page_ids: &mut ids,
+                    now: &now,
+                    stop_after: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                r.outcome,
+                Outcome::Aborted(tidy_core::AbortReason::Drift),
+                "try {round}"
+            );
+            assert_eq!(
+                p.send_calls(),
+                calls,
+                "try {round}: the stale approval is not sent"
+            );
+        }
+    });
+}
+
 proptest! {
     #![proptest_config(common::env::fixed_config(24, 0x7a11_0009))]
 
@@ -476,7 +556,9 @@ proptest! {
                             Some(Ended::Verified) => holds(&now, &target, &before),
                             Some(Ended::NotApplied) => holds(&now, &shape(&before), &before),
                             Some(Ended::Failed) => true,
-                            Some(Ended::Restored | Ended::AlreadyApplied) => false,
+                            // An apply that ended `Changed` holds an open offer: recovery
+                            // returns it (review of PR 17).
+                            Some(Ended::Changed | Ended::Restored | Ended::AlreadyApplied) => false,
                         };
                         prop_assert!(fine, "k={k}: journal end {ended:?}, {calls} sends, phone {:?}", shape(&now));
                     }
