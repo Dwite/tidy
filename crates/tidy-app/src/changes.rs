@@ -23,7 +23,7 @@ pub enum ChangeKind {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChangeLine {
     pub kind: ChangeKind,
     /// The sentence, with names quoted by `describe`.
@@ -53,6 +53,17 @@ fn kind_of(change: &Change) -> (ChangeKind, Option<ItemId>) {
             (ChangeKind::Pin, Some(item.clone()))
         }
         Change::DockEdited => (ChangeKind::Other, None),
+    }
+}
+
+/// The sentence is private text (G17): `Debug` shows its length.
+impl std::fmt::Debug for ChangeLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeLine")
+            .field("kind", &self.kind)
+            .field("text", &format_args!("<{} bytes>", self.text.len()))
+            .field("item", &self.item)
+            .finish()
     }
 }
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tidy_core::ItemId;
 
 /// What an icon looks like, in numbers: [`crate::view`] turns it into colours.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct IconArt {
     /// Hue of the top tone, in degrees.
     pub hue: f32,
@@ -22,6 +22,18 @@ pub struct IconArt {
     pub light: f32,
     /// One to two letters.
     pub initials: Arc<str>,
+}
+
+/// The initials are letters of an app's name (G17): `Debug` shows how many, not which.
+impl std::fmt::Debug for IconArt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IconArt")
+            .field("hue", &self.hue)
+            .field("hue_end", &self.hue_end)
+            .field("light", &self.light)
+            .field("initials", &format_args!("<{} bytes>", self.initials.len()))
+            .finish()
+    }
 }
 
 fn fnv1a(text: &str) -> u64 {
