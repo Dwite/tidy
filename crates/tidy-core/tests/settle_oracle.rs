@@ -142,7 +142,13 @@ fn limits() -> Vec<Unverifiable> {
 fn reload_intent(kind: WriteKind, pins_only: bool, written_cfg: &ApplyConfig) -> Pending {
     let intent = Record::Intent {
         kind,
-        source: (kind == WriteKind::Restore).then(|| tidy_core::ApplyId::parse("apply-1").unwrap()),
+        source: (kind == WriteKind::Restore).then(|| tidy_core::OfferSource {
+            apply: tidy_core::ApplyId::parse("apply-1").unwrap(),
+            key: tidy_core::OfferKey {
+                before: digest(2),
+                seen: digest(1),
+            },
+        }),
         payload: [3; 32],
         backup: BackupId::parse("b").unwrap(),
         before: digest(1),

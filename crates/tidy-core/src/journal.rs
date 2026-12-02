@@ -17,7 +17,11 @@
 //!   human looks.
 //!
 //! Order: [`Record::Intent`] first, before the write leaves the host; then [`Record::End`]. A
-//! journal with an intent and no end is [`Pending`]. There is no rollback record: tidy never
+//! journal with an intent and no end is [`Pending`]. An end that closes offers on other journals
+//! (an apply's `verified`, a Restore's `restored`) is written twice: [`Record::Ending`] fixes it
+//! before those decision lines, [`Record::End`] closes the journal after them. A journal that
+//! holds `ending` and no end is [`closing`]: recovery finishes it with that end, and reads no
+//! phone for it. There is no rollback record: tidy never
 //! rolls back on its own (user decision 2026-12-01). A Restore is an apply of its own, with its
 //! own journal ([`WriteKind::Restore`]).
 //!
@@ -25,7 +29,8 @@
 //! the apply saw last, and holds a Restore offer for a human. The offer's whole lifecycle (when
 //! it opens, which Restore may send, what closes it) is in [`crate::offer`]; this module only
 //! keeps the lines in an order that lifecycle accepts ([`crate::offer::OfferState::of`]). A
-//! Restore's intent names the apply whose offer it restores and that offer's content.
+//! Restore's intent names the apply whose offer it restores and that offer's key, copied from
+//! that apply's journal ([`OfferSource`]).
 //!
 //! Recovery never trusts the journal for the phone's state, and never writes: [`reconcile`]
 //! reads what the engine saw on the phone, over a settle window, and names the outcome with the
@@ -43,8 +48,10 @@
 //! The journal holds ids and hashes only: no app id, no plist, no UDID.
 //!
 //! The seventh format (`tidy-journal-7`) added the source of a Restore, the phone state an
-//! offer showed, and the offer a decision closes. Older journals are
-//! [`JournalError::UnsupportedVersion`].
+//! offer showed, and the offer a decision closes. The eighth (`tidy-journal-8`, issue 19) added
+//! the `ending` line and the key of the offer a Restore restores. Older journals are
+//! [`JournalError::UnsupportedVersion`]: a `tidy-journal-7` journal may hold a decision line
+//! for an end that never happened.
 
 use std::fmt;
 use std::sync::Arc;
@@ -55,7 +62,7 @@ use sha2::{Digest, Sha256};
 use crate::apply::{FailKind, Outcome, PinStatus, Recovery, Seen};
 use crate::compare::Unverifiable;
 use crate::layout::GridDigest;
-use crate::offer::{OfferKey, OfferState};
+use crate::offer::{OfferKey, OfferSource, OfferState};
 use crate::raw::ContentDigest;
 use crate::settle::{SettlePolicy, SettleWindow, judge};
 
@@ -246,13 +253,14 @@ impl WriteKind {
 
 /// One journal line.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // a few lines per apply, never a hot path
 pub enum Record {
     /// Written and synced before the write leaves the host.
     Intent {
         kind: WriteKind,
-        /// A Restore: the apply whose offer it restores. `None` for an apply. The offer's
-        /// content is `target` (the backup) and `before` (the state the offer showed).
-        source: Option<ApplyId>,
+        /// A Restore: the apply whose offer it restores, and that offer's key, as the apply's
+        /// journal holds it. `None` for an apply.
+        source: Option<OfferSource>,
         /// The backup of the reply read right before the write.
         backup: BackupId,
         /// SHA-256 of the framed request.
@@ -274,6 +282,9 @@ pub enum Record {
     /// The end of the journal. An apply that ended [`Ended::Changed`] ends with
     /// [`Record::Changed`] instead.
     End(Ended),
+    /// The end the journal closes with, written before the decision lines that end causes on
+    /// other journals, and before its [`Record::End`]. From this line on, the end is fixed.
+    Ending(Ended),
     /// The end of an apply that left the phone in a third state: it opens a Restore offer
     /// against `seen`, the content of the last read of its complete settle window.
     Changed { seen: ContentDigest },
@@ -281,9 +292,8 @@ pub enum Record {
     Decided { decision: Decision, offer: OfferKey },
 }
 
-/// The seventh format: the source of a Restore, the state an offer showed, and the offer a
-/// decision closes.
-const MAGIC: &str = "tidy-journal-7";
+/// The eighth format: the `ending` line, and the key of the offer a Restore restores.
+const MAGIC: &str = "tidy-journal-8";
 
 fn old_version(magic: &str) -> Option<u8> {
     match magic {
@@ -293,6 +303,7 @@ fn old_version(magic: &str) -> Option<u8> {
         "tidy-journal-4" => Some(4),
         "tidy-journal-5" => Some(5),
         "tidy-journal-6" => Some(6),
+        "tidy-journal-7" => Some(7),
         _ => None,
     }
 }
@@ -346,9 +357,15 @@ impl Record {
                 limits,
                 settle,
             } => format!(
-                "{MAGIC} intent {} {} {} {} {} {} {} {} {} {} {} {}",
+                "{MAGIC} intent {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
                 kind.word(),
-                source.as_ref().map_or("-", ApplyId::as_str),
+                source.as_ref().map_or("-", |s| s.apply.as_str()),
+                source
+                    .as_ref()
+                    .map_or("-".to_owned(), |s| s.key.before.to_hex()),
+                source
+                    .as_ref()
+                    .map_or("-".to_owned(), |s| s.key.seen.to_hex()),
                 backup.as_str(),
                 hex(payload),
                 before.to_hex(),
@@ -361,6 +378,7 @@ impl Record {
                 settle.interval.subsec_nanos()
             ),
             Self::End(e) => format!("{MAGIC} end {}", e.word()),
+            Self::Ending(e) => format!("{MAGIC} ending {}", e.word()),
             Self::Changed { seen } => format!("{MAGIC} changed {}", seen.to_hex()),
             Self::Decided { decision, offer } => format!(
                 "{MAGIC} decided {} {} {}",
@@ -380,6 +398,8 @@ impl Record {
                 "intent",
                 kind,
                 source,
+                offer_before,
+                offer_seen,
                 backup,
                 payload,
                 before,
@@ -396,9 +416,15 @@ impl Record {
                     "restore" => WriteKind::Restore,
                     _ => return None,
                 },
-                source: match *source {
-                    "-" => None,
-                    id => Some(ApplyId::parse(id).ok()?),
+                source: match (*source, *offer_before, *offer_seen) {
+                    ("-", "-", "-") => None,
+                    (id, before, seen) => Some(OfferSource {
+                        apply: ApplyId::parse(id).ok()?,
+                        key: OfferKey {
+                            before: ContentDigest::from_hex(before)?,
+                            seen: ContentDigest::from_hex(seen)?,
+                        },
+                    }),
                 },
                 backup: BackupId::parse(backup).ok()?,
                 payload: hex32(payload)?,
@@ -421,6 +447,7 @@ impl Record {
                 .filter(SettlePolicy::within_bounds)?,
             }),
             [m, "end", e] if *m == MAGIC => Ended::parse(e).map(Self::End),
+            [m, "ending", e] if *m == MAGIC => Ended::parse(e).map(Self::Ending),
             [m, "changed", seen] if *m == MAGIC => Some(Self::Changed {
                 seen: ContentDigest::from_hex(seen)?,
             }),
@@ -443,8 +470,9 @@ fn number<T: std::str::FromStr + ToString>(text: &str) -> Option<T> {
 
 /// `next` may follow `records` (empty: the journal is new), as the offer lifecycle reads them
 /// ([`OfferState::of`]): an intent first (a Restore's names its source, an apply's none), then
-/// an end (an apply's `changed` end as [`Record::Changed`]), then, only on an open offer, one
-/// decision that names that offer.
+/// an end (an apply's `changed` end as [`Record::Changed`]; an apply's `verified` and a
+/// Restore's `restored` end as [`Record::Ending`] and then [`Record::End`]), then, only on an
+/// open offer, one decision that names that offer.
 fn follows(records: &[Record], next: &Record) -> bool {
     match records.split_first() {
         None => OfferState::begun(next).is_some(),
@@ -568,7 +596,7 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
     }
     Some(Pending {
         kind: *kind,
-        source: source.clone(),
+        source: source.as_ref().map(|s| s.apply.clone()),
         backup: backup.clone(),
         before: *before,
         target: *target,
@@ -577,6 +605,31 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
         limits: limits.clone(),
         settle: *settle,
     })
+}
+
+/// A journal that wrote the end it closes with ([`Record::Ending`]) and not yet its end line:
+/// that end, and the outcome recovery reports for it. Recovery reads no phone for it: the live
+/// run, or an earlier recovery, judged a complete window and fixed the end. The outcome is the
+/// one [`reconcile`] gives for that end: the intent's limits, pins of unknown state.
+pub fn closing(records: &[Record]) -> Option<(Ended, Outcome)> {
+    let [Record::Intent { kind, limits, .. }, Record::Ending(ended)] = records else {
+        return None;
+    };
+    let (tolerated, unverified, pins) = (Vec::new(), limits.clone(), PinStatus::Unknown);
+    let outcome = match (ended, kind) {
+        (Ended::Verified, WriteKind::Apply) => Outcome::Verified {
+            tolerated,
+            unverified,
+            pins,
+        },
+        (Ended::Restored, WriteKind::Restore) => Outcome::Restored {
+            tolerated,
+            unverified,
+            pins,
+        },
+        _ => return None,
+    };
+    Some((*ended, outcome))
 }
 
 /// What the engine saw on the phone while it closed a pending apply.
@@ -692,7 +745,13 @@ mod tests {
     fn intent_of(kind: WriteKind, pins_only: bool) -> Record {
         Record::Intent {
             kind,
-            source: (kind == WriteKind::Restore).then(|| ApplyId::parse("apply-1").unwrap()),
+            source: (kind == WriteKind::Restore).then(|| OfferSource {
+                apply: ApplyId::parse("apply-1").unwrap(),
+                key: OfferKey {
+                    before: d(2),
+                    seen: d(1),
+                },
+            }),
             backup: BackupId::parse("icon-state-000000000001000.plist").unwrap(),
             payload: [7; 32],
             before: d(1),
@@ -816,7 +875,19 @@ mod tests {
             Ended::Aborted,
         ] {
             for kind in [WriteKind::Apply, WriteKind::Restore] {
-                let r = vec![intent_of(kind, true), Record::End(e)];
+                // Issue 19: an end that closes offers elsewhere is fixed by an `ending` line
+                // first; its end line alone is out of order.
+                let causes = matches!(
+                    (kind, e),
+                    (WriteKind::Apply, Ended::Verified) | (WriteKind::Restore, Ended::Restored)
+                );
+                let alone = vec![intent_of(kind, true), Record::End(e)];
+                let r = if causes {
+                    assert!(decode_journal(&text(&alone)).is_err(), "{alone:?}");
+                    vec![intent_of(kind, true), Record::Ending(e), Record::End(e)]
+                } else {
+                    alone
+                };
                 assert_eq!(decode_journal(&text(&r)).unwrap(), r);
             }
         }
@@ -890,7 +961,12 @@ mod tests {
         for bad in [
             &[intent(false)][..],
             &[intent(false), Record::End(Ended::Failed)],
-            &[intent(false), Record::End(Ended::Verified)],
+            &[intent(false), Record::Ending(Ended::Verified)],
+            &[
+                intent(false),
+                Record::Ending(Ended::Verified),
+                Record::End(Ended::Verified),
+            ],
             &restore,
         ] {
             assert_eq!(
@@ -916,7 +992,13 @@ mod tests {
     fn only_a_restore_names_a_source() {
         let mut apply_with = intent(false);
         if let Record::Intent { source, .. } = &mut apply_with {
-            *source = Some(ApplyId::parse("apply-1").unwrap());
+            *source = Some(OfferSource {
+                apply: ApplyId::parse("apply-1").unwrap(),
+                key: OfferKey {
+                    before: d(2),
+                    seen: d(1),
+                },
+            });
         }
         let mut restore_without = intent_of(WriteKind::Restore, false);
         if let Record::Intent { source, .. } = &mut restore_without {
@@ -934,19 +1016,40 @@ mod tests {
         assert_eq!(p.source, Some(ApplyId::parse("apply-1").unwrap()));
     }
 
+    /// A line in `format`: `record`'s body with the older magic, and its checksum.
+    fn line_of(format: u8, record: &Record) -> String {
+        let line = record
+            .encode()
+            .replace(MAGIC, &format!("tidy-journal-{format}"));
+        let (body, _) = line.trim_end().rsplit_once(" #").unwrap();
+        format!("{body} #{}\n", sum(body))
+    }
+
+    /// Issue 19: a `tidy-journal-7` journal may hold a decision line for an end that never
+    /// happened, so it fails closed, as every older format does: its intent, and any later line
+    /// of that format after a current intent.
     #[test]
-    fn an_intent_of_the_sixth_format_fails_closed() {
-        for old in [5, 6] {
-            let line = intent(false).encode().replace(
-                "tidy-journal-7 intent apply -",
-                &format!("tidy-journal-{old} intent apply"),
-            );
-            let (body, _) = line.trim_end().rsplit_once(" #").unwrap();
-            let line = format!("{body} #{}\n", sum(body));
+    fn an_older_format_fails_closed() {
+        for old in [5, 6, 7] {
             assert_eq!(
-                decode_journal(line.as_bytes()),
+                decode_journal(line_of(old, &intent(false)).as_bytes()),
                 Err(JournalError::UnsupportedVersion(old))
             );
+            for later in [
+                Record::End(Ended::Verified),
+                changed(),
+                Record::Decided {
+                    decision: Decision::Superseded,
+                    offer: OFFER,
+                },
+            ] {
+                let bytes = intent(false).encode() + &line_of(old, &later);
+                assert_eq!(
+                    decode_journal(bytes.as_bytes()),
+                    Err(JournalError::UnsupportedVersion(old)),
+                    "{later:?}"
+                );
+            }
         }
     }
 
@@ -1034,7 +1137,12 @@ mod tests {
 
     #[test]
     fn a_changed_byte_in_a_whole_line_is_corrupt() {
-        let all = text(&[intent(false), Record::End(Ended::Verified)]);
+        let all = text(&[
+            intent(false),
+            Record::Ending(Ended::Verified),
+            Record::End(Ended::Verified),
+        ]);
+        assert!(decode_journal(&all).is_ok());
         for i in 0..all.len() {
             if all[i] == b'\n' {
                 continue;
@@ -1058,6 +1166,27 @@ mod tests {
                 Record::End(Ended::Failed),
                 Record::End(Ended::Failed),
             ],
+            // Issue 19: `ending` fixes the end. Only an end that closes offers elsewhere has
+            // one, once, before the end line of that same end.
+            vec![intent(false), Record::End(Ended::Verified)],
+            vec![intent(false), Record::Ending(Ended::Failed)],
+            vec![intent(false), Record::Ending(Ended::Restored)],
+            vec![
+                intent_of(WriteKind::Restore, false),
+                Record::Ending(Ended::Verified),
+            ],
+            vec![intent(false), changed(), Record::Ending(Ended::Verified)],
+            vec![
+                intent(false),
+                Record::Ending(Ended::Verified),
+                Record::Ending(Ended::Verified),
+            ],
+            vec![
+                intent(false),
+                Record::Ending(Ended::Verified),
+                Record::End(Ended::Failed),
+            ],
+            vec![intent(false), Record::Ending(Ended::Verified), changed()],
         ] {
             assert!(decode_journal(&text(&bad)).is_err(), "{bad:?}");
         }

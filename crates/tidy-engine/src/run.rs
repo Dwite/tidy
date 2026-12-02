@@ -36,9 +36,10 @@
 //!   writes the lines it returns, and decides nothing about an offer on its own. An offer is
 //!   shown only once the journal holds it (`changed <seen>`), read back under the lock: never
 //!   from a pending journal. It stays open until a decision line: a Restore of it that lands
-//!   (live, or found by recovery), [`keep_current`], or a later apply on the phone that verifies
-//!   (written before that apply's end line). Its `seen` never changes: a Restore sends only over
-//!   the phone state the human was shown with the offer.
+//!   (live, or found by recovery), [`keep_current`], or a later apply on the phone that verifies.
+//!   Such a decision line is written only after the end that causes it is fixed in its own
+//!   journal (`ending <word>`), and before that journal's end line (issue 19). Its `seen` never
+//!   changes: a Restore sends only over the phone state the human was shown with the offer.
 //! - An [`Approval`] binds the phone it was made for, the approved draft (a digest of its
 //!   canonical form and pins), and the content of the phone state the human planned on. A
 //!   request for another phone is refused; a look that finds other content is drift, also
@@ -53,7 +54,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
-use tidy_core::offer::{self, Cause, Offer, OfferEvent, OfferKey, OfferState, Refusal};
+use tidy_core::offer::{
+    self, Cause, Offer, OfferEvent, OfferKey, OfferSource, OfferState, Refusal,
+};
 use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, BackupId, Backups, Canon, ConfigError, Conflict,
     ContentDigest, DecodeError, Device, DeviceError, Effect, Ended, Event, FailKind, Grid,
@@ -61,7 +64,7 @@ use tidy_core::{
     Mismatch, Observed, Op, Outcome, PageUuid, PhoneRead, PinBook, PinChange, PinMark, PinStatus,
     Plan, RawReply, Readback, ReadbackPolicy, Record, Recovery, Seen, Sent, Session, SettlePolicy,
     SettleWindow, Source, Storage, Udid, Unverifiable, Verdict, Warning, WireFlags, WirePayload,
-    Write, WriteContext, WriteFacts, WriteKind, build_payload, canon, decode_inventory,
+    Write, WriteContext, WriteFacts, WriteKind, build_payload, canon, closing, decode_inventory,
     error_envelope, judge, pending, reconcile, step, validate,
 };
 
@@ -941,10 +944,11 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         Ok(Plan { pins, kind, limits })
     }
 
-    /// Refuse a write while an earlier journal is open or cannot be read, and a Restore whose
-    /// offer the lifecycle does not let go on (not open, or another offer now). A listed journal
-    /// that reads empty vanished after the listing: no one knows what it held, so it counts as
-    /// open.
+    /// Refuse a write while an earlier journal is open (pending, or closing: its end is fixed,
+    /// but what it causes on other journals may not be written yet) or cannot be read, and a
+    /// Restore whose offer the lifecycle does not let go on (not open, or another offer now). A
+    /// listed journal that reads empty vanished after the listing: no one knows what it held, so
+    /// it counts as open.
     fn check_journals(&mut self) -> Result<(), AbortReason> {
         let j = self.stores.journals;
         let applies = j
@@ -954,7 +958,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         for apply in applies {
             let records = listed_records(j, self.udid(), &apply)
                 .map_err(|error| self.store_failure(error, AbortReason::Unresolved))?;
-            unresolved |= pending(&records).is_some();
+            unresolved |= pending(&records).is_some() || closing(&records).is_some();
         }
         if unresolved {
             return Err(AbortReason::Unresolved);
@@ -988,7 +992,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                 // restored has no journal: its decision is written here.
                 let event = OfferEvent::Restored { key: offer.key };
                 (if *o == Outcome::AlreadyApplied {
-                    feed(j, udid, &offer.source, event)
+                    feed(j, udid, &offer.source, event).map(drop)
                 } else {
                     Ok(())
                 })
@@ -1044,7 +1048,10 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                     kind: self.job.kind(),
                     source: match &self.job {
                         Job::Apply { .. } => None,
-                        Job::Restore { offer, .. } => Some(offer.source.clone()),
+                        Job::Restore { offer, .. } => Some(OfferSource {
+                            apply: offer.source.clone(),
+                            key: offer.key,
+                        }),
                     },
                     backup,
                     payload: *p.hash(),
@@ -1073,13 +1080,12 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             {
                 return Err(Storage("journal"));
             }
-            // The end line as the offer lifecycle writes it, after what it causes elsewhere (a
-            // verified apply supersedes every other offer, a landed Restore closes its own). An
-            // apply's `changed` end names the newest read: the window is complete and every read
-            // of it succeeded, or the step would not close the journal.
+            // The end as the offer lifecycle writes it (see `end`). An apply's `changed` end
+            // names the newest read: the window is complete and every read of it succeeded, or
+            // the step would not close the journal.
             Mark::End(ended) => {
                 let seen = self.newest.as_ref().map(|(r, _)| r.content_digest());
-                feed(
+                end(
                     self.stores.journals,
                     udid,
                     id,
@@ -1357,17 +1363,35 @@ fn offer_state(j: &dyn Journals, udid: &Udid, apply: &ApplyId) -> Result<OfferSt
     Ok(OfferState::of(&j.records(udid, apply)?))
 }
 
-/// Feed `event` to the offer of `apply`'s journal: write what it causes on other journals of
-/// the phone, then the line the lifecycle returns for `apply`. The store appends a line only
-/// where it follows the journal it finds, so a decision that names one offer never lands on a
-/// journal that holds another ([`tidy_core::append_point`]). A failure stops before `apply`'s
-/// own line: an end line is written only after everything it causes.
-fn feed(
+/// End `apply`'s journal with `event` (an [`OfferEvent::End`]). An end that causes events on
+/// other journals takes two lines: `ending <word>` first, which fixes the end, then the events
+/// it causes, then `end <word>`. So a decision line on another journal never stands for an end
+/// that did not happen (issue 19). A failure after `ending` leaves the journal closing, and
+/// recovery finishes it with the same end.
+fn end(
     j: &dyn Journals,
     udid: &Udid,
     apply: &ApplyId,
     event: OfferEvent,
 ) -> Result<(), StoreError> {
+    if let OfferState::Closing { .. } = feed(j, udid, apply, event)? {
+        feed(j, udid, apply, event)?;
+    }
+    Ok(())
+}
+
+/// Feed `event` to the offer of `apply`'s journal: write what it causes on other journals of
+/// the phone, then the line the lifecycle returns for `apply`, and return the new state. The
+/// store appends a line only where it follows the journal it finds, so a decision that names
+/// one offer never lands on a journal that holds another ([`tidy_core::append_point`]). A
+/// failure stops before `apply`'s own line: an end line is written only after everything it
+/// causes.
+fn feed(
+    j: &dyn Journals,
+    udid: &Udid,
+    apply: &ApplyId,
+    event: OfferEvent,
+) -> Result<OfferState, StoreError> {
     let next = offer::next(&offer_state(j, udid, apply)?, event).map_err(refused)?;
     match &next.cause {
         Some(Cause::Supersede) => {
@@ -1382,10 +1406,10 @@ fn feed(
         }
         None => {}
     }
-    match next.record {
-        Some(line) => j.append(udid, apply, &line),
-        None => Ok(()),
+    if let Some(line) = &next.record {
+        j.append(udid, apply, line)?;
     }
+    Ok(next.state)
 }
 
 fn refused(_: Refusal) -> StoreError {
@@ -1429,8 +1453,10 @@ pub fn keep_current<B>(stores: &Stores<'_, B>, offer: RestoreOffer) -> Result<()
 /// again every Restore offer no human decided yet. Never a write: a phone in neither state is a
 /// [`FailKind::RecoveryRequired`] for a human, and an apply cut short is not sent again (G11).
 ///
-/// Pending journals come first: an open offer needs no read of the phone, and a pending Restore
-/// may close the offer it restored. The intent sets the read count and the wait before each
+/// Closing journals come first: each wrote the end it closes with (`ending <word>`), so recovery
+/// reads no phone for it, sends the events that end causes again, and writes its end line. Then
+/// pending journals: an open offer needs no read of the phone, and a pending Restore may close
+/// the offer it restored. The intent sets the read count and the wait before each
 /// read. A successful window has the state before followed by only the target's exact content,
 /// or only the target throughout. A window with only the state before closes as `NotApplied`.
 /// A failed read keeps the journal open. Every device call uses `cfg`'s deadline. Recovery
@@ -1439,8 +1465,9 @@ pub fn keep_current<B>(stores: &Stores<'_, B>, offer: RestoreOffer) -> Result<()
 ///
 /// Before a journal's end line, the offer lifecycle ([`tidy_core::offer`]) hears what it means:
 /// an apply that closes `Verified` closes every other open offer of the phone (superseded), and
-/// a Restore that closes `Restored` closes the offer its intent names. If that line fails, the
-/// journal stays open, and the next recovery does both again.
+/// a Restore that closes `Restored` closes the offer its intent names. Such an end is fixed
+/// first (`ending <word>`): a recovery that stops after it leaves the journal closing, and the
+/// next recovery finishes that end, whatever the phone holds by then.
 ///
 /// `cfg` is checked before the lock ([`RecoverError::Config`]). One recovery holds the lock
 /// for at most [`SettlePolicy::MAX_HOLD`]. That bound is checked twice before each pending
@@ -1470,6 +1497,19 @@ pub async fn recover<D: Device, B: Backups>(
         match listed_records(j, udid, &apply) {
             Ok(records) => listed.push((apply, records)),
             Err(error) => out.push(still_open(apply, Some(error))),
+        }
+    }
+    for (apply, records) in &listed {
+        if let Some((ended, outcome)) = closing(records) {
+            let event = OfferEvent::End { ended, seen: None };
+            let store_error = end(j, udid, apply, event).err();
+            out.push(Recovered {
+                apply: apply.clone(),
+                outcome,
+                closed: store_error.is_none(),
+                store_error,
+                offer: None,
+            });
         }
     }
     let mut left = SettlePolicy::MAX_HOLD;
@@ -1563,9 +1603,9 @@ async fn close_pending<D: Device, B>(
     }
 }
 
-/// The end line of a journal recovery closes, after the offer events it causes (the same
-/// transition as live): a verified apply supersedes every other open offer, a landed Restore
-/// closes the offer its intent names.
+/// The end of a journal recovery closes, as live (see `end`): a verified apply supersedes every
+/// other open offer, a landed Restore closes the offer its intent names, each after the
+/// `ending` line that fixes that end.
 fn end_journal(
     j: &dyn Journals,
     udid: &Udid,
@@ -1584,7 +1624,7 @@ fn end_journal(
         ended: Ended::of(outcome),
         seen: last,
     };
-    feed(j, udid, apply, event)
+    end(j, udid, apply, event)
 }
 
 /// The phone's content and grid over the whole settle window. A failed or superseded read

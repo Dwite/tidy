@@ -94,12 +94,20 @@ fn journal_contract(j: &dyn Journals) {
         "no journal to append to"
     );
     j.begin(&udid(), &apply("a1"), &intent()).unwrap();
-    j.append(&udid(), &apply("a1"), &Record::End(Ended::Verified))
-        .unwrap();
+    for line in [
+        Record::Ending(Ended::Verified),
+        Record::End(Ended::Verified),
+    ] {
+        j.append(&udid(), &apply("a1"), &line).unwrap();
+    }
     j.begin(&upper(), &apply("a2"), &intent()).unwrap();
     assert_eq!(
         j.records(&udid(), &apply("a1")).unwrap(),
-        vec![intent(), Record::End(Ended::Verified)]
+        vec![
+            intent(),
+            Record::Ending(Ended::Verified),
+            Record::End(Ended::Verified)
+        ]
     );
     assert_eq!(j.applies(&udid()).unwrap(), vec![apply("a1"), apply("a2")]);
     assert_eq!(j.applies(&other()).unwrap(), vec![]);
@@ -121,7 +129,11 @@ fn journal_contract(j: &dyn Journals) {
     ));
     assert_eq!(
         j.records(&udid(), &apply("a1")).unwrap(),
-        vec![intent(), Record::End(Ended::Verified)]
+        vec![
+            intent(),
+            Record::Ending(Ended::Verified),
+            Record::End(Ended::Verified)
+        ]
     );
     // Review of PR 17 (second round), P2-5: a decision lands only on the journal whose offer
     // it names, checked on the bytes the store appends to.

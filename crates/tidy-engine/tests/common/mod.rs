@@ -8,7 +8,7 @@
 
 pub mod env;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,11 +16,12 @@ use bytes::Bytes;
 use tidy_core::{
     ApplyConfig, Backups, BundleId, Detail, Device, DeviceError, DeviceInfo, HelperList, ItemId,
     Layout, Looks, Op, PageUuid, PngBytes, RawInventory, RawMessage, RawMetrics, RawReply,
-    ReadbackPolicy, Session, Tile, Transport, Udid, WireFlags,
+    ReadbackPolicy, Record, Session, Tile, Transport, Udid, WireFlags,
 };
 use tidy_engine::{
-    ApplyId, ApplyRequest, Host, MemBackups, MemStore, Recovered, Report, RestoreOffer,
-    RestoreRequest, SendError, Stopped, Stores, WriteDevice,
+    ApplyId, ApplyRequest, Host, Journals, Locks, MemBackups, MemStore, PinLedger, Recovered,
+    Report, RestoreOffer, RestoreRequest, SendError, Stopped, StoreError, Stores, WriteDevice,
+    WriteLock,
 };
 use tidy_sim::{Faults, LookupOptions, Quirks, SbState, SimDevice, SimSession, Slot};
 
@@ -721,6 +722,64 @@ impl Bench {
         tidy_engine::recover(p, &self.stores(), &p.udid(), &config())
             .await
             .expect("recovery runs")
+    }
+}
+
+/// A store whose process dies after `left` journal lines: every later line fails unwritten.
+pub struct Dying<'a> {
+    store: &'a MemStore,
+    left: AtomicUsize,
+}
+
+impl<'a> Dying<'a> {
+    pub fn new(store: &'a MemStore, left: usize) -> Self {
+        Self {
+            store,
+            left: AtomicUsize::new(left),
+        }
+    }
+
+    fn line(&self) -> Result<(), StoreError> {
+        self.left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .map(drop)
+            .map_err(|_| StoreError::Io(std::io::ErrorKind::Other))
+    }
+}
+
+impl Locks for Dying<'_> {
+    fn try_lock(&self, u: &Udid) -> Result<Option<WriteLock>, StoreError> {
+        self.store.try_lock(u)
+    }
+}
+
+impl Journals for Dying<'_> {
+    fn begin(&self, u: &Udid, a: &ApplyId, r: &Record) -> Result<(), StoreError> {
+        self.line()?;
+        self.store.begin(u, a, r)
+    }
+
+    fn append(&self, u: &Udid, a: &ApplyId, r: &Record) -> Result<(), StoreError> {
+        self.line()?;
+        self.store.append(u, a, r)
+    }
+
+    fn records(&self, u: &Udid, a: &ApplyId) -> Result<Vec<Record>, StoreError> {
+        self.store.records(u, a)
+    }
+
+    fn applies(&self, u: &Udid) -> Result<Vec<ApplyId>, StoreError> {
+        self.store.applies(u)
+    }
+}
+
+impl PinLedger for Dying<'_> {
+    fn load(&self, u: &Udid) -> Result<tidy_core::PinBook, StoreError> {
+        self.store.load(u)
+    }
+
+    fn save(&self, book: &tidy_core::PinBook) -> Result<(), StoreError> {
+        self.store.save(book)
     }
 }
 

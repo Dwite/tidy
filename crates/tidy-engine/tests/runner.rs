@@ -888,8 +888,13 @@ async fn review_a_reused_apply_id_never_sends() {
     );
     assert_eq!(p.send_calls(), 1);
     let rec = b.store.records(&p.udid(), &id).unwrap();
-    assert_eq!(rec.len(), 2);
-    assert_eq!(rec[1], Record::End(Ended::Verified));
+    assert_eq!(
+        rec[1..],
+        [
+            Record::Ending(Ended::Verified),
+            Record::End(Ended::Verified)
+        ]
+    );
 }
 
 /// G13: a pin-only change is a write; its pins count as sent only after a clean send. On a
@@ -1285,8 +1290,13 @@ async fn review_recovery_cuts_a_torn_tail_and_the_journal_reads_again() {
     let rec = b.recover(&p).await;
     assert!(rec[0].closed, "{rec:?}");
     let records = b.store.records(&u, &a).unwrap();
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[1], Record::End(Ended::Verified));
+    assert_eq!(
+        records[1..],
+        [
+            Record::Ending(Ended::Verified),
+            Record::End(Ended::Verified)
+        ]
+    );
     let mut s2 = drafted(&p).await;
     assert_ne!(
         b.run(&p, &mut s2).await.outcome,
@@ -1521,7 +1531,12 @@ async fn a_store_error_on_a_later_journal_keeps_the_earlier_restore_offer() {
     let later = tidy_engine::ApplyId::parse("zz-later").unwrap();
     assert!(a < later, "A sorts first");
     let mut closed = b.store.journal_bytes(&u, &a).unwrap();
-    closed.extend_from_slice(Record::End(Ended::Verified).encode().as_bytes());
+    for line in [
+        Record::Ending(Ended::Verified),
+        Record::End(Ended::Verified),
+    ] {
+        closed.extend_from_slice(line.encode().as_bytes());
+    }
     b.store.set_journal_bytes(&u, &later, closed);
     let store = RootChangedAt {
         store: b.store.clone(),

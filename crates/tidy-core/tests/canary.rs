@@ -134,6 +134,7 @@ const COVERED: &[&str] = &[
     "Offer",
     "OfferEvent",
     "OfferKey",
+    "OfferSource",
     "OfferState",
     "Opaque",
     "Outcome",
@@ -1366,9 +1367,14 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
     shown.add("Next", &kept);
     let line = kept.record.expect("a decision line").encode();
     assert!(line.contains(&target.to_hex()), "{line}");
+    let source = tidy_core::OfferSource {
+        apply: tidy_core::ApplyId::parse("apply-1").expect("an apply id"),
+        key: offer.key,
+    };
+    shown.add("OfferSource", &source);
     let restore = Record::Intent {
         kind: WriteKind::Restore,
-        source: Some(tidy_core::ApplyId::parse("apply-1").expect("an apply id")),
+        source: Some(source.clone()),
         backup: BackupId::parse("icon-state-000000000002000.plist").expect("a backup id"),
         payload: [8; 32],
         before: target,
@@ -1380,14 +1386,13 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
     };
     let restoring = tidy_core::OfferState::of(&[restore]);
     shown.add("OfferState", &restoring);
-    let landed = tidy_core::offer::next(
-        &restoring,
-        tidy_core::OfferEvent::End {
-            ended: tidy_core::Ended::Restored,
-            seen: None,
-        },
-    )
-    .expect("a Restore ends");
+    let restored = tidy_core::OfferEvent::End {
+        ended: tidy_core::Ended::Restored,
+        seen: None,
+    };
+    let ending = tidy_core::offer::next(&restoring, restored).expect("a Restore fixes its end");
+    shown.add("OfferState", &ending.state);
+    let landed = tidy_core::offer::next(&ending.state, restored).expect("a Restore ends");
     shown.add("Cause", &landed.cause.expect("it closes its offer"));
     shown.add_display(
         "BadApplyId",

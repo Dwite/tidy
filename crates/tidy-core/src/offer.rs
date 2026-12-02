@@ -12,14 +12,16 @@
 //!
 //! | State | Event | Next state | Line written |
 //! |---|---|---|---|
-//! | none (new journal) | an apply's intent | `Pending` | `intent apply -` |
-//! | none (new journal) | a Restore's intent, of offer K of apply S | `Restoring { S, K }` | `intent restore S` (K: its `target` and `before`) |
+//! | none (new journal) | an apply's intent | `Pending` | `intent apply - - -` |
+//! | none (new journal) | a Restore's intent, of offer K of apply S | `Restoring { S, K }` | `intent restore S K` (K copied from S's open offer) |
 //! | `Pending` | `End(Changed)`, with the last read `seen` | `Open { backup, K = (before, seen) }` | `changed <seen>` |
 //! | `Pending` | `End(Changed)`, no read | refused (`OutOfOrder`): the journal stays pending | none |
-//! | `Pending` | `End(Verified)` | `None`, after `LaterVerified` to every other journal of the phone | `end verified` |
+//! | `Pending` | `End(Verified)` | `Closing(Verified)`, cause `Supersede` | `ending verified` |
 //! | `Pending` | `End(other)` | `None` | `end <word>` |
-//! | `Restoring { S, K }` | `End(Restored)` | `None`, after `Restored { K }` to journal S | `end restored` |
+//! | `Restoring { S, K }` | `End(Restored)` | `Closing(Restored)`, cause `Decide { S, K }` | `ending restored` |
 //! | `Restoring` | `End(other)` | `None` | `end <word>` |
+//! | `Closing(e)` | `End(e)` | `None`, after its cause | `end <e>` |
+//! | `Closing(e)` | `End(other)` | refused (`OutOfOrder`) | none |
 //! | `Open K` | `Restore { K, phone }`, phone = `seen` or not read yet | `Open K`: the Restore may go on | none |
 //! | `Open K` | `Restore { K, phone }`, phone ≠ `seen` | refused (`Drift`) | none |
 //! | any other | `Restore` | refused (`Closed`) | none |
@@ -31,17 +33,23 @@
 //! | `None`, `Decided` | `End` | refused (`OutOfOrder`) | none |
 //! | any | a crash | the state of the durable lines | none |
 //!
-//! [`Next::cause`] names the events an end sends to other journals. The engine writes them
-//! first, then the end line: a crash between them leaves the journal pending, and recovery,
-//! which ends it with the same transition, sends them again (each is a no-op the second time).
+//! An end that causes events on other journals ([`Cause`]) is written in two lines: `ending
+//! <word>` fixes the end, then [`Next::cause`] goes to the other journals, then `end <word>`
+//! closes the journal. A decision line on another journal is written only once the end that
+//! causes it is durable, so it never stands for an end that did not happen (issue 19). A crash
+//! after `ending` leaves the journal `Closing`: it still blocks new writes, and recovery
+//! finishes it with the same end, without a read of the phone, and sends the cause again (each
+//! event is a no-op the second time). A crash before `ending` leaves it pending, with no cause
+//! sent: recovery reads the phone and may reach another end.
 //!
 //! Who sends which event (the engine):
 //!
-//! - `End`: the end line of a live apply or Restore, and of recovery.
+//! - `End`: the end of a live apply or Restore, and of recovery; for a `Closing` journal, again,
+//!   with the end its `ending` line names.
 //! - `Restore`: the look of a Restore (phone not read yet), and again right before its send,
 //!   under the lock, with the content of the look's read.
 //! - `Restored`: the cause of a Restore journal's `End(Restored)` (live or in recovery), sent to
-//!   the source journal its intent names; and a live Restore that finds the phone already
+//!   the source journal its intent names, with the key the intent copied; and a live Restore that finds the phone already
 //!   restored (it has no journal), before it releases the lock.
 //! - `Keep`: the human keeps the phone as it is.
 //! - `LaterVerified`: the cause of an apply journal's `End(Verified)`, live or in recovery,
@@ -62,6 +70,16 @@ pub struct OfferKey {
     /// The content of the phone state the apply saw last (the last read of its complete settle
     /// window). A Restore sends only over this state.
     pub seen: ContentDigest,
+}
+
+/// The offer a Restore restores: the journal that holds it, and its key as that journal holds
+/// it. A Restore's intent copies both from the open offer it was approved for, so the decision a
+/// landed Restore sends names that very key: the key is never built again from the backup or
+/// the Restore's target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferSource {
+    pub apply: ApplyId,
+    pub key: OfferKey,
 }
 
 /// An open offer: send `backup` (content `key.before`) over `key.seen`, after a human approves.
@@ -86,6 +104,13 @@ pub enum OfferState {
     Restoring {
         source: ApplyId,
         key: OfferKey,
+    },
+    /// The journal wrote the end it closes with (`ending <word>`), and not yet its end line.
+    /// The end is fixed: [`next`] accepts only that end again, and sends `cause` before the
+    /// end line. Blocks new writes, as a pending journal does.
+    Closing {
+        ended: Ended,
+        cause: Cause,
     },
     /// Shown on every recovery until a decision line closes it.
     Open(Offer),
@@ -120,7 +145,8 @@ pub enum OfferEvent {
 pub struct Next {
     pub state: OfferState,
     pub record: Option<Record>,
-    /// Events for other journals, to write before `record`.
+    /// Events for other journals, to write before `record`. Only an end line of a `Closing`
+    /// journal has one: its end is durable before any of them.
     pub cause: Option<Cause>,
 }
 
@@ -176,6 +202,13 @@ pub fn next(state: &OfferState, event: OfferEvent) -> Result<Next, Refusal> {
             cause,
         })
     };
+    let closing = |ended, cause| {
+        Ok(Next {
+            state: S::Closing { ended, cause },
+            record: Some(Record::Ending(ended)),
+            cause: None,
+        })
+    };
     match (state, event) {
         (
             S::Pending { backup, before },
@@ -202,25 +235,32 @@ pub fn next(state: &OfferState, event: OfferEvent) -> Result<Next, Refusal> {
             },
         )
         | (S::None | S::Open(_) | S::Decided(_), E::End { .. }) => Err(Refusal::OutOfOrder),
+        (S::Closing { ended, cause }, E::End { ended: e, .. }) => {
+            if *ended == e {
+                end(e, Some(cause.clone()))
+            } else {
+                Err(Refusal::OutOfOrder)
+            }
+        }
         (
             S::Pending { .. },
             E::End {
                 ended: Ended::Verified,
                 ..
             },
-        ) => end(Ended::Verified, Some(Cause::Supersede)),
+        ) => closing(Ended::Verified, Cause::Supersede),
         (
             S::Restoring { source, key },
             E::End {
                 ended: Ended::Restored,
                 ..
             },
-        ) => end(
+        ) => closing(
             Ended::Restored,
-            Some(Cause::Decide {
+            Cause::Decide {
                 source: source.clone(),
                 key: *key,
-            }),
+            },
         ),
         (S::Pending { .. } | S::Restoring { .. }, E::End { ended, .. }) => end(ended, None),
         (S::Open(o), E::Restore { key, phone }) if o.key == key => {
@@ -272,16 +312,11 @@ impl OfferState {
             }),
             Record::Intent {
                 kind: WriteKind::Restore,
-                source: Some(source),
-                before,
-                target,
+                source: Some(OfferSource { apply, key }),
                 ..
             } => Some(Self::Restoring {
-                source: source.clone(),
-                key: OfferKey {
-                    before: *target,
-                    seen: *before,
-                },
+                source: apply.clone(),
+                key: *key,
             }),
             _ => None,
         }
@@ -292,7 +327,7 @@ impl OfferState {
     pub(crate) fn after(self, line: &Record) -> Option<Self> {
         let event = match line {
             Record::Intent { .. } => return None,
-            Record::End(ended) => OfferEvent::End {
+            Record::End(ended) | Record::Ending(ended) => OfferEvent::End {
                 ended: *ended,
                 seen: None,
             },
