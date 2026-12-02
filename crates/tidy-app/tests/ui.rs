@@ -174,7 +174,7 @@ fn the_approval_sheet_applies_to_the_demo_phone_and_shows_verified() {
     assert!(!ui.has("sheet"));
     ui.click("review");
     assert!(ui.has("sheet") && ui.has("apply") && ui.has("cancel"));
-    assert!(matches!(ui.rt.state.sheet(), Sheet::Review));
+    assert!(matches!(ui.rt.state.sheet(), Sheet::Review(_)));
     assert_eq!(ui.phone.sends(), 0, "nothing is sent before Apply");
 
     ui.click("apply");

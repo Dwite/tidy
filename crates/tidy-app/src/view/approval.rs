@@ -10,7 +10,7 @@ use super::controls::{Look, button, rule};
 use super::glyphs::{self, glyph};
 use super::theme::{Theme, ty};
 use crate::engine::Stage;
-use crate::sheet::{Finish, Sheet, Verdict, Work};
+use crate::sheet::{Finish, Review, Sheet, Verdict, Work};
 use crate::state::Tidy;
 
 const WIDTH: f32 = 520.0;
@@ -79,7 +79,52 @@ fn change_list(t: &Theme, tidy: &Tidy) -> El {
         )
 }
 
-fn review(t: &Theme, tidy: &Tidy) -> El {
+/// What the check of the draft found, above Apply: problems that keep Apply off, then warnings.
+fn findings(t: &Theme, r: &Review) -> Option<El> {
+    if r.problems.is_empty() && r.warnings.is_empty() {
+        return None;
+    }
+    let mut list = col()
+        .key("review-findings")
+        .w_full()
+        .px(22.0)
+        .py(12.0)
+        .gap(8.0);
+    let rows = r
+        .problems
+        .iter()
+        .map(|p| ("problem", p, glyphs::ALERT, t.danger))
+        .chain(
+            r.warnings
+                .iter()
+                .map(|w| ("warning", w, glyphs::INFO, t.warning)),
+        );
+    let mut counts = [0usize; 2];
+    for (kind, line, icon, tint) in rows {
+        let n = &mut counts[usize::from(kind == "warning")];
+        list = list.child(
+            row()
+                .key(format!("{kind}-{n}"))
+                .role("listitem")
+                .label(line.clone())
+                .w_full()
+                .gap(8.0)
+                .items_start()
+                .child(glyph(icon, 14.0, 1.7, tint).mt(1.0))
+                .child(
+                    text(line.clone())
+                        .font(ty::CALLOUT)
+                        .color(t.text_secondary)
+                        .wrap()
+                        .grow(1.0),
+                ),
+        );
+        *n += 1;
+    }
+    Some(col().w_full().child(rule(t, false)).child(list))
+}
+
+fn review(t: &Theme, tidy: &Tidy, r: &Review) -> El {
     let n = tidy.lines().len();
     let title = format!(
         "Apply {n} change{} to {}?",
@@ -97,11 +142,12 @@ fn review(t: &Theme, tidy: &Tidy) -> El {
         ))
         .child(rule(t, false))
         .child(change_list(t, tidy))
+        .children(findings(t, r))
         .child(footer(
             t,
             vec![
                 button(t, "cancel", "Cancel", Look::Plain, true, |app: &mut Tidy, _| app.close_sheet()),
-                button(t, "apply", "Apply", Look::Primary, true, |app: &mut Tidy, _| app.apply())
+                button(t, "apply", "Apply", Look::Primary, r.problems.is_empty(), |app: &mut Tidy, _| app.apply())
                     .default_button(),
             ],
         ))
@@ -237,7 +283,7 @@ fn verdict_style(t: &Theme, v: Verdict) -> (&'static [&'static str], Color) {
     }
 }
 
-fn done(t: &Theme, f: &Finish) -> El {
+fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     let (icon, tint) = verdict_style(t, f.verdict);
     let mut body = col().key("outcome").w_full().px(22.0).py(12.0).gap(8.0);
     if f.verdict == Verdict::NeedsAttention {
@@ -262,7 +308,7 @@ fn done(t: &Theme, f: &Finish) -> El {
                 .items_center()
                 .child(glyph(glyphs::RESTORE, 13.0, 1.6, t.text_secondary))
                 .child(
-                    text(format!("A backup was saved before the write: {b}"))
+                    text(format!("Backup saved at {b}, before the write."))
                         .font(ty::CALLOUT)
                         .color(t.text_secondary),
                 ),
@@ -290,7 +336,7 @@ fn done(t: &Theme, f: &Finish) -> El {
         );
     }
     let mut buttons = Vec::new();
-    if f.can_restore() {
+    if f.verdict == Verdict::NeedsAttention && tidy.can_restore() {
         buttons.push(button(
             t,
             "keep-current",
@@ -333,9 +379,9 @@ fn done(t: &Theme, f: &Finish) -> El {
 pub fn approval(t: &Theme, tidy: &Tidy) -> Option<El> {
     let content = match tidy.sheet() {
         Sheet::Closed => return None,
-        Sheet::Review => review(t, tidy),
+        Sheet::Review(r) => review(t, tidy, r),
         Sheet::Working(w) => working(t, tidy, *w),
-        Sheet::Done(f) => done(t, f),
+        Sheet::Done(f) => done(t, tidy, f),
     };
     let card = col()
         .key("sheet")

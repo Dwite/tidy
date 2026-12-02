@@ -6,7 +6,11 @@
 use std::sync::Arc;
 
 use rune::{Drag, Live, Phase, Tx};
-use tidy_core::{DockTile, Folder, FolderKey, ItemId, Layout, PageKey, Session, Tile};
+use tidy_core::{
+    DockTile, Folder, FolderKey, Inventory, ItemId, Layout, PageKey, Session, Source, Tile,
+    WireFlags, WriteContext, validate,
+};
+use tidy_engine::RestoreOffer;
 
 use crate::aim::{self, Aim, Refusal, Scene, Target};
 use crate::art::IconCache;
@@ -18,7 +22,7 @@ use crate::engine::{
 };
 use crate::geo::{self, Rect};
 use crate::labels::{each_item, icon_label, item_key};
-use crate::sheet::{Finish, Sheet, Work, finish_from};
+use crate::sheet::{Finish, Review, Sheet, Verdict, Work, finish_from, warning_text};
 
 /// Pointer travel before a press becomes a lift.
 const LIFT_DISTANCE: f32 = 4.0;
@@ -68,6 +72,13 @@ pub struct Notice {
     due: f64,
 }
 
+/// A Restore the person may still approve, with the outcome it was offered with. The editor keeps
+/// it until a read shows the phone holds something else than the state the person saw.
+struct Attention {
+    offer: RestoreOffer,
+    finish: Finish,
+}
+
 /// The editor.
 pub struct Tidy {
     backend: Backend,
@@ -76,6 +87,8 @@ pub struct Tidy {
     /// `None` while the engine holds it for an apply, a Restore or a refresh.
     session: Option<Session>,
     names: AppNames,
+    /// The phone's apps from the first read, for the check of the draft at review.
+    inventory: Option<Inventory>,
     base: Layout,
     draft: Layout,
     lines: Vec<ChangeLine>,
@@ -88,6 +101,7 @@ pub struct Tidy {
     /// Travel of the held icon, drawn by the frame without running the view (O§12).
     offset: Live<[f32; 2]>,
     sheet: Sheet,
+    attention: Option<Attention>,
     /// The outcome of a Restore, waiting for the phone to be read again.
     restored: Option<Finish>,
     notice: Option<Notice>,
@@ -119,6 +133,7 @@ impl Tidy {
             readbacks: config.readbacks.max(1),
             session: None,
             names: AppNames::new(),
+            inventory: None,
             base: empty_layout(),
             draft: empty_layout(),
             lines: Vec::new(),
@@ -130,6 +145,7 @@ impl Tidy {
             carry: None,
             offset: Live::new([0.0, 0.0]),
             sheet: Sheet::Closed,
+            attention: None,
             restored: None,
             notice: None,
             load_error: None,
@@ -138,6 +154,7 @@ impl Tidy {
         match loaded {
             Ok(loaded) => {
                 tidy.names = loaded.names;
+                tidy.inventory = loaded.inventory;
                 tidy.session = Some(loaded.session);
                 tidy.sync();
             }
@@ -220,6 +237,12 @@ impl Tidy {
     #[must_use]
     pub fn sheet(&self) -> &Sheet {
         &self.sheet
+    }
+
+    /// Whether a Restore offer waits for the person.
+    #[must_use]
+    pub fn can_restore(&self) -> bool {
+        self.attention.is_some()
     }
 
     #[must_use]
@@ -506,23 +529,71 @@ impl Tidy {
 
     // ---- the approval sheet ----------------------------------------------------------------
 
-    /// Open the sheet on the change list.
+    /// Open the sheet on the change list, with what a check of the draft finds.
     pub fn review(&mut self) {
-        if !self.lines.is_empty() && self.session.is_some() && matches!(self.sheet, Sheet::Closed) {
-            self.sheet = Sheet::Review;
+        if self.carry.is_some() || self.lines.is_empty() || !matches!(self.sheet, Sheet::Closed) {
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        self.sheet = Sheet::Review(self.check(session));
+    }
+
+    /// Validate the draft as the engine will before the send (O§4), with the inventory of the
+    /// first read. The engine checks again with a fresh one.
+    fn check(&self, session: &Session) -> Review {
+        let Some(inventory) = &self.inventory else {
+            return Review {
+                warnings: vec![
+                    "tidy could not read the list of apps, so it checks the layout when you apply."
+                        .to_owned(),
+                ],
+                problems: Vec::new(),
+            };
+        };
+        let draft = session.layout();
+        let cx = WriteContext {
+            source: Source::of(self.backend.udid(), session),
+            inventory,
+            grid: draft.grid(),
+            flags: &WireFlags::default(),
+        };
+        match validate(draft, &cx) {
+            Ok(v) => Review {
+                warnings: v.warnings().iter().map(warning_text).collect(),
+                problems: Vec::new(),
+            },
+            Err(rejection) => Review {
+                warnings: Vec::new(),
+                problems: rejection
+                    .violations()
+                    .iter()
+                    .map(|v| v.reveal().to_string())
+                    .collect(),
+            },
         }
     }
 
-    /// Cancel, or close an ended sheet. A write in flight cannot be cancelled here.
+    /// Cancel, or close an ended sheet. A write in flight cannot be cancelled here. A Restore
+    /// offer outlives the sheet: the toolbar reaches it again.
     pub fn close_sheet(&mut self) {
-        if matches!(self.sheet, Sheet::Review | Sheet::Done(_)) {
+        if matches!(self.sheet, Sheet::Review(_) | Sheet::Done(_)) {
             self.sheet = Sheet::Closed;
+        }
+    }
+
+    /// Open the sheet on the Restore offer again.
+    pub fn show_restore(&mut self) {
+        if self.carry.is_some() || !matches!(self.sheet, Sheet::Closed) {
+            return;
+        }
+        if let Some(a) = &self.attention {
+            self.sheet = Sheet::Done(a.finish.clone());
         }
     }
 
     /// The Apply button: send the draft the person approved, through the engine.
     pub fn apply(&mut self) {
-        if !matches!(self.sheet, Sheet::Review) {
+        if !matches!(&self.sheet, Sheet::Review(r) if r.problems.is_empty()) {
             return;
         }
         let Some(session) = self.session.take() else {
@@ -536,13 +607,13 @@ impl Tidy {
         });
     }
 
-    /// The Restore button. It only runs from an ended sheet that holds an offer, so tidy never
+    /// The Restore button. It only runs from the ended sheet that shows the offer, so tidy never
     /// restores by itself.
     pub fn restore(&mut self) {
-        let Sheet::Done(finish) = &mut self.sheet else {
+        if !matches!(&self.sheet, Sheet::Done(f) if f.verdict == Verdict::NeedsAttention) {
             return;
-        };
-        let Some(offer) = finish.offer.take() else {
+        }
+        let Some(Attention { offer, .. }) = self.attention.take() else {
             return;
         };
         self.engine.restore(RestoreJob { offer });
@@ -619,15 +690,24 @@ impl Tidy {
                 let Applied {
                     session,
                     mut report,
+                    backup_at,
                 } = *done;
                 self.session = Some(session);
-                self.sheet = Sheet::Done(finish_from(&mut report));
+                self.forget_moot_offer();
+                let finish = finish_from(&report, backup_at.map(time_text));
+                self.offered(report.take_restore_offer(), &finish);
+                self.sheet = Sheet::Done(finish);
                 self.sync();
                 true
             }
             Event::Restored(done) => {
-                let Restored { mut report } = *done;
-                self.restored = Some(finish_from(&mut report));
+                let Restored {
+                    mut report,
+                    backup_at,
+                } = *done;
+                let finish = finish_from(&report, backup_at.map(time_text));
+                self.offered(report.take_restore_offer(), &finish);
+                self.restored = Some(finish);
                 if let Some(session) = self.session.take() {
                     self.engine.refresh(session);
                 }
@@ -637,6 +717,9 @@ impl Tidy {
                 let Refreshed { session, loaded } = *done;
                 self.session = Some(session);
                 self.sync();
+                if loaded.is_ok() {
+                    self.forget_moot_offer();
+                }
                 let mut finish = self.restored.take();
                 if let (Err(_), Some(f)) = (loaded, finish.as_mut()) {
                     f.notes
@@ -649,6 +732,42 @@ impl Tidy {
             }
         }
     }
+}
+
+impl Tidy {
+    fn offered(&mut self, offer: Option<RestoreOffer>, finish: &Finish) {
+        if let Some(offer) = offer {
+            self.attention = Some(Attention {
+                offer,
+                finish: finish.clone(),
+            });
+        }
+    }
+
+    /// Drop the Restore offer once the session's last read of the phone is not the state the
+    /// person was shown: a Restore would refuse it (`Drift`), so the offer is moot.
+    fn forget_moot_offer(&mut self) {
+        let (Some(a), Some(session)) = (&self.attention, &self.session) else {
+            return;
+        };
+        if session.base_reply().content_digest() != a.offer.seen() {
+            self.attention = None;
+        }
+    }
+}
+
+/// `2:41 PM`, on the Mac's clock.
+fn time_text(at: std::time::SystemTime) -> String {
+    let ms = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let t = rune::LocalTime::at(ms);
+    let hour = match t.hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    let half = if t.hour < 12 { "AM" } else { "PM" };
+    format!("{hour}:{:02} {half}", t.minute)
 }
 
 fn empty_layout() -> Layout {

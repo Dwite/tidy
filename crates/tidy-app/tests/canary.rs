@@ -59,6 +59,7 @@ const SAFE: &[(&str, &str)] = &[
     ("Refreshed", "no Debug and no Display"),
     ("Refusal", "a fieldless enum"),
     ("Restored", "no Debug and no Display"),
+    ("Review", "no Debug and no Display"),
     ("RestoreJob", "no Debug and no Display"),
     ("ApplyJob", "no Debug and no Display"),
     ("Scene", "holds a core Layout and numbers"),

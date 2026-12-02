@@ -1,11 +1,11 @@
 //! The approval sheet's state: review, work in flight, and the outcome in words a person reads.
 //!
 //! No rollback happens here or in the runner (user decision 2026-12-01). A write that leaves the
-//! phone in neither state ends [`Verdict::NeedsAttention`], and the only way to a Restore is the
-//! button that the [`Finish`] holds the offer for.
+//! phone in neither state ends [`Verdict::NeedsAttention`]. The editor keeps the Restore offer
+//! until a read shows the phone moved on, and only a click on Restore spends it.
 
 use tidy_core::{AbortReason, FailKind, Outcome, Recovery, Unverifiable, Warning};
-use tidy_engine::{Report, RestoreOffer};
+use tidy_engine::Report;
 
 use crate::engine::Stage;
 
@@ -13,12 +13,22 @@ use crate::engine::Stage;
 #[allow(clippy::large_enum_variant)] // one value lives in the app state, never in a collection
 pub enum Sheet {
     Closed,
-    /// The change list with Apply and Cancel.
-    Review,
+    /// The change list with what validation found, Apply and Cancel.
+    Review(Review),
     /// An apply or a Restore is running.
     Working(Work),
     /// It ended.
     Done(Finish),
+}
+
+/// What the check of the draft found when the sheet opened (O§4, O§9): the person sees the
+/// warnings before Apply, not after the write.
+#[derive(Clone, Default)]
+pub struct Review {
+    /// Things the write may change on its own. They do not block.
+    pub warnings: Vec<String>,
+    /// Reasons the phone would refuse the layout. Apply stays off while there is one.
+    pub problems: Vec<String>,
 }
 
 /// Progress of the apply or Restore in flight.
@@ -48,6 +58,7 @@ pub enum Verdict {
 }
 
 /// An ended apply or Restore.
+#[derive(Clone)]
 pub struct Finish {
     pub verdict: Verdict,
     pub title: String,
@@ -56,21 +67,13 @@ pub struct Finish {
     pub notes: Vec<String>,
     /// How many places the phone differs from the target, for `NeedsAttention`.
     pub differences: usize,
-    /// The backup taken before the write, by its id.
+    /// When the backup taken before the write was saved, as a person reads a time.
     pub backup: Option<String>,
-    /// The Restore the person may approve. Present only after `NeedsAttention`.
-    pub offer: Option<RestoreOffer>,
 }
 
-impl Finish {
-    /// Whether a click on Restore would send the backup.
-    #[must_use]
-    pub fn can_restore(&self) -> bool {
-        self.offer.is_some()
-    }
-}
-
-fn warning_text(w: &Warning) -> String {
+/// A validation warning in words.
+#[must_use]
+pub fn warning_text(w: &Warning) -> String {
     match w {
         Warning::GapsMayClose { pages } => format!(
             "Empty spots on {} page{} may close up.",
@@ -152,13 +155,13 @@ fn finish(verdict: Verdict, title: &str, detail: &str) -> Finish {
         notes: Vec::new(),
         differences: 0,
         backup: None,
-        offer: None,
     }
 }
 
-/// The sheet's words for an ended write. Takes the Restore offer out of `report`.
+/// The sheet's words for an ended write. The warnings of the write are not repeated: the review
+/// showed them before Apply.
 #[must_use]
-pub fn finish_from(report: &mut Report) -> Finish {
+pub fn finish_from(report: &Report, backup_at: Option<String>) -> Finish {
     let mut out = match &report.outcome {
         Outcome::Verified {
             tolerated,
@@ -216,7 +219,6 @@ pub fn finish_from(report: &mut Report) -> Finish {
                 "The phone shows neither the old Home Screen nor your new one. tidy does not undo it by itself. The backup from before the write is saved.",
             );
             f.differences = report.difference().len();
-            f.offer = report.take_restore_offer();
             f
         }
         Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)) => finish(
@@ -239,7 +241,6 @@ pub fn finish_from(report: &mut Report) -> Finish {
             finish(Verdict::Stopped, title, detail)
         }
     };
-    out.notes.extend(report.warnings.iter().map(warning_text));
-    out.backup = report.backup.as_ref().map(ToString::to_string);
+    out.backup = backup_at.filter(|_| report.backup.is_some());
     out
 }

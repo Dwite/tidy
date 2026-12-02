@@ -51,6 +51,19 @@ pub fn toolbar(t: &Theme, tidy: &Tidy) -> El {
             |app: &mut Tidy, _| app.redo(),
         ))
         .child(el().w(10.0));
+    if tidy.can_restore() {
+        right = right.child(
+            button(
+                t,
+                "restore-offer",
+                "Restore Backup…",
+                Look::Plain,
+                true,
+                |app: &mut Tidy, _| app.show_restore(),
+            )
+            .mr(6.0),
+        );
+    }
     if count > 0 {
         right = right.child(pill(&count.to_string(), t.accent_text, t.accent_soft));
     }

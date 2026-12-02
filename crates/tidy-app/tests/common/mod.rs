@@ -136,6 +136,15 @@ impl Ui {
         self.frames(3);
     }
 
+    /// Escape, as a person presses it to dismiss a sheet.
+    pub fn escape(&mut self) {
+        self.rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        self.frames(3);
+    }
+
     /// Frames, with real time passing, until `done` or twenty seconds.
     pub fn wait(&mut self, what: &str, done: impl Fn(&Tidy) -> bool) {
         let t0 = Instant::now();

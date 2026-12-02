@@ -16,9 +16,9 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use rune::Waker;
 use tidy_core::{
-    ApplyConfig, BackupId, Backups, BundleId, Device, DeviceError, DeviceInfo, HelperList, Layout,
-    Looks, PageUuid, PngBytes, PrivateText, RawInventory, RawMetrics, RawReply, ReadbackPolicy,
-    Session, Udid, WireFlags, decode_inventory,
+    ApplyConfig, BackupId, Backups, BundleId, Device, DeviceError, DeviceInfo, HelperList,
+    Inventory, Layout, Looks, PageUuid, PngBytes, PrivateText, RawInventory, RawMetrics, RawReply,
+    ReadbackPolicy, Session, Udid, WireFlags, decode_inventory,
 };
 use tidy_engine::{
     ApplyId, ApplyRequest, Host, MemBackups, MemStore, Report, RestoreOffer, RestoreRequest,
@@ -33,6 +33,16 @@ use crate::demo::DemoPhone;
 pub enum Backend {
     /// The in-memory phone of `tidy-sim`.
     Demo(Arc<DemoPhone>),
+}
+
+impl Backend {
+    /// The phone the editor reads and writes.
+    #[must_use]
+    pub fn udid(&self) -> &Udid {
+        match self {
+            Self::Demo(phone) => &phone.info().udid,
+        }
+    }
 }
 
 /// A step of an apply the user can watch.
@@ -59,6 +69,8 @@ pub type AppNames = HashMap<String, PrivateText>;
 pub struct Loaded {
     pub session: Session,
     pub names: AppNames,
+    /// The apps of the phone, for the check of a draft before Apply. `None` when the read failed.
+    pub inventory: Option<Inventory>,
 }
 
 /// The first read failed. The text is fixed: a phone's error text never reaches the screen.
@@ -84,10 +96,13 @@ pub struct RestoreJob {
 pub struct Applied {
     pub session: Session,
     pub report: Report,
+    /// When the backup of the report was saved.
+    pub backup_at: Option<SystemTime>,
 }
 
 pub struct Restored {
     pub report: Report,
+    pub backup_at: Option<SystemTime>,
 }
 
 pub struct Refreshed {
@@ -127,17 +142,20 @@ pub async fn load<D: Device>(dev: &D) -> Result<Loaded, LoadError> {
     let reply = dev.read_icon_state().await.map_err(|_| LoadError::Device)?;
     let (session, _notes) =
         Session::read(&reply, Arc::new(grid), dev.looks()).map_err(|_| LoadError::Decode)?;
-    let names = match dev.read_inventory().await {
-        Ok(raw) => decode_inventory(&raw, &HelperList::default())
-            .map(|inv| {
-                inv.iter()
-                    .map(|a| (a.bundle.as_str().to_owned(), a.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        Err(_) => AppNames::new(),
+    let inventory = match dev.read_inventory().await {
+        Ok(raw) => decode_inventory(&raw, &HelperList::default()).ok(),
+        Err(_) => None,
     };
-    Ok(Loaded { session, names })
+    let names = inventory.as_ref().map_or_else(AppNames::new, |inv| {
+        inv.iter()
+            .map(|a| (a.bundle.as_str().to_owned(), a.name.clone()))
+            .collect()
+    });
+    Ok(Loaded {
+        session,
+        names,
+        inventory,
+    })
 }
 
 /// Load the Demo phone before the first frame. The phone lives in memory, so this takes
@@ -253,10 +271,18 @@ impl<D: WriteDevice> WriteDevice for Watched<D> {
     }
 }
 
-/// The backup store, with the save reported.
+/// The backup store, with the save reported and its time kept for the sheet.
 struct WatchedBackups {
     inner: MemBackups,
     notify: Notifier,
+    saved: Mutex<HashMap<BackupId, SystemTime>>,
+}
+
+impl WatchedBackups {
+    fn saved_at(&self, id: Option<&BackupId>) -> Option<SystemTime> {
+        let saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
+        id.and_then(|id| saved.get(id).copied())
+    }
 }
 
 impl Backups for WatchedBackups {
@@ -264,7 +290,12 @@ impl Backups for WatchedBackups {
 
     fn save(&self, udid: &Udid, reply: &RawReply, at: SystemTime) -> Result<BackupId, Self::Error> {
         self.notify.stage(Stage::BackingUp);
-        self.inner.save(udid, reply, at)
+        let id = self.inner.save(udid, reply, at)?;
+        self.saved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), at);
+        Ok(id)
     }
 
     fn load(&self, udid: &Udid, id: &BackupId) -> Result<RawReply, Self::Error> {
@@ -358,6 +389,7 @@ fn run(phone: &Arc<DemoPhone>, config: &ApplyConfig, notify: &Notifier, rx: &Rec
     let backups = WatchedBackups {
         inner: MemBackups::new(),
         notify: notify.clone(),
+        saved: Mutex::new(HashMap::new()),
     };
     while let Ok(command) = rx.recv() {
         let watched = Watched {
@@ -370,11 +402,11 @@ fn run(phone: &Arc<DemoPhone>, config: &ApplyConfig, notify: &Notifier, rx: &Rec
         let stores = Stores::new(&backups, &store);
         match command {
             Command::Apply(job) => {
-                let applied = rt.block_on(apply_one(&watched, &stores, config, job));
+                let applied = rt.block_on(apply_one(&watched, &backups, &stores, config, job));
                 notify.send(Event::Applied(Box::new(applied)));
             }
             Command::Restore(job) => {
-                let restored = rt.block_on(restore_one(&watched, &stores, config, job));
+                let restored = rt.block_on(restore_one(&watched, &backups, &stores, config, job));
                 notify.send(Event::Restored(Box::new(restored)));
             }
             Command::Refresh(session) => {
@@ -387,6 +419,7 @@ fn run(phone: &Arc<DemoPhone>, config: &ApplyConfig, notify: &Notifier, rx: &Rec
 
 async fn apply_one<D: WriteDevice>(
     dev: &Watched<D>,
+    backups: &WatchedBackups,
     stores: &Stores<'_, WatchedBackups>,
     config: &ApplyConfig,
     job: ApplyJob,
@@ -419,11 +452,17 @@ async fn apply_one<D: WriteDevice>(
     )
     .await
     .expect("no stop was asked");
-    Applied { session, report }
+    let backup_at = backups.saved_at(report.backup.as_ref());
+    Applied {
+        session,
+        report,
+        backup_at,
+    }
 }
 
 async fn restore_one<D: WriteDevice>(
     dev: &Watched<D>,
+    backups: &WatchedBackups,
     stores: &Stores<'_, WatchedBackups>,
     config: &ApplyConfig,
     job: RestoreJob,
@@ -450,7 +489,8 @@ async fn restore_one<D: WriteDevice>(
     )
     .await
     .expect("no stop was asked");
-    Restored { report }
+    let backup_at = backups.saved_at(report.backup.as_ref());
+    Restored { report, backup_at }
 }
 
 async fn refresh_one<D: WriteDevice>(dev: &Watched<D>, mut session: Session) -> Refreshed {
