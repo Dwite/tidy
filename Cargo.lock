@@ -3975,8 +3975,16 @@ dependencies = [
 name = "tidy-app"
 version = "0.0.1"
 dependencies = [
+ "bytes",
+ "getrandom 0.4.3",
+ "plist",
  "rune",
  "serde_json",
+ "thiserror 2.0.21",
+ "tidy-core",
+ "tidy-engine",
+ "tidy-sim",
+ "tokio",
 ]
 
 [[package]]

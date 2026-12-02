@@ -106,6 +106,12 @@ impl SimDevice {
         self.render_icon_state()
     }
 
+    /// What the state renders to now, as `getIconState` would answer once no stale reply is
+    /// left. It reads nothing and changes nothing: for tests that look at the phone.
+    pub fn peek_icon_state(&self) -> Vec<u8> {
+        self.render_icon_state()
+    }
+
     /// `setIconState`. `xml_or_binary` is the plist request `{command: "setIconState", iconState}`, XML or
     /// binary, with or without the 4-byte length frame. A bare state has no command and is not a write.
     pub fn set_icon_state(&mut self, xml_or_binary: &[u8]) -> SetResult {
