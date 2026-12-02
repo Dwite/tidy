@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use rune::{Drag, Live, Phase, Tx};
 use tidy_core::{
-    DockTile, Folder, FolderKey, Inventory, ItemId, Layout, Outcome, PageKey, PhoneRead, Seen,
-    Session, Source, Tile, WireFlags, WriteContext, validate,
+    ContentDigest, DockTile, Folder, FolderKey, Inventory, ItemId, Layout, Outcome, PageKey,
+    PhoneRead, Session, Source, Tile, WireFlags, WriteContext, validate,
 };
-use tidy_engine::{ApplyId, Approval, MemStore, RestoreOffer};
+use tidy_engine::{Approval, MemStore, RestoreOffer};
 
 use crate::aim::{self, Aim, Frame, Refusal, Scene, Spot, Target};
 use crate::art::IconCache;
@@ -90,12 +90,6 @@ struct Attention {
     offer: RestoreOffer,
     /// The words of the outcome that made the offer.
     finish: Finish,
-    /// The draft the person approved for the write that made the offer, when this run sent it:
-    /// the sheet lists what the phone still lacks of it.
-    approved: Option<Layout>,
-    /// How each read of the window that made the offer was judged, when this run saw it: the
-    /// sheet explains an offer from these verdicts, never from a guess.
-    reads: Vec<Seen>,
 }
 
 /// A Restore that ended, waiting for the editor to read the phone again: only that read says
@@ -107,7 +101,7 @@ struct AfterRestore {
     last_read: Option<PhoneRead>,
 }
 
-/// How many approved drafts the editor keeps, for the differences of a later offer.
+/// How many layouts writes were planned on the editor keeps, for the moves of a later offer.
 const SENT_KEPT: usize = 8;
 
 /// The editor.
@@ -146,11 +140,12 @@ pub struct Tidy {
     unchecked: bool,
     /// The base and the draft of the write in flight, for the sheet's differences.
     applying: Option<(Layout, Layout)>,
-    /// The drafts of writes this run sent, by journal name, newest last.
-    sent: Vec<(ApplyId, Layout)>,
-    /// The words, the draft and the reads of the offer a Restore in flight spends, in case it
-    /// does not land.
-    restoring: Option<(Finish, Option<Layout>, Vec<Seen>)>,
+    /// The layouts this run's writes were planned on, by the content of the read each was
+    /// planned on, newest last: a write's backup holds that content, so a Restore offer lists
+    /// the moves back to it.
+    sent: Vec<(ContentDigest, Layout)>,
+    /// The words of the offer a Restore in flight spends, in case it does not land.
+    restoring: Option<Finish>,
     /// The outcome of a Restore, waiting for the phone to be read again.
     restored: Option<AfterRestore>,
     /// Lists of the sheet the person expanded past their first lines.
@@ -850,27 +845,34 @@ impl Tidy {
             moved.backup = f.backup;
             return Some(moved);
         }
-        // Placement by canonical form: keys of folders the write made differ between the draft
-        // and a read, so placement lines show only when the canonical forms differ. Then every
-        // item whose own keys differ (an app's `bundleVersion`, say), which the canonical form
-        // leaves out and a readback still counts.
-        f.differences = a.approved.as_ref().map_or_else(Vec::new, |approved| {
+        // What Restore Backup changes: from the phone now to the backup. Placement by canonical
+        // form: keys of folders the write made differ between the backup and a read, so
+        // placement lines show only when the canonical forms differ. Then every item whose own
+        // keys differ (an app's `bundleVersion`, say), which the canonical form leaves out and a
+        // readback still counts.
+        let backup = self
+            .sent
+            .iter()
+            .rev()
+            .find(|(content, _)| *content == a.offer.backup_content())
+            .map(|(_, l)| l);
+        f.differences = backup.map_or_else(Vec::new, |backup| {
             let base = session.base();
-            let placement = if tidy_core::canon(base) == tidy_core::canon(approved) {
+            let placement = if tidy_core::canon(base) == tidy_core::canon(backup) {
                 Vec::new()
             } else {
-                changes::lines(base, approved, &self.names)
+                changes::lines(base, backup, &self.names)
             };
             placement
                 .into_iter()
                 .map(|l| l.text)
-                .chain(changes::details(base, approved, &self.names))
+                .chain(changes::details(base, backup, &self.names))
                 .collect()
         });
         f.differences_note = f
             .differences
             .is_empty()
-            .then(|| offer_note(a.approved.is_some(), &a.reads).to_owned());
+            .then(|| offer_note(backup.is_some()).to_owned());
         f.shows = Some(read);
         f.unchecked = unchecked();
         Some(f)
@@ -886,6 +888,10 @@ impl Tidy {
         };
         let approved = Approval::of(self.backend.udid(), &session);
         self.applying = Some((session.base().clone(), session.layout().clone()));
+        self.sent
+            .push((session.observed().content, session.base().clone()));
+        let extra = self.sent.len().saturating_sub(SENT_KEPT);
+        self.sent.drain(..extra);
         self.engine.apply(ApplyJob { session, approved });
         self.show(Sheet::Working(Work {
             job: Job::Apply,
@@ -929,16 +935,10 @@ impl Tidy {
             }
             return;
         }
-        let Some(Attention {
-            offer,
-            finish,
-            approved,
-            reads,
-        }) = self.attention.take()
-        else {
+        let Some(Attention { offer, finish }) = self.attention.take() else {
             return;
         };
-        self.restoring = Some((finish, approved, reads));
+        self.restoring = Some(finish);
         self.engine.restore(RestoreJob { offer });
         self.show(Sheet::Working(Work {
             job: Job::Restore,
@@ -1044,15 +1044,10 @@ impl Tidy {
                     Latest::Holds,
                     Job::Restore,
                 );
-                let (words, approved, reads) = match self.restoring.take() {
-                    Some((words, approved, reads)) => (Some(words), approved, reads),
-                    None => (None, None, Vec::new()),
-                };
+                let words = self.restoring.take();
                 self.attention = offer.map(|offer| Attention {
                     offer,
                     finish: words.unwrap_or_else(|| finish.clone()),
-                    approved,
-                    reads,
                 });
                 self.restored = Some(AfterRestore {
                     finish,
@@ -1099,7 +1094,7 @@ impl Tidy {
 impl Tidy {
     fn applied(&mut self, done: Applied) {
         let Applied {
-            id,
+            id: _,
             session,
             mut report,
             backup_at,
@@ -1117,20 +1112,12 @@ impl Tidy {
             Job::Apply,
         );
         finish.notes.extend(folded_note(report.folded()));
-        let approved = self.applying.take().map(|(base, approved)| {
+        if let Some((base, approved)) = self.applying.take() {
             finish.lost = changes::lost(&base, &approved, &self.names, report.conflicts());
-            approved
-        });
-        if let Some(approved) = &approved {
-            self.sent.push((id, approved.clone()));
-            let extra = self.sent.len().saturating_sub(SENT_KEPT);
-            self.sent.drain(..extra);
         }
         self.attention = offer.map(|offer| Attention {
             offer,
             finish: finish.clone(),
-            approved,
-            reads: report.reads().to_vec(),
         });
         let shown = self
             .offer_sheet()
@@ -1254,44 +1241,23 @@ impl Tidy {
             self.attention = None;
             return;
         };
-        let approved = self
-            .sent
-            .iter()
-            .find(|(id, _)| id == offer.source())
-            .map(|(_, l)| l.clone());
-        let (finish, reads) = match self.attention.take() {
-            Some(a) if a.offer == offer => (a.finish, a.reads),
-            _ => (
-                finish_for(&tidy_core::Outcome::Failed(
-                    tidy_core::FailKind::RecoveryRequired(tidy_core::Recovery::Changed),
-                )),
-                Vec::new(),
-            ),
+        let finish = match self.attention.take() {
+            Some(a) if a.offer == offer => a.finish,
+            _ => finish_for(&tidy_core::Outcome::Failed(
+                tidy_core::FailKind::RecoveryRequired(tidy_core::Recovery::Changed),
+            )),
         };
-        self.attention = Some(Attention {
-            offer,
-            finish,
-            approved,
-            reads,
-        });
+        self.attention = Some(Attention { offer, finish });
     }
 }
 
-/// Why an offer lists no difference, from the verdicts of the reads that made it.
-fn offer_note(approved: bool, reads: &[Seen]) -> &'static str {
-    if !approved {
-        return "tidy has no record of the layout you approved for this write, so it cannot list what differs.";
-    }
-    match reads.last() {
-        Some(Seen::Match { .. }) => {
-            "The latest read shows the layout you approved, but the reads before it did not agree, so tidy cannot call the write done."
-        }
-        Some(_) => {
-            "The latest read differs from the layout you approved in a way tidy cannot list here."
-        }
-        None => {
-            "tidy did not see the reads that made this offer, and it lists no difference from the layout you approved, so it cannot call the write done."
-        }
+/// Why an offer lists no move of Restore Backup: `known`, whether tidy holds the backup's
+/// layout from this run.
+fn offer_note(known: bool) -> &'static str {
+    if known {
+        "The phone’s icons, order and grid read the same as the backup’s. Restore Backup still sends it, with the parts listed below."
+    } else {
+        "tidy has no record of the backup’s layout from this run, so it cannot list what Restore Backup changes."
     }
 }
 

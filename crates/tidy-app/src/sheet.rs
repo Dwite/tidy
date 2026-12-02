@@ -102,7 +102,7 @@ pub struct Finish {
     pub detail: String,
     /// Things to know: what the read cannot check, what the phone may change by itself.
     pub notes: Vec<String>,
-    /// For `NeedsAttention`: what would make the phone match the layout the person approved, one
+    /// For a Restore offer: what Restore Backup changes, from the phone now to the backup, one
     /// line per change.
     pub differences: Vec<String>,
     /// For `NeedsAttention` with no line in `differences`: why there is none.
@@ -273,9 +273,8 @@ pub fn also_text(w: Written, job: Job) -> Option<&'static str> {
     }
 }
 
-/// What a result after a send can claim, and what it cannot: `what` is the state the reads
-/// showed, as icons, order and grid. The parts no read shows are listed under it
-/// ([`Finish::unchecked`]).
+/// What a result after a send cannot claim, after `what`: the parts no read shows, listed under
+/// it ([`Finish::unchecked`]). The result fact says what the reads showed, once.
 fn bounded(what: &str) -> String {
     format!("{what} tidy cannot read the parts listed below, so the send may have changed them.")
 }
@@ -429,9 +428,7 @@ pub fn with_latest(mut f: Finish, outcome: &Outcome, latest: Latest, job: Job) -
     f.unchecked = unchecked();
     f.latest = Some(
         match latest {
-            Latest::Holds => {
-                "Phone now: the latest read still shows the same icons, order and grid."
-            }
+            Latest::Holds => "Phone now: the latest read still shows what the result says.",
             Latest::Differs => "Phone now: the latest read shows a different Home Screen.",
             Latest::Unread => "Phone now: unconfirmed. tidy could not read the phone after that.",
         }
@@ -624,10 +621,7 @@ pub fn finish_for(outcome: &Outcome) -> Finish {
         },
         Outcome::NotApplied => {
             let mut f = finish(Verdict::NotApplied, "Not applied", "");
-            f.detail = format!(
-                "{} Your edits are still here.",
-                bounded("The phone’s icons, order and grid read the same as before.")
-            );
+            f.detail = bounded("Your edits are still here.");
             f.unchecked = unchecked();
             f
         }
@@ -689,12 +683,7 @@ pub fn finish_checked(outcome: Option<&Outcome>, latest: Latest, open: bool) -> 
         ),
         Some(o @ Outcome::NotApplied) => with_latest(
             Finish {
-                detail: format!(
-                    "{} Your edits are still here.",
-                    bounded(
-                        "tidy read the phone: its icons, order and grid are the same as before the write."
-                    )
-                ),
+                detail: bounded("Your edits are still here."),
                 ..finish(Verdict::NotApplied, "The write did not land", "")
             },
             o,

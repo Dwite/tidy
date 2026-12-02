@@ -150,16 +150,29 @@ fn a_sent_write_that_reads_as_before_never_says_nothing_changed() {
     assert!(words.contains("icons, order and grid"), "{words}");
     assert!(words.contains("tidy cannot read"), "{words}");
     assert!(words.contains("hidden pages"), "{words}");
+    // r6 P2: the sheet says what the reads showed once, in the result.
+    let Sheet::Done(f) = ui.rt.state.sheet() else {
+        unreachable!()
+    };
+    let said = [Some(&f.detail), f.result.as_ref(), f.latest.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter(|l| l.contains("icons, order and grid"))
+        .count();
+    assert_eq!(said, 1, "{words}");
 }
 
 /// P1-b, history: Check Phone's result and a Restore's result after a send that read as before
-/// claim only icons, order and grid, and name what no read shows.
+/// claim only icons, order and grid, once (r6), and name what no read shows.
 #[test]
 fn a_not_applied_result_claims_only_what_its_reads_show() {
     use tidy_app::sheet::{Job, Latest, finish_checked, finish_for, unchecked, with_latest};
     let o = tidy_core::Outcome::NotApplied;
     let sheets = [
-        ("apply", finish_for(&o)),
+        (
+            "apply",
+            with_latest(finish_for(&o), &o, Latest::Holds, Job::Apply),
+        ),
         ("check", finish_checked(Some(&o), Latest::Holds, false)),
         (
             "restore",
@@ -181,9 +194,10 @@ fn a_not_applied_result_claims_only_what_its_reads_show() {
             !words.contains("home screen from before"),
             "{what}: {words}"
         );
-        assert!(
-            f.detail.contains("icons, order and grid"),
-            "{what}: {words}"
+        assert_eq!(
+            words.matches("icons, order and grid").count(),
+            1,
+            "{what}: the result says it once: {words}"
         );
         assert!(f.detail.contains("tidy cannot read"), "{what}: {words}");
         assert_eq!(f.unchecked, unchecked(), "{what}");

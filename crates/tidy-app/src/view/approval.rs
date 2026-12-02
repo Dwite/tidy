@@ -87,7 +87,9 @@ fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> E
 /// below, the cue has no words, so a screen reader does not read it either. `also`, when the
 /// buttons send, is what the send does that no read can check ([`also`]): it sits above the
 /// buttons, outside the scroll, so it shows whatever the window's size and however long the
-/// lists are.
+/// lists are. A first entry of `buttons` that grows (the review's blocker count) fills the row
+/// left of the buttons. The footer reports when it comes on screen: Apply and Restore wait for
+/// it ([`Tidy::send_armed`]).
 fn footer(t: &Theme, tidy: &Tidy, also: Option<El>, buttons: Vec<El>) -> El {
     let mut r = row()
         .w_full()
@@ -184,6 +186,39 @@ fn change_list(t: &Theme, tidy: &Tidy) -> El {
     list
 }
 
+/// How many problems keep Apply off, in the footer next to it: it shows whatever the window's
+/// size and however long the lists are. `None` with no problem.
+fn blockers(t: &Theme, r: &Review) -> Option<El> {
+    let n = r.problems.len();
+    if n == 0 {
+        return None;
+    }
+    let summary = format!(
+        "{n} problem{} block{} Apply",
+        if n == 1 { "" } else { "s" },
+        if n == 1 { "s" } else { "" }
+    );
+    Some(
+        row()
+            .key("problems-summary")
+            .role("heading")
+            .label(summary.clone())
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .items_center()
+            .child(glyph(glyphs::ALERT, 14.0, 1.7, t.danger))
+            .child(
+                text(summary)
+                    .font(ty::BODY_EMPHASIS)
+                    .color(t.text)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            ),
+    )
+}
+
 /// What the check of the draft found, above Apply: problems that keep Apply off, then warnings.
 fn findings(t: &Theme, r: &Review) -> Option<El> {
     if r.problems.is_empty() && r.warnings.is_empty() {
@@ -195,22 +230,6 @@ fn findings(t: &Theme, r: &Review) -> Option<El> {
         .px(PAD)
         .py(12.0)
         .gap(8.0);
-    if !r.problems.is_empty() {
-        let n = r.problems.len();
-        let summary = format!(
-            "{n} problem{} block{} Apply",
-            if n == 1 { "" } else { "s" },
-            if n == 1 { "s" } else { "" }
-        );
-        list = list.child(
-            row()
-                .key("problems-summary")
-                .role("heading")
-                .label(summary.clone())
-                .w_full()
-                .child(text(summary).font(ty::BODY_EMPHASIS).color(t.text).wrap()),
-        );
-    }
     let rows = r
         .problems
         .iter()
@@ -324,11 +343,14 @@ fn review(t: &Theme, tidy: &Tidy, r: &Review) -> El {
             t,
             tidy,
             also(t, Job::Apply, &r.unchecked),
-            vec![
-                button(t, "cancel", "Cancel", Look::Plain, true, |app: &mut Tidy, _| app.close_sheet()),
-                button(t, "apply", "Apply", Look::Primary, r.problems.is_empty(), |app: &mut Tidy, _| app.apply())
-                    .default_button(),
-            ],
+            blockers(t, r)
+                .into_iter()
+                .chain([
+                    button(t, "cancel", "Cancel", Look::Plain, true, |app: &mut Tidy, _| app.close_sheet()),
+                    button(t, "apply", "Apply", Look::Primary, r.problems.is_empty(), |app: &mut Tidy, _| app.apply())
+                        .default_button(),
+                ])
+                .collect(),
         ))
 }
 
@@ -594,7 +616,7 @@ fn facts(t: &Theme, f: &Finish) -> Vec<El> {
     known.chain(extra).collect()
 }
 
-/// An offer's differences, or why it lists none.
+/// The moves Restore Backup makes, from the phone now to the backup, or why there are none.
 fn differences(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     if f.differences.is_empty() {
         return text(
@@ -610,7 +632,7 @@ fn differences(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
         t,
         tidy,
         "difference",
-        "To match your layout, the phone would still need:",
+        "Restore Backup would make these changes:",
         &f.differences,
     )
 }

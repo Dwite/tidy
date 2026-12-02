@@ -154,13 +154,11 @@ fn a_window_that_ends_on_the_target_describes_its_reads() {
         "{}",
         headline(&ui)
     );
-    assert!(
-        f.differences.is_empty(),
-        "the last read is the approved layout: {:?}",
-        f.differences
+    assert_ne!(
+        f.differences.len(),
+        0,
+        "the offer lists what Restore Backup changes back"
     );
-    let note = f.differences_note.clone().unwrap_or_default();
-    assert!(note.contains("shows the layout you approved"), "{note}");
     assert!(ui.has("restore"), "the person still decides");
 }
 
@@ -178,11 +176,18 @@ fn apply_reads_at_four_and_a_half_to_one() {
     }
 }
 
-/// Visual: a refused review says how many problems block Apply, above the list.
+/// Visual (r6 P2): a refused review counts its blockers in the fixed footer, next to the
+/// disabled Apply, so the count shows whole at the smallest window with 23 changes.
 #[test]
-fn a_refused_review_counts_its_blockers_above_the_list() {
-    let mut ui = Ui::on(common::phone_missing_apps(), false);
-    ui.edit(tidy_app::scenes::edited);
+fn a_refused_review_counts_its_blockers_next_to_apply() {
+    let mut ui = Ui::sized(
+        common::phone_missing_apps(),
+        false,
+        1.0,
+        common::instant(),
+        tidy_app::view::MIN_WINDOW,
+    );
+    common::long_draft(&mut ui, 23);
     ui.click("review");
     ui.settle();
     let Sheet::Review(r) = ui.rt.state.sheet() else {
@@ -194,10 +199,43 @@ fn a_refused_review_counts_its_blockers_above_the_list() {
         summary.label.as_deref(),
         Some(format!("{n} problems block Apply").as_str())
     );
-    let first = ui.element("problem-0").expect("the first problem").rect;
+    assert!(ui.fully_visible("problems-summary"), "{:?}", summary.rect);
+    let apply = ui.element("apply").expect("Apply").rect;
+    let (top, bottom) = (summary.rect[1], summary.rect[1] + summary.rect[3]);
     assert!(
-        summary.rect[1] < first[1],
-        "the summary sits above the list"
+        top < apply[1] + apply[3] && apply[1] < bottom && summary.rect[0] < apply[0],
+        "the count sits on Apply's row, left of it: {:?} / {apply:?}",
+        summary.rect
+    );
+}
+
+/// Visual (r6 P2): a Restore offer lists the moves Restore Backup makes, from what the phone
+/// shows now to the backup, not the moves toward the approved draft.
+#[test]
+fn a_restore_offer_lists_the_moves_back_to_the_backup() {
+    let mut ui = Ui::new();
+    ui.edit(tidy_app::scenes::edited);
+    let backup = ui.rt.state.base().clone();
+    ui.phone.interfere_after_send(reverse_first_page);
+    ui.click("review");
+    ui.click("apply");
+    done(&mut ui, "the apply ends");
+    assert_eq!(verdict(&ui), Some(Verdict::NeedsAttention));
+    let state = &ui.rt.state;
+    let want: Vec<String> = tidy_app::changes::lines(state.base(), &backup, state.names())
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
+    assert_ne!(want.len(), 0, "Restore Backup moves something");
+    let Sheet::Done(f) = state.sheet() else {
+        unreachable!()
+    };
+    assert_eq!(f.differences[..want.len()], want[..]);
+    ui.settle();
+    let words = drawn_words(&ui);
+    assert!(
+        words.contains("restore backup would make these changes:"),
+        "{words}"
     );
 }
 
@@ -325,7 +363,7 @@ fn a_restore_offer_names_what_a_read_cannot_check() {
 
 /// P1 (r4): recovery's reads match the target, then a page is hidden before the check's own
 /// read. The read cannot show it: the sheet names what it did not check, and its "Phone now"
-/// line claims only what a read shows.
+/// line claims only what the result says, which a read shows.
 #[test]
 fn a_check_names_what_its_read_cannot_show() {
     let mut ui = unconfirmed(exact_phone());
@@ -340,7 +378,9 @@ fn a_check_names_what_its_read_cannot_show() {
     }
     let latest = ui.element("fact-latest").and_then(|e| e.label);
     assert!(
-        latest.as_deref().is_some_and(|l| l.contains("icons")),
+        latest
+            .as_deref()
+            .is_some_and(|l| l.contains("what the result says")),
         "{latest:?}"
     );
 }
