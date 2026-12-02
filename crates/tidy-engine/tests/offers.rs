@@ -10,7 +10,7 @@ use common::{
     Bench, Dying, HookedBackups, Hooks, SimPhone, edit_move, phone, phone_with_udid, session,
 };
 use tidy_core::{ApplyConfig, Decision, Ended, FailKind, OfferState, Outcome, Record, Recovery};
-use tidy_engine::{ApplyId, Journals, RestoreOffer, Stores};
+use tidy_engine::{ApplyId, Journals, RecoverError, RestoreOffer, Stores};
 use tidy_sim::{Icon, Quirks, SimDevice, Slot};
 
 const CHANGED: Outcome = Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed));
@@ -443,6 +443,84 @@ async fn i19_a_decision_line_never_outlives_a_changed_end() {
             );
             decision_matches_end(&b, &p, &a, &by, restore);
         }
+    }
+}
+
+/// Issue 19 (P2-4): the live end of a later apply, or of a Restore, stops after any journal
+/// line; then recovery runs. The decision line it causes on the offer's journal must be there
+/// exactly when its end is: never an end line without its decision, never the reverse.
+#[tokio::test(start_paused = true)]
+async fn i19_a_live_end_stopped_after_any_line_keeps_its_decision() {
+    for restore in [false, true] {
+        for lines in 0..6 {
+            let p = phone(Quirks::ios26_6());
+            let b = Bench::new();
+            let offer = side_effect(&p, &b, "app.tidy.demo.recipes")
+                .await
+                .take_restore_offer()
+                .expect("an offer");
+            let a = offer.source().clone();
+            let dying = Dying::new(&b.store, lines);
+            let stores = Stores::new(&b.backups, &dying);
+            if restore {
+                common::restore_on(&p, &stores, offer, cfg(2)).await;
+            } else {
+                let mut s = drafted(&p).await;
+                common::apply_on(&p, &stores, &mut s, cfg(2)).await;
+            }
+            let rec = b.recover(&p).await;
+            assert!(
+                rec.iter().all(|r| r.closed),
+                "restore {restore}, lines {lines}: {rec:?}"
+            );
+            if let Some(by) = other_journal(&b, &p, &a) {
+                decision_matches_end(&b, &p, &a, &by, restore);
+            } else {
+                assert!(
+                    OfferState::of(&b.store.records(&p.udid(), &a).unwrap())
+                        .open()
+                        .is_some(),
+                    "restore {restore}, lines {lines}: no write began, yet the offer closed"
+                );
+            }
+        }
+    }
+}
+
+/// Issue 19 (P2-4): "keep the phone as it is" reads the offer's journal again under the lock.
+/// The offer the human holds may have closed since it was shown (kept, restored, or
+/// superseded): a keep of it is `OfferClosed`, and adds no line.
+#[tokio::test(start_paused = true)]
+async fn i19_keep_reads_the_journal_again() {
+    for closed_by in ["kept", "restored", "superseded"] {
+        let p = phone(Quirks::ios26_6());
+        let b = Bench::new();
+        let shown = side_effect(&p, &b, "app.tidy.demo.recipes")
+            .await
+            .take_restore_offer()
+            .expect("an offer");
+        let a = shown.source().clone();
+        // The same offer, as recovery shows it again: the human holds two copies.
+        let held = offers(b.recover(&p).await).pop().expect("offered again");
+        match closed_by {
+            "kept" => tidy_engine::keep_current(&b.stores(), shown).unwrap(),
+            "restored" => {
+                let r = b.restore_with(&p, shown, cfg(2), None).await.unwrap();
+                assert!(matches!(r.outcome, Outcome::Restored { .. }), "{r:?}");
+            }
+            _ => {
+                let mut s = drafted(&p).await;
+                let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+                assert!(matches!(r.outcome, Outcome::Verified { .. }), "{r:?}");
+            }
+        }
+        let before = b.store.journal_bytes(&p.udid(), &a);
+        let got = tidy_engine::keep_current(&b.stores(), held);
+        assert!(
+            matches!(got, Err(RecoverError::OfferClosed)),
+            "{closed_by}: {got:?}"
+        );
+        assert_eq!(b.store.journal_bytes(&p.udid(), &a), before, "{closed_by}");
     }
 }
 
