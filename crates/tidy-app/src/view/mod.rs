@@ -115,6 +115,9 @@ pub fn spec() -> AppSpec<Tidy> {
         poll: Some(poll),
         on_key: Some(on_key),
         scenes: crate::scenes::SCENES,
+        // macOS draws the system font (SF, a hidden family Rune reads from the system folder). Where
+        // it is absent the text falls back to the bundled Inter.
+        families: (".SF NS, Inter", "ui-monospace"),
         ..AppSpec::new("tidy", WINDOW, Tidy::default, view)
     }
 }

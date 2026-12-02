@@ -37,7 +37,9 @@ impl Ui {
     }
 
     pub fn scaled(phone: DemoPhone, dark: bool, scale: f32) -> Self {
-        rune::text::set_system_fonts(false);
+        // Bundled fonts only, so text measures the same on every host. A run that wants the
+        // system font for its pictures sets TIDY_SYSTEM_FONTS.
+        rune::text::set_system_fonts(std::env::var_os("TIDY_SYSTEM_FONTS").is_some());
         let phone = Arc::new(phone);
         let mut rt = rune::App::new(spec()).headless_runtime(WINDOW, Env::new(dark, scale));
         rt.state = Tidy::on(Backend::Demo(phone.clone()), &fast());
