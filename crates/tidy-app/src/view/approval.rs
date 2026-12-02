@@ -10,7 +10,7 @@ use super::controls::{Look, button, rule};
 use super::glyphs::{self, glyph};
 use super::theme::{Theme, ty};
 use crate::engine::Stage;
-use crate::sheet::{Finish, Job, Review, Sheet, Verdict, Work, unread_text};
+use crate::sheet::{Finish, Job, Review, Sheet, Verdict, Work, also_text, unread_text};
 use crate::state::Tidy;
 
 const WIDTH: f32 = 480.0;
@@ -22,9 +22,8 @@ const BOTTOM: f32 = 24.0;
 /// The part of a sheet between its header and its buttons. It scrolls when the sheet would
 /// pass the window's bottom, so the header and the buttons always show. While content is hidden
 /// under an edge, that edge fades: a cue at rest that more is there.
-fn middle(t: &Theme, tidy: &Tidy, key: &str) -> El {
+fn middle(tidy: &Tidy, key: &str) -> El {
     let cue = tidy.more_below().clone();
-    let shown = t.text_secondary;
     col()
         .key(key.to_owned())
         .w_full()
@@ -37,9 +36,12 @@ fn middle(t: &Theme, tidy: &Tidy, key: &str) -> El {
         .scroll_margin(SCROLL_FADE)
         .on_scroll_offset(move |at: rune::ScrollPos| {
             let hidden = at.max[1] - at.offset[1] > 1.0;
-            cue.set(if hidden { shown } else { shown.alpha(0.0) });
+            cue.set(if hidden { MORE_BELOW } else { "" });
         })
 }
+
+/// The cue while the middle hides content under its bottom edge.
+const MORE_BELOW: &str = "More below \u{2193}";
 
 /// How far a scroll edge fades while content is hidden under it.
 const SCROLL_FADE: f32 = 36.0;
@@ -81,8 +83,11 @@ fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> E
 }
 
 /// The buttons of a sheet, with a cue at the left that shows while the middle hides content
-/// under its bottom edge: at rest, a person sees that the list goes on.
-fn footer(t: &Theme, tidy: &Tidy, buttons: Vec<El>) -> El {
+/// under its bottom edge: at rest, a person sees that the list goes on. With nothing below, the
+/// cue has no words, so a screen reader does not read it either. `also`, when the buttons send, is what the send does
+/// that no read can check ([`also`]): it sits above the buttons, outside the scroll, so it shows
+/// whatever the window's size and however long the lists are.
+fn footer(t: &Theme, tidy: &Tidy, also: Option<El>, buttons: Vec<El>) -> El {
     let mut r = row()
         .w_full()
         .px(PAD)
@@ -91,16 +96,79 @@ fn footer(t: &Theme, tidy: &Tidy, buttons: Vec<El>) -> El {
         .items_center()
         .justify_end()
         .child(
-            text("More below \u{2193}".to_owned())
+            text(String::new())
                 .key("more-below")
                 .font(ty::CALLOUT)
-                .live_text_color(tidy.more_below())
+                .color(t.text_secondary)
+                .live_text(tidy.more_below())
                 .grow(1.0),
         );
     for b in buttons {
         r = r.child(b);
     }
-    col().w_full().child(rule(t, false)).child(r)
+    col()
+        .w_full()
+        .child(rule(t, false))
+        .children(also.map(|a| col().w_full().px(PAD).pt(12.0).child(a)))
+        .child(r)
+}
+
+/// What a send of `job` also does that no read can check, action first: "Apply will also:" and
+/// one short line per part, keyed `unchecked-{i}`.
+fn also(t: &Theme, job: Job, parts: &[tidy_core::Written]) -> Option<El> {
+    let lines: Vec<&str> = parts.iter().filter_map(|w| also_text(*w, job)).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let title = format!(
+        "{} will also, and no read can check it:",
+        if job == Job::Restore {
+            "Restore"
+        } else {
+            "Apply"
+        }
+    );
+    let mut list = col().key("unchecked").w_full().gap(2.0).child(
+        row()
+            .key("unchecked-title")
+            .role("heading")
+            .label(title.clone())
+            .w_full()
+            .child(
+                text(title)
+                    .font(ty::CALLOUT_EMPHASIS)
+                    .color(t.text)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            ),
+    );
+    for (i, line) in lines.into_iter().enumerate() {
+        list = list.child(
+            row()
+                .key(format!("unchecked-{i}"))
+                .role("listitem")
+                .label(line.to_owned())
+                .w_full()
+                .gap(8.0)
+                .items_start()
+                .child(
+                    el().size(4.0, 4.0)
+                        .radius(2.0)
+                        .fill(t.text_secondary)
+                        .mt(6.0),
+                )
+                .child(
+                    text(line.to_owned())
+                        .font(ty::CALLOUT)
+                        .color(t.text_secondary)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    Some(list)
 }
 
 fn change_list(t: &Theme, tidy: &Tidy) -> El {
@@ -161,7 +229,7 @@ fn findings(t: &Theme, r: &Review) -> Option<El> {
                 text(code.clone())
                     .key(format!("{kind}-{n}-code"))
                     .font(ty::CAPTION)
-                    .color(t.text_tertiary)
+                    .color(t.text_secondary)
                     .wrap(),
             );
         }
@@ -181,8 +249,8 @@ fn findings(t: &Theme, r: &Review) -> Option<El> {
     Some(col().w_full().child(rule(t, false)).child(list))
 }
 
-/// What a send writes that no read can check, one line per part, under `title`. Each line is
-/// keyed `unchecked-{i}`.
+/// What a result's reads did not check, one line per part, under `title`. Each line is keyed
+/// `unchecked-{i}`.
 fn unchecked_list(t: &Theme, title: &str, parts: &[tidy_core::Written]) -> Option<El> {
     let lines: Vec<&str> = parts.iter().filter_map(|w| unread_text(*w)).collect();
     if lines.is_empty() {
@@ -243,21 +311,14 @@ fn review(t: &Theme, tidy: &Tidy, r: &Review) -> El {
         ))
         .child(rule(t, false))
         .child(
-            middle(t, tidy, "review-body")
+            middle(tidy, "review-body")
                 .child(change_list(t, tidy))
-                .children(findings(t, r))
-                .children(
-                    unchecked_list(
-                        t,
-                        "A read cannot check these, and the write may change them:",
-                        &r.unchecked,
-                    )
-                    .map(|l| col().w_full().px(PAD).pt(4.0).pb(14.0).child(l)),
-                ),
+                .children(findings(t, r)),
         )
         .child(footer(
             t,
             tidy,
+            also(t, Job::Apply, &r.unchecked),
             vec![
                 button(t, "cancel", "Cancel", Look::Plain, true, |app: &mut Tidy, _| app.close_sheet()),
                 button(t, "apply", "Apply", Look::Primary, r.problems.is_empty(), |app: &mut Tidy, _| app.apply())
@@ -565,15 +626,13 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
         );
     }
     let offer = f.verdict == Verdict::NeedsAttention && f.shows.is_some();
-    body = body.children(unchecked_list(
-        t,
-        if offer {
-            "A read cannot check these, and the Restore may change them:"
-        } else {
-            "What the read did not check:"
-        },
-        &f.unchecked,
-    ));
+    if !offer {
+        body = body.children(unchecked_list(
+            t,
+            "What the read did not check:",
+            &f.unchecked,
+        ));
+    }
     for (i, note) in f.notes.iter().enumerate() {
         body = body.child(
             row()
@@ -595,7 +654,7 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
                 ),
         );
     }
-    let empty = !(f.verdict == Verdict::NeedsAttention && f.shows.is_some())
+    let empty = !offer
         && f.result.is_none()
         && f.latest.is_none()
         && f.lost.is_empty()
@@ -608,17 +667,25 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     if !empty {
         sheet = sheet
             .child(rule(t, false))
-            .child(middle(t, tidy, "outcome-body").child(body));
+            .child(middle(tidy, "outcome-body").child(body));
     }
-    sheet.child(footer(t, tidy, outcome_buttons(t, tidy, f)))
+    let (buttons, restores) = outcome_buttons(t, tidy, f);
+    let restore_also = if restores {
+        also(t, Job::Restore, &f.unchecked)
+    } else {
+        None
+    };
+    sheet.child(footer(t, tidy, restore_also, buttons))
 }
 
 /// Check Phone after an unconfirmed write, or while a write's journal is open; Keep or Restore
 /// after one that needs attention, both in the plain look (neither is the safe default), with a
 /// neutral Not Now that leaves the offer for later; Keep or Check Phone, with Not Now, when the
-/// phone moved on from the state the offer showed; else Done.
-fn outcome_buttons(t: &Theme, tidy: &Tidy, f: &Finish) -> Vec<El> {
+/// phone moved on from the state the offer showed; else Done. `true` with them when one of them
+/// is Restore.
+fn outcome_buttons(t: &Theme, tidy: &Tidy, f: &Finish) -> (Vec<El>, bool) {
     let mut buttons = Vec::new();
+    let mut restores = false;
     if f.verdict == Verdict::Unconfirmed || tidy.needs_check() {
         buttons.push(button(
             t,
@@ -656,7 +723,8 @@ fn outcome_buttons(t: &Theme, tidy: &Tidy, f: &Finish) -> Vec<El> {
             true,
             |app: &mut Tidy, _| app.keep(),
         ));
-        buttons.push(if f.shows.is_some() {
+        restores = f.shows.is_some();
+        buttons.push(if restores {
             button(
                 t,
                 "restore",
@@ -688,7 +756,7 @@ fn outcome_buttons(t: &Theme, tidy: &Tidy, f: &Finish) -> Vec<El> {
             .default_button(),
         );
     }
-    buttons
+    (buttons, restores)
 }
 
 /// The sheet over a scrim, or nothing. It hangs from the toolbar as a macOS sheet does. Each

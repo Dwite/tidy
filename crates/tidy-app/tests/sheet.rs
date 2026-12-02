@@ -259,6 +259,8 @@ fn apply_twice_sends_once() {
     assert_eq!(ui.phone.sends(), 1);
 }
 
+/// The review names what the write may change unseen next to Apply, and no warning repeats it;
+/// the outcome does not bring back what the review said.
 #[test]
 fn review_lists_the_warnings_before_apply_and_the_outcome_does_not_repeat_them() {
     let mut ui = Ui::new();
@@ -268,13 +270,23 @@ fn review_lists_the_warnings_before_apply_and_the_outcome_does_not_repeat_them()
     while let Some(e) = ui.element(&format!("warning-{}", warnings.len())) {
         warnings.push(e.label.unwrap_or_default());
     }
+    let mut also = Vec::new();
+    while let Some(e) = ui.element(&format!("unchecked-{}", also.len())) {
+        also.push(e.label.unwrap_or_default());
+    }
     assert!(
-        !warnings.is_empty(),
-        "the review shows what validation warns about"
+        !also.is_empty(),
+        "the review names what the write may change"
     );
+    for w in &warnings {
+        assert!(
+            !w.contains("close up") && !w.contains("which widget"),
+            "a warning repeats a line next to Apply: {w}"
+        );
+    }
     let apply = ui.element("apply").expect("apply").rect;
-    let first = ui.element("warning-0").expect("a warning").rect;
-    assert!(first[1] < apply[1], "the warnings sit above Apply");
+    let first = ui.element("unchecked-0").expect("a line").rect;
+    assert!(first[1] < apply[1], "the lines sit above Apply");
     assert_eq!(ui.phone.sends(), 0);
 
     ui.click("apply");
@@ -283,10 +295,10 @@ fn review_lists_the_warnings_before_apply_and_the_outcome_does_not_repeat_them()
     let Sheet::Done(f) = ui.rt.state.sheet() else {
         unreachable!()
     };
-    for w in &warnings {
+    for w in warnings.iter().chain(&also) {
         assert!(
             !f.notes.contains(w),
-            "the outcome does not bring back a warning the review showed: {w}"
+            "the outcome does not bring back a line the review showed: {w}"
         );
     }
 }

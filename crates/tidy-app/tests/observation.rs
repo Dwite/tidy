@@ -301,7 +301,7 @@ fn a_restore_offer_names_what_a_read_cannot_check() {
     ui.phone.edit(move_stack);
     assert_eq!(ui.phone.observe(), shown, "a read shows neither change");
     let before = words(&ui);
-    for part in ["hidden pages", "where icons sit"] {
+    for part in ["show any hidden pages", "move icons to the backup’s spots"] {
         assert!(
             before.contains(part),
             "the offer does not name {part}:\n{before}"
@@ -453,7 +453,7 @@ fn an_offer_over_a_metadata_change_names_it() {
     assert!(
         f.differences
             .iter()
-            .any(|l| l.contains("Calls") && l.contains("bundleVersion")),
+            .any(|l| l == "Calls’ app version changed."),
         "{:?} / {note}",
         f.differences
     );

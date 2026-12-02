@@ -11,8 +11,10 @@
 //!
 //! A send writes parts of the Home Screen that no read shows ([`Written::unread`]): where icons
 //! sit on a page, hidden pages, a stack's widget, icon dates. Every sheet that leads to a send
-//! (the review before Apply, a Restore offer) names them before the click, and every result
-//! that claims a state names them with it ([`Review::unchecked`], [`Finish::unchecked`]).
+//! (the review before Apply, a Restore offer) names them next to the button that sends
+//! ([`also_text`]), and every result that claims a state names them with it
+//! ([`Review::unchecked`], [`Finish::unchecked`]). A result's words claim only what its reads
+//! show (icons, order, grid): a send that reads as before still wrote the rest.
 
 use tidy_core::{
     AbortReason, FailKind, ItemId, Outcome, PhoneRead, Recovery, Seen, Violation, Warning, Written,
@@ -147,21 +149,15 @@ impl Latest {
 }
 
 /// A validation warning in words. `None` for a warning a line of [`unchecked`] already says
-/// (hidden pages show again, pins cannot be checked): the review names those for every write.
+/// (gaps close, hidden pages show again, pins cannot be checked, a stack's widget resets): the
+/// review names those next to Apply for every write.
 #[must_use]
 pub fn warning_text(w: &Warning) -> Option<String> {
     Some(match w {
-        Warning::GapsMayClose { pages } => format!(
-            "Empty spots on {} page{} may close up.",
-            pages.len(),
-            plural(pages.len())
-        ),
-        Warning::HiddenPagesShown | Warning::PinsUnverifiable => return None,
-        Warning::StackSelectionMayReset { stacks } => format!(
-            "{} widget stack{} may forget which widget shows.",
-            stacks.len(),
-            plural(stacks.len())
-        ),
+        Warning::GapsMayClose { .. }
+        | Warning::HiddenPagesShown
+        | Warning::PinsUnverifiable
+        | Warning::StackSelectionMayReset { .. } => return None,
         Warning::GridFromDefaults => {
             "The grid size is a default, not read from the phone.".to_owned()
         }
@@ -251,6 +247,52 @@ pub fn unread_text(w: Written) -> Option<&'static str> {
             "Icon dates iOS keeps for itself: a read does not compare them, and a send can round them to the second.",
         ),
     }
+}
+
+/// What a send of `job` also does to a part no read shows, action first and short: the line
+/// next to the button that sends. `None` for a part a read shows, and for a job that sends
+/// nothing.
+#[must_use]
+pub fn also_text(w: Written, job: Job) -> Option<&'static str> {
+    if job == Job::Check {
+        return None;
+    }
+    match w {
+        Written::Items | Written::Library => None,
+        Written::Cells if job == Job::Restore => {
+            Some("move icons to the backup’s spots on each page")
+        }
+        Written::Cells => Some("set where icons sit on each page, which can close gaps"),
+        Written::HiddenPages => Some("show any hidden pages"),
+        Written::StackChoice => Some("possibly reset which widget a stack shows"),
+        Written::IconDates => Some("possibly round icon dates iOS keeps"),
+    }
+}
+
+/// The parts no read shows, as a list in a sentence: "hidden pages, …, or icon dates".
+fn unread_names() -> String {
+    let names: Vec<&str> = Written::unread()
+        .filter_map(|w| match w {
+            Written::Items | Written::Library => None,
+            Written::Cells => Some("where icons sit on a page"),
+            Written::HiddenPages => Some("hidden pages"),
+            Written::StackChoice => Some("which widget a stack shows"),
+            Written::IconDates => Some("icon dates"),
+        })
+        .collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{}, or {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
+/// What a result after a send can claim, and what it cannot: `what` is the state the reads
+/// showed, as icons, order and grid.
+fn bounded(what: &str) -> String {
+    format!(
+        "{what} tidy cannot read {}, so the send may have changed them.",
+        unread_names()
+    )
 }
 
 fn plural(n: usize) -> &'static str {
@@ -381,19 +423,19 @@ pub fn with_latest(mut f: Finish, outcome: &Outcome, latest: Latest, job: Job) -
     let (word, result) = match (outcome, job) {
         (Outcome::Verified { .. }, _) => (
             "Write",
-            "Verified. The reads after the send showed your new layout.",
+            "Verified. The reads after the send showed your new layout’s icons, order and grid.",
         ),
         (Outcome::Restored { .. }, _) => (
             "Restore",
-            "Verified. The reads after the send showed the backup.",
+            "Verified. The reads after the send showed the backup’s icons, order and grid.",
         ),
         (Outcome::NotApplied, Job::Restore) => (
             "Restore",
-            "Not applied. The reads after the send showed the Home Screen from before it.",
+            "Not applied. The reads after the send showed the same icons, order and grid as before it.",
         ),
         (Outcome::NotApplied, _) => (
             "Write",
-            "Not applied. The reads after the send showed the Home Screen from before it.",
+            "Not applied. The reads after the send showed the same icons, order and grid as before it.",
         ),
         _ => return f,
     };
@@ -504,11 +546,15 @@ pub fn finish_for(outcome: &Outcome) -> Finish {
                 "The phone already shows these icons in this order on this grid. Nothing was sent.",
             )
         },
-        Outcome::NotApplied => finish(
-            Verdict::NotApplied,
-            "Not applied",
-            "The phone kept its old Home Screen. Nothing changed. Your edits are still here.",
-        ),
+        Outcome::NotApplied => {
+            let mut f = finish(Verdict::NotApplied, "Not applied", "");
+            f.detail = format!(
+                "{} Your edits are still here.",
+                bounded("The phone’s icons, order and grid read the same as before.")
+            );
+            f.unchecked = unchecked();
+            f
+        }
         Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)) => finish(
             Verdict::NeedsAttention,
             "The phone needs your attention",
@@ -566,11 +612,15 @@ pub fn finish_checked(outcome: Option<&Outcome>, latest: Latest, open: bool) -> 
             job,
         ),
         Some(o @ Outcome::NotApplied) => with_latest(
-            finish(
-                Verdict::NotApplied,
-                "The write did not land",
-                "tidy read the phone: it kept its old Home Screen. Your edits are still here.",
-            ),
+            Finish {
+                detail: format!(
+                    "{} Your edits are still here.",
+                    bounded(
+                        "tidy read the phone: its icons, order and grid are the same as before the write."
+                    )
+                ),
+                ..finish(Verdict::NotApplied, "The write did not land", "")
+            },
             o,
             latest,
             job,

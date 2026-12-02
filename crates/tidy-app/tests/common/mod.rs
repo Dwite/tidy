@@ -16,6 +16,8 @@ pub struct Ui {
     pub phone: Arc<DemoPhone>,
     /// The engine's journals, lock and pin book, shared with the engine thread.
     pub store: MemStore,
+    /// The window's size in points.
+    pub size: (f32, f32),
 }
 
 /// The engine clock of headless tests: tokio's paused clock, which jumps to the next timer
@@ -46,11 +48,16 @@ impl Ui {
     /// The Demo app with the Demo's settle window (two reads over 6 s) on an engine clock at
     /// `pace`: [`instant`] runs the window with no real waits, in the same order.
     pub fn paced(phone: DemoPhone, dark: bool, scale: f32, pace: Pace) -> Self {
+        Self::sized(phone, dark, scale, pace, WINDOW)
+    }
+
+    /// [`Ui::paced`] in a window of `size` points.
+    pub fn sized(phone: DemoPhone, dark: bool, scale: f32, pace: Pace, size: (f32, f32)) -> Self {
         // Bundled fonts only, so text measures the same on every host. A run that wants the
         // system font for its pictures sets TIDY_SYSTEM_FONTS.
         rune::text::set_system_fonts(std::env::var_os("TIDY_SYSTEM_FONTS").is_some());
         let phone = Arc::new(phone);
-        let mut rt = rune::App::new(spec()).headless_runtime(WINDOW, Env::new(dark, scale));
+        let mut rt = rune::App::new(spec()).headless_runtime(size, Env::new(dark, scale));
         let store = MemStore::default();
         rt.state = Tidy::with_store(
             Backend::Demo(phone.clone()),
@@ -59,7 +66,12 @@ impl Ui {
             pace,
         );
         rt.frame(0.0);
-        Self { rt, phone, store }
+        Self {
+            rt,
+            phone,
+            store,
+            size,
+        }
     }
 
     /// Advance `n` frames of a 60th of a second.
@@ -82,6 +94,26 @@ impl Ui {
 
     pub fn has(&self, key: &str) -> bool {
         self.element(key).is_some()
+    }
+
+    /// Whether the element `key` shows whole: inside the window, no clip of a scroll or of
+    /// the sheet cuts it, and it is drawn opaque.
+    pub fn fully_visible(&self, key: &str) -> bool {
+        self.element(key).is_some_and(|e| {
+            let [x, y, w, h] = e.rect;
+            let [vx, vy, vw, vh] = e.visible;
+            w > 0.0
+                && h > 0.0
+                && x >= 0.0
+                && y >= 0.0
+                && x + w <= self.size.0
+                && y + h <= self.size.1
+                && (vx - x).abs() < 0.5
+                && (vy - y).abs() < 0.5
+                && (vw - w).abs() < 0.5
+                && (vh - h).abs() < 0.5
+                && e.opacity > 0.99
+        })
     }
 
     /// The element with this accessibility label and role `button`.

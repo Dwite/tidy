@@ -131,23 +131,44 @@ pub fn details(base: &Layout, approved: &Layout, app_names: &AppNames) -> Vec<St
     for (id, label, now) in item_dicts(base, app_names) {
         let Some(want) = want.get(&id) else { continue };
         let (now, want) = (now.as_dictionary(), want.as_dictionary());
-        let mut keys: Vec<&str> = now
+        let keys: Vec<&str> = now
             .keys()
             .chain(want.keys())
             .map(String::as_str)
             .filter(|k| !matches!(*k, "iconModDate" | "iconLists"))
             .filter(|k| now.get(k) != want.get(k))
             .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        if !keys.is_empty() {
+        let mut what: Vec<&str> = keys.into_iter().map(detail_name).collect();
+        what.sort_unstable();
+        what.dedup();
+        if !what.is_empty() {
             out.push(format!(
-                "{label}: the phone shows other details than you approved ({}).",
-                keys.join(", ")
+                "{} {} changed.",
+                possessive(&label),
+                what.join(" and ")
             ));
         }
     }
     out
+}
+
+/// A key of an item, as a person names what it holds.
+fn detail_name(key: &str) -> &'static str {
+    match key {
+        "bundleVersion" => "app version",
+        "displayName" | "defaultDisplayName" => "name",
+        "gridSize" => "widget size",
+        _ => "other details",
+    }
+}
+
+/// `Calls’` for `Calls`, `Notes 2’s` for `Notes 2`.
+fn possessive(label: &str) -> String {
+    if label.ends_with('s') {
+        format!("{label}’")
+    } else {
+        format!("{label}’s")
+    }
 }
 
 /// Every item of `l` with its label and its own keys: dock, pages, folders and their icons.

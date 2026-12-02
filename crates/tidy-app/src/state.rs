@@ -121,9 +121,9 @@ pub struct Tidy {
     carry: Option<Carry>,
     /// Travel of the held icon, drawn by the frame without running the view (O§12).
     offset: Live<[f32; 2]>,
-    /// The colour of the sheet's "More below" cue: clear unless its middle hides content under
-    /// the bottom edge. Set by the scroll, drawn without running the view.
-    more_below: Live<rune::Color>,
+    /// The words of the sheet's "More below" cue: empty, so neither drawn nor spoken, unless its
+    /// middle hides content under the bottom edge. Set by the scroll, without running the view.
+    more_below: rune::LiveText,
     sheet: Sheet,
     /// The sheet opened on its present body: no other body showed before it.
     sheet_fresh: bool,
@@ -201,7 +201,7 @@ impl Tidy {
             open_folder: None,
             carry: None,
             offset: Live::new([0.0, 0.0]),
-            more_below: Live::new(rune::Color::TRANSPARENT),
+            more_below: rune::LiveText::new(""),
             sheet: Sheet::Closed,
             sheet_fresh: false,
             attention: None,
@@ -317,7 +317,7 @@ impl Tidy {
         self.sheet = sheet;
         self.expanded.clear();
         // A new body reports its own scroll; until it does, no cue from the old one shows.
-        self.more_below.set(rune::Color::TRANSPARENT);
+        self.more_below.set("");
     }
 
     /// Whether the person opened the whole of the sheet's list `key`.
@@ -401,9 +401,9 @@ impl Tidy {
         &self.offset
     }
 
-    /// The colour of the sheet's "More below" cue (see `view::approval`).
+    /// The words of the sheet's "More below" cue (see `view::approval`).
     #[must_use]
-    pub fn more_below(&self) -> &Live<rune::Color> {
+    pub fn more_below(&self) -> &rune::LiveText {
         &self.more_below
     }
 

@@ -23,8 +23,9 @@
 //! 4. while a journal of the phone has no end (pending, or closing: `ending` with no `end`), no
 //!    review opens and the sheet offers neither Keep nor Restore: Check Phone first.
 //! 5. every part of the phone a send changed (the sim's whole state, `SendRecord::changed`) is
-//!    one a read shows or one the sheet named before the click; a claim names every part a
-//!    read does not show.
+//!    one a read shows or one the sheet named before the click, on a line that shows whole in
+//!    the window next to the button; a claim names every part a read does not show, on lines
+//!    the sheet draws.
 //! 6. a check that ends a journal `verified`, `restored` or `not-applied` shows that result.
 //!
 //! Each sequence starts with one of four fixed prefixes (review r4), then random steps: a grid
@@ -33,8 +34,9 @@
 //! stack before a Restore; a verified apply stopped at `ending verified`, a change, then Check
 //! Phone.
 //!
-//! Odd seeds run on the iOS 27.2 profile (it adjusts a write, so a check by exact content never
-//! verifies it); even seeds on a phone that keeps a write exactly, so a check can verify.
+//! Every sequence runs in the smallest window the app allows. Odd seeds run on the iOS 27.2
+//! profile (it adjusts a write, so a check by exact content never verifies it); even seeds on a
+//! phone that keeps a write exactly, so a check can verify.
 //!
 //! `TIDY_MODEL_CASES` sets the number of sequences (default 100); `TIDY_MODEL_SEED` the first
 //! seed (default 1). Each sequence is its prefix and 8 random steps.
@@ -44,7 +46,8 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::{Ui, page_of, reverse_first_page, set_columns, swap_first_two};
-use tidy_app::sheet::{Sheet, Verdict};
+use tidy_app::sheet::{Job, Sheet, Verdict, also_text};
+use tidy_app::view::MIN_WINDOW;
 use tidy_core::{Ended, ItemId, PhoneRead, Record, Written};
 
 /// xorshift64*: a fixed, dependency-free stream per seed.
@@ -78,6 +81,9 @@ enum Step {
     /// The stack moves from its first cell to cell 4, or back: a read does not show it.
     Cell,
     Edit,
+    /// Every icon of page 1 moved to its front, in turn: a long change list, so the review and
+    /// an offer after it scroll in the smallest window.
+    EditMany,
     /// `hurt`: a change right after the send. `later`: two icons swap after this read after
     /// the send. `fail`: this read after the send fails.
     Apply {
@@ -111,6 +117,7 @@ impl Step {
             Self::Hide => "hide",
             Self::Cell => "cell",
             Self::Edit => "edit",
+            Self::EditMany => "edit many",
             Self::Apply { .. } => "apply",
             Self::Restore { .. } => "restore",
             Self::Keep => "keep",
@@ -130,7 +137,8 @@ fn step(r: &mut Rng) -> Step {
         3..=4 => Step::Swap,
         5 => Step::Hide,
         6 => Step::Cell,
-        7..=8 => Step::Edit,
+        7 => Step::Edit,
+        8 => Step::EditMany,
         9..=12 => Step::Apply {
             hurt: r.below(2) == 0,
             later: some(r, 2),
@@ -250,6 +258,50 @@ fn finish(ui: &mut Ui, what: &str) -> bool {
 /// read shows that the sheet named.
 type Shown = Option<(PhoneRead, BTreeSet<Written>)>;
 
+/// The parts no read shows that the sheet names for a send of `job` on a line that shows whole
+/// in the window: the person can read it before the click.
+fn named_on_screen(ui: &mut Ui, parts: &[Written], job: Job) -> BTreeSet<Written> {
+    ui.frames(30);
+    parts
+        .iter()
+        .filter(|w| !w.read_shows())
+        .enumerate()
+        .filter(|(i, w)| {
+            let key = format!("unchecked-{i}");
+            ui.fully_visible(&key)
+                && ui.element(&key).and_then(|e| e.label).as_deref() == also_text(**w, job)
+        })
+        .map(|(_, w)| *w)
+        .collect()
+}
+
+/// Move each icon of the draft's page 1 to its front, one edit each.
+fn reverse_first_page_in_draft(t: &mut tidy_app::state::Tidy) {
+    let Some(page) = t.draft().pages().first() else {
+        return;
+    };
+    let key = page.key();
+    let icons: Vec<ItemId> = page
+        .tiles()
+        .iter()
+        .filter_map(|x| match x {
+            tidy_core::Tile::Icon(i) => Some(i.id().clone()),
+            _ => None,
+        })
+        .collect();
+    for item in icons {
+        t.edit(|s| {
+            let _ = s.move_item(
+                &item,
+                tidy_core::Place {
+                    container: tidy_core::Container::Page(key),
+                    index: 0,
+                },
+            );
+        });
+    }
+}
+
 /// Apply, when the gate lets a review open and the review finds no problem.
 fn apply_step(
     ui: &mut Ui,
@@ -280,7 +332,8 @@ fn apply_step(
         close(ui);
         return None;
     }
-    let named: BTreeSet<Written> = r.unchecked.iter().copied().collect();
+    let parts = r.unchecked.clone();
+    let named = named_on_screen(ui, &parts, Job::Apply);
     let shown = ui.rt.state.observed().map(|s| (s, named));
     if hurt {
         ui.phone.interfere_after_send(reverse_first_page);
@@ -354,12 +407,11 @@ fn restore_step(
         close(ui);
         ui.edit(tidy_app::state::Tidy::show_restore);
     }
-    let shown = match ui.rt.state.sheet() {
-        Sheet::Done(f) if ui.has("restore") => {
-            f.shows.map(|s| (s, f.unchecked.iter().copied().collect()))
-        }
+    let offer = match ui.rt.state.sheet() {
+        Sheet::Done(f) if ui.has("restore") => f.shows.map(|s| (s, f.unchecked.clone())),
         _ => None,
     };
+    let shown = offer.map(|(s, parts)| (s, named_on_screen(ui, &parts, Job::Restore)));
     if hurt {
         ui.phone.interfere_after_send(reverse_first_page);
     }
@@ -434,6 +486,14 @@ fn run(ui: &mut Ui, o: &mut Oracle, s: Step) -> Shown {
             if let Some(item) = before.filter(|i| page_of(&ui.rt.state, i) == Some(2)) {
                 o.edit = Some(item);
                 o.count("edit made");
+            }
+            None
+        }
+        Step::EditMany => {
+            close(ui);
+            if matches!(ui.rt.state.sheet(), Sheet::Closed) {
+                ui.edit(reverse_first_page_in_draft);
+                o.count("long draft");
             }
             None
         }
@@ -629,11 +689,12 @@ fn check_result(ui: &Ui, o: &mut Oracle, open_before: &BTreeSet<String>, at: &st
 
 fn case(seed: u64, o: &mut Oracle) {
     let mut r = Rng::new(seed);
-    let mut ui = if seed.is_multiple_of(2) {
-        Ui::on(common::exact_phone(), false)
+    let phone = if seed.is_multiple_of(2) {
+        common::exact_phone()
     } else {
-        Ui::new()
+        tidy_app::demo::DemoPhone::new()
     };
+    let mut ui = Ui::sized(phone, false, 1.0, common::instant(), MIN_WINDOW);
     o.edit = None;
     let mut trail = Vec::new();
     let prefix = PREFIXES[usize::try_from(seed / 2 % 4).unwrap()];
@@ -675,7 +736,14 @@ fn case(seed: u64, o: &mut Oracle) {
                  {latest:?} is not the state the send left {left:?}"
             );
             if let Sheet::Done(f) = ui.rt.state.sheet() {
-                let named: BTreeSet<Written> = f.unchecked.iter().copied().collect();
+                let named: BTreeSet<Written> = f
+                    .unchecked
+                    .iter()
+                    .filter(|w| !w.read_shows())
+                    .enumerate()
+                    .filter(|(i, _)| ui.has(&format!("unchecked-{i}")))
+                    .map(|(_, w)| *w)
+                    .collect();
                 assert!(
                     Written::unread().all(|w| named.contains(&w)),
                     "seed {seed}, {trail:?}: the claim \"{words}\" does not name what no read \
@@ -753,6 +821,7 @@ fn every_send_and_every_claim_is_bound_to_what_the_person_saw() {
         "check ended a journal with a result",
         "unread HiddenPages written, named",
         "unread Cells written, named",
+        "long draft",
     ] {
         assert!(o.counts.contains_key(want), "never {want}: {:?}", o.counts);
     }

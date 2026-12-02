@@ -136,6 +136,7 @@ pub mod ty {
     pub const BODY: TextStyle = TextStyle::new(13.0, 450.0);
     pub const BODY_EMPHASIS: TextStyle = TextStyle::new(13.0, 590.0);
     pub const CALLOUT: TextStyle = TextStyle::new(12.0, 450.0);
+    pub const CALLOUT_EMPHASIS: TextStyle = TextStyle::new(12.0, 590.0);
     pub const CAPTION: TextStyle = TextStyle::new(11.0, 500.0);
     pub const SECTION: TextStyle = TextStyle::new(11.0, 650.0);
 }
