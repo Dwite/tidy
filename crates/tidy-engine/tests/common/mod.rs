@@ -427,7 +427,7 @@ pub async fn apply_on<B: Backups>(
     s: &mut Session,
     cfg: ApplyConfig,
 ) -> Report {
-    let approved = s.layout().clone();
+    let approved = tidy_engine::Approval::of(s);
     let mut ids = uuids();
     let now = || UNIX_EPOCH + Duration::from_hours(500_000);
     tidy_engine::apply(
@@ -618,7 +618,7 @@ impl Bench {
         cfg: ApplyConfig,
         stop_after: Option<usize>,
     ) -> Result<Report, Stopped> {
-        let approved = s.layout().clone();
+        let approved = tidy_engine::Approval::of(s);
         let mut ids = uuids();
         let now = || UNIX_EPOCH + Duration::from_hours(500_000);
         tidy_engine::apply(
@@ -652,7 +652,7 @@ impl Bench {
 
     /// Apply the session's draft as approved under the journal name `id`.
     pub async fn run_id(&self, p: &SimPhone, s: &mut Session, id: ApplyId) -> Report {
-        let approved = s.layout().clone();
+        let approved = tidy_engine::Approval::of(s);
         let mut ids = uuids();
         let now = || UNIX_EPOCH + Duration::from_hours(500_000);
         tidy_engine::apply(

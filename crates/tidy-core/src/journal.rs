@@ -16,10 +16,15 @@
 //!   [`JournalError::Corrupt`]. The apply cannot be closed from it, so writes stay blocked until a
 //!   human looks.
 //!
-//! Order: [`Record::Intent`] first, before the write leaves the host; [`Record::End`] last. A
+//! Order: [`Record::Intent`] first, before the write leaves the host; then [`Record::End`]. A
 //! journal with an intent and no end is [`Pending`]. There is no rollback record: tidy never
 //! rolls back on its own (user decision 2026-12-01). A Restore is an apply of its own, with its
 //! own journal ([`WriteKind::Restore`]).
+//!
+//! An apply that ends [`Ended::Changed`] holds a Restore offer for a human ([`OpenOffer`]). The
+//! offer stays open, and recovery offers it again each time, until the human decides: a
+//! [`Record::Decided`] after the end line closes it. Only an apply's journal holds an offer; a
+//! Restore that ends `Changed` leaves the offer of the apply it restores open.
 //!
 //! Recovery never trusts the journal for the phone's state, and never writes: [`reconcile`]
 //! reads what the engine saw on the phone, over a settle window, and names the outcome with the
@@ -42,7 +47,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::apply::{FailKind, Outcome, PinStatus, Seen};
+use crate::apply::{FailKind, Outcome, PinStatus, Recovery, Seen};
 use crate::compare::Unverifiable;
 use crate::layout::GridDigest;
 use crate::raw::ContentDigest;
@@ -97,6 +102,9 @@ pub enum Ended {
     AlreadyApplied,
     NotApplied,
     Restored,
+    /// `Failed(RecoveryRequired(Changed))`: the phone holds a third state. An apply's journal
+    /// that ends so holds an open Restore offer.
+    Changed,
     Failed,
     Aborted,
 }
@@ -108,6 +116,7 @@ impl Ended {
             Outcome::AlreadyApplied => Self::AlreadyApplied,
             Outcome::NotApplied => Self::NotApplied,
             Outcome::Restored { .. } => Self::Restored,
+            Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)) => Self::Changed,
             Outcome::Failed(_) => Self::Failed,
             Outcome::Aborted(_) => Self::Aborted,
         }
@@ -119,6 +128,7 @@ impl Ended {
             Self::AlreadyApplied => "already-applied",
             Self::NotApplied => "not-applied",
             Self::Restored => "restored",
+            Self::Changed => "changed",
             Self::Failed => "failed",
             Self::Aborted => "aborted",
         }
@@ -130,11 +140,36 @@ impl Ended {
             Self::AlreadyApplied,
             Self::NotApplied,
             Self::Restored,
+            Self::Changed,
             Self::Failed,
             Self::Aborted,
         ]
         .into_iter()
         .find(|e| e.word() == s)
+    }
+}
+
+/// What a human decided about an open Restore offer ([`OpenOffer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// A Restore of the offer ended `Restored`, or found the phone already restored.
+    Restored,
+    /// The human chose to keep the phone as it is.
+    Kept,
+}
+
+impl Decision {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Restored => "restored",
+            Self::Kept => "kept",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        [Self::Restored, Self::Kept]
+            .into_iter()
+            .find(|d| d.word() == s)
     }
 }
 
@@ -181,10 +216,12 @@ pub enum Record {
         settle: SettlePolicy,
     },
     End(Ended),
+    /// After an apply's [`Ended::Changed`]: the human decided about its Restore offer.
+    Decided(Decision),
 }
 
-/// The fifth format: the intent keeps the settle policy.
-const MAGIC: &str = "tidy-journal-5";
+/// The sixth format: `changed` ends, decision lines, and a settle floor.
+const MAGIC: &str = "tidy-journal-6";
 
 fn old_version(magic: &str) -> Option<u8> {
     match magic {
@@ -192,6 +229,7 @@ fn old_version(magic: &str) -> Option<u8> {
         "tidy-journal-2" => Some(2),
         "tidy-journal-3" => Some(3),
         "tidy-journal-4" => Some(4),
+        "tidy-journal-5" => Some(5),
         _ => None,
     }
 }
@@ -258,6 +296,7 @@ impl Record {
                 settle.interval.subsec_nanos()
             ),
             Self::End(e) => format!("{MAGIC} end {}", e.word()),
+            Self::Decided(d) => format!("{MAGIC} decided {}", d.word()),
         };
         format!("{body} #{}\n", sum(&body))
     }
@@ -303,9 +342,10 @@ impl Record {
                         number(nanos).filter(|n| *n < 1_000_000_000)?,
                     ),
                 })
-                .filter(SettlePolicy::within_caps)?,
+                .filter(SettlePolicy::within_bounds)?,
             }),
             [m, "end", e] if *m == MAGIC => Ended::parse(e).map(Self::End),
+            [m, "decided", d] if *m == MAGIC => Decision::parse(d).map(Self::Decided),
             _ => None,
         }
     }
@@ -316,17 +356,29 @@ fn number<T: std::str::FromStr + ToString>(text: &str) -> Option<T> {
     text.parse().ok().filter(|n: &T| n.to_string() == text)
 }
 
-/// `next` may follow the record `prev` (`None`: the journal is new).
-fn follows(prev: Option<&Record>, next: &Record) -> bool {
+/// `next` may follow `records` (empty: the journal is new): an intent first, then an end, then,
+/// only after an apply's `changed` end, one decision.
+fn follows(records: &[Record], next: &Record) -> bool {
     matches!(
-        (prev, next),
-        (None, Record::Intent { .. }) | (Some(Record::Intent { .. }), Record::End(_))
+        (records, next),
+        ([], Record::Intent { .. })
+            | ([Record::Intent { .. }], Record::End(_))
+            | (
+                [
+                    Record::Intent {
+                        kind: WriteKind::Apply,
+                        ..
+                    },
+                    Record::End(Ended::Changed),
+                ],
+                Record::Decided(_),
+            )
     )
 }
 
 /// `first` may start a new journal: it is an intent.
 pub fn begins_journal(first: &Record) -> Result<(), JournalError> {
-    if follows(None, first) {
+    if follows(&[], first) {
         Ok(())
     } else {
         Err(JournalError::OutOfOrder)
@@ -378,7 +430,7 @@ pub fn decode_journal(bytes: &[u8]) -> Result<Vec<Record>, JournalError> {
             return Err(JournalError::UnsupportedVersion(version));
         }
         let rec = Record::parse_body(body).ok_or(JournalError::Corrupt(n))?;
-        if !follows(out.last(), &rec) {
+        if !follows(&out, &rec) {
             return Err(JournalError::Corrupt(n));
         }
         out.push(rec);
@@ -392,7 +444,7 @@ pub fn decode_journal(bytes: &[u8]) -> Result<Vec<Record>, JournalError> {
 /// The prefix must decode, and `next` must follow its last record.
 pub fn append_point(bytes: &[u8], next: &Record) -> Result<usize, JournalError> {
     let records = decode_journal(bytes)?;
-    if !follows(records.last(), next) {
+    if !follows(&records, next) {
         return Err(JournalError::OutOfOrder);
     }
     Ok(whole_len(bytes))
@@ -429,7 +481,7 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
     else {
         return None;
     };
-    if matches!(records.last(), Some(Record::End(_))) {
+    if records.len() > 1 {
         return None;
     }
     Some(Pending {
@@ -442,6 +494,34 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
         limits: limits.clone(),
         settle: *settle,
     })
+}
+
+/// The Restore offer of an apply that ended [`Ended::Changed`] and has no decision yet: send
+/// `backup`, whose content is `before`, after a human approves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenOffer {
+    pub backup: BackupId,
+    pub before: ContentDigest,
+}
+
+/// The open Restore offer of `records`, or `None` when the journal is pending, holds no offer,
+/// or its offer was decided.
+pub fn open_offer(records: &[Record]) -> Option<OpenOffer> {
+    match records {
+        [
+            Record::Intent {
+                kind: WriteKind::Apply,
+                backup,
+                before,
+                ..
+            },
+            Record::End(Ended::Changed),
+        ] => Some(OpenOffer {
+            backup: backup.clone(),
+            before: *before,
+        }),
+        _ => None,
+    }
 }
 
 /// What the engine saw on the phone while it closed a pending apply.
@@ -600,7 +680,7 @@ mod tests {
             vec![intent(false)]
         );
         assert!(decode_journal(&with_settle("20", "60", "0")).is_ok());
-        assert!(decode_journal(&with_settle("1", "59", "999999999")).is_ok());
+        assert!(decode_journal(&with_settle("2", "59", "999999999")).is_ok());
         for (r, s, n) in [
             ("3", "1000000000", "0"),
             ("3", "18446744073709551615", "999999999"),
@@ -608,6 +688,27 @@ mod tests {
             ("3", "61", "0"),
             ("21", "3", "0"),
             ("255", "60", "0"),
+        ] {
+            assert_eq!(
+                decode_journal(&with_settle(r, s, n)),
+                Err(JournalError::Corrupt(1)),
+                "{r} {s} {n}"
+            );
+        }
+    }
+
+    /// Review of PR 17, P1 finding 2: a window below the floor (one read, no wait) decoded, and
+    /// recovery judged a delayed write on one old reply. Below the floor is corrupt.
+    #[test]
+    fn a_settle_policy_below_the_floor_is_corrupt() {
+        assert!(decode_journal(&with_settle("2", "3", "0")).is_ok());
+        for (r, s, n) in [
+            ("1", "0", "0"),
+            ("1", "3", "0"),
+            ("1", "60", "0"),
+            ("2", "0", "0"),
+            ("2", "2", "999999999"),
+            ("20", "0", "0"),
         ] {
             assert_eq!(
                 decode_journal(&with_settle(r, s, n)),
@@ -646,6 +747,7 @@ mod tests {
             Ended::AlreadyApplied,
             Ended::NotApplied,
             Ended::Restored,
+            Ended::Changed,
             Ended::Failed,
             Ended::Aborted,
         ] {
@@ -654,6 +756,78 @@ mod tests {
                 assert_eq!(decode_journal(&text(&r)).unwrap(), r);
             }
         }
+        for d in [Decision::Restored, Decision::Kept] {
+            let r = vec![
+                intent(false),
+                Record::End(Ended::Changed),
+                Record::Decided(d),
+            ];
+            assert_eq!(decode_journal(&text(&r)).unwrap(), r);
+        }
+    }
+
+    /// Review of PR 17, P1 finding 1: the offer of an apply that ended `Changed` is open until
+    /// a decision line closes it. Only an apply's `changed` end takes one decision.
+    #[test]
+    fn an_offer_is_open_until_a_decision() {
+        let changed = [intent(false), Record::End(Ended::Changed)];
+        let open = open_offer(&changed).unwrap();
+        assert_eq!(open.before, d(1));
+        assert_eq!(pending(&changed), None);
+        let decided = text(&[
+            intent(false),
+            Record::End(Ended::Changed),
+            Record::Decided(Decision::Kept),
+        ]);
+        assert_eq!(open_offer(&decode_journal(&decided).unwrap()), None);
+        assert_eq!(open_offer(&[intent(false)]), None);
+        assert_eq!(
+            open_offer(&[intent(false), Record::End(Ended::Failed)]),
+            None
+        );
+        let restore = [
+            intent_of(WriteKind::Restore, false),
+            Record::End(Ended::Changed),
+        ];
+        assert_eq!(open_offer(&restore), None, "a Restore holds no offer");
+        let decision = Record::Decided(Decision::Restored);
+        assert_eq!(
+            append_point(&text(&changed), &decision),
+            Ok(text(&changed).len())
+        );
+        for bad in [
+            &[intent(false)][..],
+            &[intent(false), Record::End(Ended::Failed)],
+            &[intent(false), Record::End(Ended::Verified)],
+            &restore,
+        ] {
+            assert_eq!(
+                append_point(&text(bad), &decision),
+                Err(JournalError::OutOfOrder),
+                "{bad:?}"
+            );
+            let mut all = bad.to_vec();
+            all.push(decision.clone());
+            assert!(decode_journal(&text(&all)).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            append_point(&decided, &Record::Decided(Decision::Restored)),
+            Err(JournalError::OutOfOrder),
+            "one decision"
+        );
+    }
+
+    #[test]
+    fn an_intent_of_the_fifth_format_fails_closed() {
+        let line = intent(false)
+            .encode()
+            .replace("tidy-journal-6", "tidy-journal-5");
+        let (body, _) = line.trim_end().rsplit_once(" #").unwrap();
+        let line = format!("{body} #{}\n", sum(body));
+        assert_eq!(
+            decode_journal(line.as_bytes()),
+            Err(JournalError::UnsupportedVersion(5))
+        );
     }
 
     #[test]

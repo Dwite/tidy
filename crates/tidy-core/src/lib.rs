@@ -82,8 +82,9 @@ pub use item::{
     WidgetBody, WidgetSize,
 };
 pub use journal::{
-    BackupId, BadBackupId, Ended, JournalError, Observed, Pending, PhoneRead, Readback, Record,
-    WriteKind, append_point, begins_journal, decode_journal, pending, reconcile,
+    BackupId, BadBackupId, Decision, Ended, JournalError, Observed, OpenOffer, Pending, PhoneRead,
+    Readback, Record, WriteKind, append_point, begins_journal, decode_journal, open_offer, pending,
+    reconcile,
 };
 pub use layout::{
     DEVICE_MAX_PAGES, Grid, GridDigest, GridSource, Layout, LayoutError, MAX_PLACES, Page,

@@ -348,7 +348,7 @@ async fn an_edit_on_the_phone_since_the_read_is_drift() {
 async fn a_draft_edited_after_approval_is_not_written() {
     let p = phone(Quirks::ios27_2());
     let mut s = drafted(&p).await;
-    let approved = s.layout().clone();
+    let approved = tidy_engine::Approval::of(&s);
     assert!(edit_move(&mut s, 1, 0, 0));
     let b = Bench::new();
     let mut ids = common::uuids();
@@ -504,7 +504,7 @@ async fn a_known_side_effect_needs_a_human_and_an_approved_restore_lands() {
             .any(|m| m.hint == Some(PitfallHint::LibraryAppsAppended)),
         "the hint is shown, it triggers nothing"
     );
-    journal_ends(&b, &p, Ended::Failed);
+    journal_ends(&b, &p, Ended::Changed);
     assert!(offer.pins_known());
     assert_eq!(offer.backup(), r.backup.as_ref().unwrap());
     // The human approves the Restore.
@@ -588,7 +588,7 @@ async fn review_a_library_app_added_and_a_reorder_are_not_rolled_back() {
     let b = Bench::new();
     let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
     needs_a_human(&r, &p);
-    journal_ends(&b, &p, Ended::Failed);
+    journal_ends(&b, &p, Ended::Changed);
 }
 
 /// Review round 1 (PR 15): after an uncertain send, the user adds an installed Library app
@@ -646,7 +646,7 @@ async fn an_app_installed_during_the_write_is_tolerated_or_left_to_a_human() {
         faults(),
     );
     let mut s = drafted(&p).await;
-    let approved = s.layout().clone();
+    let approved = tidy_engine::Approval::of(&s);
     let b = Bench::new();
     let mut ids = common::uuids();
     let now = common::now;
@@ -809,8 +809,12 @@ async fn review_a_restore_invalidates_pins_before_its_send() {
     assert_eq!(counts.len(), 2, "{shown}");
     assert_eq!(counts[0], counts[1], "every entry is unknown: {shown}");
     assert_ne!(counts[0], "0", "{shown}");
+    // The Restore's journal closes `NotApplied`; the offer it came from stays open.
     let rec = b.recover(&p).await;
-    assert_eq!(rec[0].outcome, Outcome::NotApplied);
+    assert_eq!(rec.len(), 2, "{rec:?}");
+    let restore = rec.iter().find(|r| r.offer.is_none()).unwrap();
+    assert_eq!(restore.outcome, Outcome::NotApplied);
+    assert!(rec.iter().any(|r| r.offer.is_some()), "{rec:?}");
 }
 
 /// Review round 1 (PR 15): Restore sends the pins tidy knew for the backup's pages.
@@ -1040,8 +1044,8 @@ async fn recovery_waits_for_six_successful_reads_from_the_intent() {
     let mut s = drafted(&p).await;
     let b = Bench::new();
     let live = ApplyConfig {
-        first_delay: Duration::from_millis(13),
-        interval: Duration::from_millis(17),
+        first_delay: Duration::from_millis(1300),
+        interval: Duration::from_millis(1700),
         ..cfg(6)
     };
     b.run_with(&p, &mut s, live, Some(7)).await.unwrap_err();
@@ -1051,10 +1055,10 @@ async fn recovery_waits_for_six_successful_reads_from_the_intent() {
     assert_eq!(pending().unwrap().settle, live.settle_policy());
 
     let caller = ApplyConfig {
-        first_delay: Duration::from_millis(41),
-        interval: Duration::from_millis(43),
+        first_delay: Duration::from_millis(4100),
+        interval: Duration::from_millis(4300),
         deadline: Duration::from_millis(89),
-        ..cfg(1)
+        ..cfg(2)
     };
     let before = p.reads();
     p.hooks()
@@ -2033,4 +2037,543 @@ async fn review2_a_page_with_unknown_pins_claims_no_cells() {
         "{:?}",
         r.cells_not_claimed
     );
+}
+
+// ---- review of PR 17 -------------------------------------------------------------------------
+
+/// A store with faults on chosen journals: `ghost` is listed but has no file (it vanished
+/// between the listing and the read), the append of `append_fails` fails before it writes, and
+/// the append of `append_then_fails` writes the line and then reports an error.
+struct Faulty {
+    store: tidy_engine::MemStore,
+    ghost: Option<tidy_engine::ApplyId>,
+    append_fails: Option<tidy_engine::ApplyId>,
+    append_then_fails: Option<tidy_engine::ApplyId>,
+}
+
+impl Faulty {
+    fn new(store: &tidy_engine::MemStore) -> Self {
+        Self {
+            store: store.clone(),
+            ghost: None,
+            append_fails: None,
+            append_then_fails: None,
+        }
+    }
+}
+
+impl Locks for Faulty {
+    fn try_lock(&self, u: &tidy_core::Udid) -> Result<Option<tidy_engine::WriteLock>, StoreError> {
+        self.store.try_lock(u)
+    }
+}
+
+impl Journals for Faulty {
+    fn begin(
+        &self,
+        u: &tidy_core::Udid,
+        a: &tidy_engine::ApplyId,
+        r: &Record,
+    ) -> Result<(), StoreError> {
+        self.store.begin(u, a, r)
+    }
+
+    fn append(
+        &self,
+        u: &tidy_core::Udid,
+        a: &tidy_engine::ApplyId,
+        r: &Record,
+    ) -> Result<(), StoreError> {
+        if self.append_fails.as_ref() == Some(a) {
+            return Err(StoreError::Io(std::io::ErrorKind::Other));
+        }
+        self.store.append(u, a, r)?;
+        if self.append_then_fails.as_ref() == Some(a) {
+            return Err(StoreError::Unconfirmed);
+        }
+        Ok(())
+    }
+
+    fn records(
+        &self,
+        u: &tidy_core::Udid,
+        a: &tidy_engine::ApplyId,
+    ) -> Result<Vec<Record>, StoreError> {
+        self.store.records(u, a)
+    }
+
+    fn applies(&self, u: &tidy_core::Udid) -> Result<Vec<tidy_engine::ApplyId>, StoreError> {
+        let mut out = self.store.applies(u)?;
+        out.extend(self.ghost.clone());
+        out.sort();
+        Ok(out)
+    }
+}
+
+impl PinLedger for Faulty {
+    fn load(&self, u: &tidy_core::Udid) -> Result<tidy_core::PinBook, StoreError> {
+        self.store.load(u)
+    }
+
+    fn save(&self, book: &tidy_core::PinBook) -> Result<(), StoreError> {
+        self.store.save(book)
+    }
+}
+
+/// An apply cut short right after its send, on a phone where a stray web clip shows up after a
+/// write: recovery finds a third state (`Changed`).
+async fn crashed_into_a_third_state(p: &SimPhone, b: &Bench) -> tidy_engine::ApplyId {
+    let mut s = drafted(p).await;
+    b.run_with(p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    b.store.applies(&p.udid()).unwrap().remove(0)
+}
+
+/// Review of PR 17, P1 finding 1: the live Restore offer lived only in the report. A caller
+/// that dropped it (a crash, a closed window) never saw it again: recovery returned nothing.
+#[tokio::test(start_paused = true)]
+async fn p17_a_dropped_live_restore_offer_comes_back_from_recovery() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    drop(side_effect_report(&p, &b).await);
+    for round in 0..2 {
+        let rec = b.recover(&p).await;
+        assert_eq!(rec.len(), 1, "round {round}: {rec:?}");
+        assert_eq!(rec[0].outcome, CHANGED, "round {round}");
+        assert!(
+            rec[0].offer.is_some(),
+            "round {round}: the offer is durable"
+        );
+    }
+    assert_eq!(p.sends(), 1, "recovery never writes");
+}
+
+/// Review of PR 17, P1 finding 1: recovery closed a journal as `Changed` and returned the
+/// offer once. The next recovery returned nothing.
+#[tokio::test(start_paused = true)]
+async fn p17_a_dropped_recovery_offer_comes_back() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let a = crashed_into_a_third_state(&p, &b).await;
+    for round in 0..2 {
+        let rec = b.recover(&p).await;
+        assert_eq!(rec.len(), 1, "round {round}: {rec:?}");
+        assert_eq!(rec[0].apply, a);
+        assert_eq!(rec[0].outcome, CHANGED, "round {round}");
+        assert!(
+            rec[0].offer.is_some(),
+            "round {round}: the offer is durable"
+        );
+    }
+}
+
+/// Review of PR 17, P1 finding 1: the end line was written, then the store reported an error.
+/// Recovery gave no offer, and the next one skipped the ended journal: the offer was lost.
+#[tokio::test(start_paused = true)]
+async fn p17_an_error_after_the_end_line_keeps_the_offer() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let a = crashed_into_a_third_state(&p, &b).await;
+    let mut store = Faulty::new(&b.store);
+    store.append_then_fails = Some(a.clone());
+    let rec = tidy_engine::recover(
+        &p,
+        &tidy_engine::Stores::new(&b.backups, &store),
+        &p.udid(),
+        &cfg(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rec[0].store_error, Some(StoreError::Unconfirmed));
+    let rec = b.recover(&p).await;
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    assert_eq!(rec[0].apply, a);
+    assert!(rec[0].offer.is_some(), "the offer is not lost");
+}
+
+/// Review of PR 17, mutation (d): the end line of a later journal fails to append. The earlier
+/// journal's offer still reaches the caller, and the later journal gets its own entry.
+#[tokio::test(start_paused = true)]
+async fn p17_a_failed_end_line_on_a_later_journal_keeps_the_earlier_offer() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let a = crashed_into_a_third_state(&p, &b).await;
+    let u = p.udid();
+    let later = tidy_engine::ApplyId::parse("zz-later").unwrap();
+    b.store
+        .set_journal_bytes(&u, &later, b.store.journal_bytes(&u, &a).unwrap());
+    let mut store = Faulty::new(&b.store);
+    store.append_fails = Some(later.clone());
+    let rec = tidy_engine::recover(
+        &p,
+        &tidy_engine::Stores::new(&b.backups, &store),
+        &u,
+        &cfg(2),
+    )
+    .await
+    .expect("recovery reports each journal");
+    assert_eq!(rec.len(), 2, "{rec:?}");
+    assert_eq!(rec[0].apply, a);
+    assert_eq!(rec[0].outcome, CHANGED);
+    assert!(rec[0].closed);
+    assert!(rec[0].offer.is_some(), "the earlier offer is kept");
+    assert_eq!(rec[1].apply, later);
+    assert_eq!(
+        rec[1].store_error,
+        Some(StoreError::Io(std::io::ErrorKind::Other))
+    );
+    assert!(!rec[1].closed);
+    assert!(rec[1].offer.is_none());
+    assert!(tidy_core::pending(&b.store.records(&u, &later).unwrap()).is_some());
+}
+
+/// Review of PR 17, P1 finding 2: a window of one read with no wait passed the config check.
+/// A write SpringBoard shows one read late was then judged on one old reply.
+#[tokio::test(start_paused = true)]
+async fn p17_a_window_below_the_floor_sends_nothing() {
+    for (readbacks, first_delay, interval) in [
+        (1, Duration::ZERO, Duration::ZERO),
+        (0, Duration::ZERO, Duration::ZERO),
+        (1, Duration::from_secs(3), Duration::from_secs(3)),
+        (2, Duration::ZERO, Duration::from_secs(1)),
+    ] {
+        let p = phone(Quirks::ios26_6());
+        let mut s = drafted(&p).await;
+        let b = Bench::new();
+        let bad = ApplyConfig {
+            readbacks,
+            first_delay,
+            interval,
+            ..cfg(2)
+        };
+        let r = b.run_with(&p, &mut s, bad, None).await.unwrap();
+        assert!(
+            matches!(r.outcome, Outcome::Aborted(AbortReason::Config(_))),
+            "{bad:?}: {:?}",
+            r.outcome
+        );
+        assert_eq!(p.send_calls(), 0, "{bad:?}");
+        assert_eq!(b.store.applies(&p.udid()).unwrap(), vec![], "{bad:?}");
+    }
+}
+
+/// Review of PR 17, P1 finding 2: a journal whose window is one read with no wait. The write
+/// landed but shows one read late; recovery saw one old reply and closed `NotApplied`.
+#[tokio::test(start_paused = true)]
+async fn p17_recovery_refuses_a_journal_below_the_floor() {
+    let mut q = Quirks::ios26_6();
+    q.apply_delay_reads = 1;
+    let p = phone(q);
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    let u = p.udid();
+    let a = b.store.applies(&u).unwrap().remove(0);
+    let mut intent = b.store.records(&u, &a).unwrap().remove(0);
+    if let Record::Intent { settle, .. } = &mut intent {
+        *settle = tidy_core::SettlePolicy {
+            readbacks: std::num::NonZeroU8::MIN,
+            interval: Duration::ZERO,
+        };
+    }
+    b.store
+        .set_journal_bytes(&u, &a, intent.encode().into_bytes());
+    let rec = b.recover(&p).await;
+    assert_ne!(rec[0].outcome, Outcome::NotApplied, "the write landed");
+    assert!(!rec[0].closed, "{rec:?}");
+    assert!(matches!(
+        rec[0].store_error,
+        Some(StoreError::Journal(JournalError::Corrupt(1)))
+    ));
+}
+
+/// Review of PR 17, P2 finding 4: a journal that vanished between the listing and the read
+/// read as no records. Recovery dropped it silently, and an apply went ahead.
+#[tokio::test(start_paused = true)]
+async fn p17_a_journal_that_vanished_after_the_listing_needs_attention() {
+    let p = phone(Quirks::ios26_6());
+    let b = Bench::new();
+    let mut store = Faulty::new(&b.store);
+    store.ghost = Some(tidy_engine::ApplyId::parse("ghost").unwrap());
+    let stores = tidy_engine::Stores::new(&b.backups, &store);
+    let rec = tidy_engine::recover(&p, &stores, &p.udid(), &cfg(2))
+        .await
+        .unwrap();
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    assert_eq!(rec[0].apply.as_str(), "ghost");
+    assert!(rec[0].store_error.is_some());
+    assert!(!rec[0].closed);
+    let mut s = drafted(&p).await;
+    let r = apply_on(&p, &stores, &mut s, cfg(2)).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Unresolved));
+    assert_eq!(p.send_calls(), 0);
+}
+
+/// Review of PR 17, P2 finding 5: the per-call deadline had no cap. A config with an hour per
+/// call held the write lock for hours on a phone that stalls.
+#[tokio::test(start_paused = true)]
+async fn p17_a_deadline_past_the_cap_takes_no_lock() {
+    let long = ApplyConfig {
+        deadline: Duration::from_secs(3600),
+        ..cfg(2)
+    };
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let mut s = drafted(&p).await;
+    let r = b.run_with(&p, &mut s, long, None).await.unwrap();
+    assert!(
+        matches!(r.outcome, Outcome::Aborted(AbortReason::Config(_))),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(p.send_calls(), 0);
+    let offer = offer_after_a_side_effect(&p, &b).await;
+    let r = b.restore_with(&p, offer, long, None).await.unwrap();
+    assert!(
+        matches!(r.outcome, Outcome::Aborted(AbortReason::Config(_))),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(p.send_calls(), 1, "only the write");
+    let start = tokio::time::Instant::now();
+    let reads = p.reads();
+    let rec = tidy_engine::recover(&p, &b.stores(), &p.udid(), &long).await;
+    assert!(rec.is_err(), "{rec:?}");
+    assert_eq!(p.reads(), reads);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+/// Review of PR 17, P2 finding 5: one recovery read every pending journal in one run, each for
+/// its whole window, all under one lock: three journals at the caps held it for an hour.
+#[tokio::test(start_paused = true)]
+async fn p17_one_recovery_holds_the_lock_for_a_bounded_time() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    let at_caps = ApplyConfig {
+        interval: tidy_core::SettlePolicy::MAX_INTERVAL,
+        first_delay: tidy_core::SettlePolicy::MAX_INTERVAL,
+        ..cfg(tidy_core::SettlePolicy::MAX_READBACKS)
+    };
+    b.run_with(&p, &mut s, at_caps, Some(7)).await.unwrap_err();
+    let u = p.udid();
+    let a = b.store.applies(&u).unwrap().remove(0);
+    let bytes = b.store.journal_bytes(&u, &a).unwrap();
+    for id in ["zz-1", "zz-2"] {
+        let id = tidy_engine::ApplyId::parse(id).unwrap();
+        b.store.set_journal_bytes(&u, &id, bytes.clone());
+    }
+    let start = tokio::time::Instant::now();
+    let rec = b.recover(&p).await;
+    let held = start.elapsed();
+    assert_eq!(rec.len(), 3, "every journal has an entry");
+    assert!(
+        held <= tidy_core::SettlePolicy::MAX_HOLD,
+        "held the lock {held:?}"
+    );
+    let open = rec.iter().filter(|r| !r.closed).count();
+    assert!(open >= 1, "the rest waits for the next recovery: {rec:?}");
+    // The next recoveries close the rest, one budget each.
+    for _ in 0..3 {
+        b.recover(&p).await;
+    }
+    assert!(b.recover(&p).await.iter().all(|r| r.closed));
+}
+
+/// The offer of `source`'s journal is closed by `d`.
+fn decided(b: &Bench, p: &SimPhone, source: &tidy_engine::ApplyId, d: tidy_core::Decision) {
+    let records = b.store.records(&p.udid(), source).unwrap();
+    assert_eq!(records.last(), Some(&Record::Decided(d)), "{records:?}");
+}
+
+/// Review of PR 17, P1 finding 1: "keep the phone as it is" is a recorded decision. Recovery
+/// offers it no more, and an older copy of the offer can neither be kept again nor restored.
+#[tokio::test(start_paused = true)]
+async fn p17_keeping_the_phone_as_it_is_closes_the_offer() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
+    let source = offer.source().clone();
+    let again = b.recover(&p).await.remove(0).offer.unwrap();
+    assert_eq!(again.source(), &source);
+    tidy_engine::keep_current(&b.stores(), offer).unwrap();
+    decided(&b, &p, &source, tidy_core::Decision::Kept);
+    assert_eq!(b.recover(&p).await, vec![]);
+    let reads = p.reads();
+    let r = b.restore(&p, again).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::OfferClosed));
+    assert_eq!(p.send_calls(), 1, "only the write");
+    assert_eq!(p.reads(), reads, "refused before any read of the phone");
+    let again = side_effect_offer_from_recovery(&p, &b).await;
+    tidy_engine::keep_current(&b.stores(), again).unwrap();
+}
+
+/// A new write that ends `Changed` on `p`, its report dropped: the offer as recovery gives it.
+async fn side_effect_offer_from_recovery(p: &SimPhone, b: &Bench) -> RestoreOffer {
+    let mut s = drafted(p).await;
+    p.hooks().after_send.push((
+        usize::try_from(p.send_calls()).unwrap() + 1,
+        Box::new(library_app_appended),
+    ));
+    let r = b.run_with(p, &mut s, cfg(2), None).await.unwrap();
+    assert_eq!(r.outcome, CHANGED);
+    let mut offers: Vec<RestoreOffer> = b
+        .recover(p)
+        .await
+        .into_iter()
+        .filter_map(|r| r.offer)
+        .collect();
+    assert_eq!(offers.len(), 1);
+    offers.remove(0)
+}
+
+/// Review of PR 17, P1 finding 1: a Restore that lands closes its offer.
+#[tokio::test(start_paused = true)]
+async fn p17_a_restore_that_lands_closes_the_offer() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
+    let source = offer.source().clone();
+    let r = b.restore(&p, offer).await;
+    assert!(matches!(r.outcome, Outcome::Restored { .. }), "{r:?}");
+    assert_eq!(r.store_error, None);
+    decided(&b, &p, &source, tidy_core::Decision::Restored);
+    assert_eq!(b.recover(&p).await, vec![]);
+    assert_eq!(p.sends(), 2);
+}
+
+/// Review of PR 17, P1 finding 1: a Restore refused because the phone changed keeps the offer
+/// open. Recovery offers it again against the phone now, and that Restore lands.
+#[tokio::test(start_paused = true)]
+async fn p17_a_refused_restore_keeps_the_offer_and_recovery_renews_it() {
+    let p = phone(Quirks::ios27_2());
+    let before = p.sim().device().state().clone();
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
+    someone_moves_an_app(p.sim().device_mut());
+    let r = b.restore(&p, offer).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
+    let rec = b.recover(&p).await;
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    assert!(rec[0].closed, "an open offer blocks no write");
+    let offer = rec.into_iter().next().unwrap().offer.unwrap();
+    assert_eq!(
+        offer.seen(),
+        session(&p).await.base_reply().content_digest()
+    );
+    assert!(!offer.pins_known());
+    let r = b.restore(&p, offer).await;
+    assert!(matches!(r.outcome, Outcome::Restored { .. }), "{r:?}");
+    assert_eq!(p.sends(), 2);
+    assert_eq!(
+        common::shape(p.sim().device().state()),
+        common::shape(&before)
+    );
+    assert_eq!(b.recover(&p).await, vec![]);
+}
+
+/// Review of PR 17, P1 finding 1: an open offer whose phone cannot be read now comes with no
+/// offer and says why. It is not lost: the next recovery offers it.
+#[tokio::test(start_paused = true)]
+async fn p17_an_open_offer_on_a_phone_that_cannot_be_read_comes_back_later() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    drop(side_effect_report(&p, &b).await);
+    p.hooks().identify_fail = 1;
+    let rec = b.recover(&p).await;
+    assert_eq!(
+        rec[0].outcome,
+        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable))
+    );
+    assert!(rec[0].offer.is_none());
+    let rec = b.recover(&p).await;
+    assert_eq!(rec[0].outcome, CHANGED);
+    assert!(rec[0].offer.is_some());
+}
+
+/// An open offer blocks no new write: it waits for the human's decision, and recovery keeps
+/// offering it.
+#[tokio::test(start_paused = true)]
+async fn p17_an_open_offer_blocks_no_new_write() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    drop(side_effect_report(&p, &b).await);
+    let mut s = drafted(&p).await;
+    let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
+    assert!(verified(&r.outcome), "{:?}", r.outcome);
+    let rec = b.recover(&p).await;
+    assert_eq!(rec.len(), 1);
+    assert!(rec[0].offer.is_some());
+}
+
+/// Review of PR 17, P2 finding 5: the reply wait of a send adds to the lock time. Past its cap
+/// nothing runs.
+#[tokio::test(start_paused = true)]
+async fn p17_a_reply_wait_past_the_cap_takes_no_lock() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    let mut ids = common::uuids();
+    let now = common::now;
+    let r = tidy_engine::apply(
+        &p,
+        &b.stores(),
+        tidy_engine::ApplyRequest {
+            id: common::apply_id(),
+            udid: p.udid(),
+            approved: tidy_engine::Approval::of(&s),
+            session: &mut s,
+            flags: tidy_core::WireFlags::default(),
+            policy: tidy_core::ReadbackPolicy::default(),
+            helpers: tidy_core::HelperList::default(),
+            config: cfg(2),
+            reply_wait: ApplyConfig::MAX_REPLY_WAIT + Duration::from_nanos(1),
+        },
+        tidy_engine::Host {
+            page_ids: &mut ids,
+            now: &now,
+            stop_after: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r.outcome,
+        Outcome::Aborted(AbortReason::Config(
+            tidy_core::ConfigError::ReplyWaitTooLong
+        ))
+    );
+    assert_eq!((r.effects, p.send_calls(), p.reads()), (0, 0, 1));
+}
+
+/// A Restore cut short after its send: recovery closes its journal `Restored`, and the offer
+/// it came from stays open. Approved again, the Restore finds the phone restored and closes
+/// the offer.
+#[tokio::test(start_paused = true)]
+async fn p17_a_restore_of_a_restored_phone_closes_the_offer() {
+    // No stray web clip after the Restore's write (ios27_2 adds one).
+    let p = phone(Quirks::ios26_6());
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
+    let source = offer.source().clone();
+    b.restore_with(&p, offer, cfg(2), Some(7))
+        .await
+        .unwrap_err();
+    let rec = b.recover(&p).await;
+    assert_eq!(rec.len(), 2, "{rec:?}");
+    assert!(
+        rec.iter()
+            .any(|r| matches!(r.outcome, Outcome::Restored { .. })),
+        "{rec:?}"
+    );
+    let offer = rec.into_iter().find_map(|r| r.offer).unwrap();
+    let r = b.restore(&p, offer).await;
+    assert!(
+        matches!(
+            r.outcome,
+            Outcome::AlreadyApplied | Outcome::Restored { .. }
+        ),
+        "{r:?}"
+    );
+    decided(&b, &p, &source, tidy_core::Decision::Restored);
+    assert_eq!(b.recover(&p).await, vec![]);
 }

@@ -35,7 +35,7 @@ use std::time::Duration;
 use tidy_core::{
     ApplyConfig, ApplyState, BackupId, ContentDigest, Effect, Event, FailKind, GridDigest,
     Identity, Lock, Looked, Mark, Observed, Outcome, Pending, PhoneRead, PinChange, PinStatus,
-    Plan, Readback, Record, Recovery, Seen, Sent, Unproven, Unverifiable, WriteKind,
+    Plan, Readback, Record, Recovery, Seen, Sent, SettlePolicy, Unproven, Unverifiable, WriteKind,
     decode_journal, pending, reconcile, step,
 };
 
@@ -189,16 +189,17 @@ fn named(kind: WriteKind, o: &Outcome) -> Want {
     }
 }
 
-/// Every window of up to 4 reads over the 7 letters, windows of 1 to 4, Apply and Restore,
-/// pin-only or not: `reconcile` says what the spec says, and closes when it says.
+/// Every window of up to 4 reads over the 7 letters, windows of 2 to 4, Apply and Restore,
+/// pin-only or not: `reconcile` says what the spec says, and closes when it says. A window of one
+/// read is below the settle floor (review of PR 17): no journal holds one.
 #[test]
 fn recovery_agrees_with_the_spec_on_every_window() {
     let all = words(&['u', 'b', 'B', 't', 'T', 'x', 'X'], 4);
     let mut cases = 0;
-    for n in 1..=4u8 {
+    for n in SettlePolicy::MIN_READBACKS..=4u8 {
         let written_cfg = ApplyConfig {
             readbacks: n,
-            interval: Duration::from_millis(1250),
+            interval: Duration::from_millis(3250),
             ..ApplyConfig::default()
         };
         for kind in [WriteKind::Apply, WriteKind::Restore] {
@@ -255,7 +256,7 @@ fn recovery_agrees_with_the_spec_on_every_window() {
             }
         }
     }
-    assert_eq!(cases, 4 * 2 * 2 * 2 * 2801);
+    assert_eq!(cases, 3 * 2 * 2 * 2 * 2801);
 }
 
 #[test]
@@ -297,6 +298,34 @@ fn recovery_without_a_read_of_this_phone_stays_open() {
         (o, close),
         (Outcome::Failed(FailKind::DeviceChanged), false)
     );
+}
+
+/// The shortest window a config may ask for.
+fn min_len() -> usize {
+    usize::from(SettlePolicy::MIN_READBACKS)
+}
+
+/// A window of one read is below the floor: the config sends nothing, and no journal holds it.
+#[test]
+fn a_window_of_one_read_is_below_the_floor() {
+    let one = ApplyConfig {
+        readbacks: 1,
+        ..ApplyConfig::default()
+    };
+    let (_, eff) = step(ApplyState::Approved, Event::Start, &one);
+    assert!(matches!(eff, Effect::Done(Outcome::Aborted(_))), "{eff:?}");
+    let intent = Record::Intent {
+        kind: WriteKind::Apply,
+        payload: [3; 32],
+        backup: BackupId::parse("b").unwrap(),
+        before: digest(1),
+        target: digest(2),
+        grid: grid(APPROVED),
+        pins_only: false,
+        limits: limits(),
+        settle: one.settle_policy(),
+    };
+    assert!(decode_journal(intent.encode().as_bytes()).is_err());
 }
 
 fn live_read(c: char) -> Seen {
@@ -358,13 +387,13 @@ fn live(kind: WriteKind, w: &str) -> (Outcome, usize) {
     panic!("{w:?}: no end");
 }
 
-/// Every whole window of 1 to 4 reads over the 5 live verdicts, Apply and Restore: `step` says
+/// Every whole window of 2 to 4 reads over the 5 live verdicts, Apply and Restore: `step` says
 /// what the spec says, reads the whole window, and writes an end line when it says.
 #[test]
 fn the_live_readback_agrees_with_the_spec_on_every_window() {
     let all = words(&['u', 'b', 't', 'i', 'x'], 4);
     for kind in [WriteKind::Apply, WriteKind::Restore] {
-        for w in all.iter().filter(|w| !w.is_empty()) {
+        for w in all.iter().filter(|w| w.len() >= min_len()) {
             let (o, ends) = live(kind, w);
             let (want, close) = live_spec(w);
             assert_eq!(named(kind, &o), want, "{kind:?} {w:?}: {o:?}");
@@ -379,7 +408,7 @@ fn the_live_readback_agrees_with_the_spec_on_every_window() {
 fn live_and_recovery_judge_a_window_alike() {
     for w in words(&['u', 'b', 't', 'x'], 4)
         .iter()
-        .filter(|w| !w.is_empty())
+        .filter(|w| w.len() >= min_len())
     {
         let cfg = ApplyConfig {
             readbacks: u8::try_from(w.len()).unwrap(),

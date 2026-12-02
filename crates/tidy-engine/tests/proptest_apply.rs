@@ -439,9 +439,47 @@ fn a_stale_approval_after_recovery_required_is_drift() {
             now.base_reply().content_digest(),
             stale.base_reply().content_digest()
         );
-        let r = b.run_with(&p, &mut stale, cfg(), None).await.unwrap();
-        assert_eq!(r.outcome, Outcome::Aborted(tidy_core::AbortReason::Drift));
-        assert_eq!(p.send_calls(), calls, "the stale approval is not sent");
+        // Review of PR 17, P1 finding 3: the same approval again, with the same id and the
+        // same approved layout. The first try refreshed the session's base, and the second
+        // was sent. Drift needs a fresh approval.
+        let approved = tidy_engine::Approval::of(&stale);
+        let id = common::apply_id();
+        for round in 0..2 {
+            let mut ids = common::uuids();
+            let now = common::now;
+            let r = tidy_engine::apply(
+                &p,
+                &b.stores(),
+                tidy_engine::ApplyRequest {
+                    id: id.clone(),
+                    udid: p.udid(),
+                    session: &mut stale,
+                    approved: approved.clone(),
+                    flags: tidy_core::WireFlags::default(),
+                    policy: tidy_core::ReadbackPolicy::default(),
+                    helpers: tidy_core::HelperList::default(),
+                    config: cfg(),
+                    reply_wait: std::time::Duration::from_secs(3),
+                },
+                tidy_engine::Host {
+                    page_ids: &mut ids,
+                    now: &now,
+                    stop_after: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                r.outcome,
+                Outcome::Aborted(tidy_core::AbortReason::Drift),
+                "try {round}"
+            );
+            assert_eq!(
+                p.send_calls(),
+                calls,
+                "try {round}: the stale approval is not sent"
+            );
+        }
     });
 }
 
@@ -518,7 +556,9 @@ proptest! {
                             Some(Ended::Verified) => holds(&now, &target, &before),
                             Some(Ended::NotApplied) => holds(&now, &shape(&before), &before),
                             Some(Ended::Failed) => true,
-                            Some(Ended::Restored | Ended::AlreadyApplied) => false,
+                            // An apply that ended `Changed` holds an open offer: recovery
+                            // returns it (review of PR 17).
+                            Some(Ended::Changed | Ended::Restored | Ended::AlreadyApplied) => false,
                         };
                         prop_assert!(fine, "k={k}: journal end {ended:?}, {calls} sends, phone {:?}", shape(&now));
                     }

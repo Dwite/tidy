@@ -129,6 +129,7 @@ const COVERED: &[&str] = &[
     "NoteKey",
     "Observed",
     "Opaque",
+    "OpenOffer",
     "Outcome",
     "Page",
     "PagePins reattach",
@@ -205,6 +206,7 @@ const SAFE: &[(&str, &str)] = &[
     ),
     ("ConfigError", "fixed words"),
     ("ContentDigest", "Debug prints 16 hex digits of a SHA-256"),
+    ("Decision", "fixed words"),
     ("Ended", "fixed words"),
     ("GridDigest", "Debug prints 16 hex digits of a SHA-256"),
     ("Mark", "fixed words"),
@@ -1332,6 +1334,14 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
     shown.add_display(
         "BadBackupId",
         &BackupId::parse("qzk/phone").expect_err("not a file name"),
+    );
+    let changed = [
+        intent.clone(),
+        tidy_core::Record::End(tidy_core::Ended::Changed),
+    ];
+    shown.add(
+        "OpenOffer",
+        &tidy_core::open_offer(&changed).expect("an open offer"),
     );
     let open = pending(&[intent]).expect("an open intent");
     shown.add("Pending", &open);

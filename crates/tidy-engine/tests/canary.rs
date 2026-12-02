@@ -45,10 +45,13 @@ const APP: &str = "qzk.engine.app";
 
 /// Every entry of the table, by name. Each must be there, and nothing else.
 const COVERED: &[&str] = &[
+    "Approval",
     "BadApplyId",
     "MemBackups",
     "NoBackup",
+    "RecoverError Config",
     "RecoverError LockBusy",
+    "RecoverError OfferClosed",
     "RecoverError Store",
     "Recovered",
     "Report changed",
@@ -232,6 +235,7 @@ async fn runner_values(shown: &mut Shown) {
         1,
         Box::new(|d: &mut SimDevice| rename_folder(&mut d.state_mut().pages, RENAMED)),
     ));
+    shown.add("Approval", &tidy_engine::Approval::of(&s));
     let mut r = b.run(&p, &mut s).await;
     assert!(matches!(r.outcome, Outcome::Failed(_)), "{:?}", r.outcome);
     assert!(
@@ -272,6 +276,11 @@ async fn runner_values(shown: &mut Shown) {
             "qzk {UDID}"
         )))),
     );
+    shown.add_display(
+        "RecoverError Config",
+        &RecoverError::Config(tidy_core::ConfigError::DeadlineTooLong),
+    );
+    shown.add_display("RecoverError OfferClosed", &RecoverError::OfferClosed);
     let said = || DeviceError::Transport(Detail::new(format!("qzkSendSaid {UDID}")));
     shown.add_display("SendError NotSent", &SendError::NotSent(said()));
     shown.add_display("SendError Uncertain", &SendError::Uncertain(said()));

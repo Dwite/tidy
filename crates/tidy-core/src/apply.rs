@@ -53,7 +53,7 @@ use crate::validate::Rejection;
 /// lock, with nothing sent and no journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApplyConfig {
-    /// Readbacks after a send (P24). Zero means one read. At most
+    /// Readbacks after a send (P24). From [`SettlePolicy::MIN_READBACKS`] to
     /// [`SettlePolicy::MAX_READBACKS`]. Persist the effective value with
     /// [`Self::settle_policy`] so recovery uses the same window.
     pub readbacks: u8,
@@ -62,10 +62,12 @@ pub struct ApplyConfig {
     /// live one.
     pub first_delay: Duration,
     /// Wait between readbacks, and between reconnect tries. At most
-    /// [`SettlePolicy::MAX_INTERVAL`].
+    /// [`SettlePolicy::MAX_INTERVAL`]. The first delay and the later intervals span at least
+    /// [`SettlePolicy::MIN_WINDOW`].
     pub interval: Duration,
     /// The longest one device call may take: identify, metrics, inventory, a read, a send, a
-    /// reconnect. A read past it failed. A send past it is [`Sent::Uncertain`] (G11).
+    /// reconnect. A read past it failed. A send past it is [`Sent::Uncertain`] (G11). At most
+    /// [`Self::MAX_DEADLINE`].
     pub deadline: Duration,
     /// Write over edits made on the phone since the plan's read (drift). It never skips the
     /// identity check, and the draft must still be the approved one. A Restore ignores it.
@@ -81,15 +83,34 @@ impl ApplyConfig {
         }
     }
 
-    /// The config is within the settle caps, and its first readback waits no longer than the
-    /// interval. A journal can only hold a settle policy within the caps.
+    /// The longest [`Self::deadline`]: twice the default of 15 s. A USB call answers in well
+    /// under a second; a Wi-Fi reconnect (P23, P30-P32) takes seconds. A call that has not
+    /// answered in 30 s is not going to, and every second of a deadline can keep the write lock.
+    pub const MAX_DEADLINE: Duration = Duration::from_secs(30);
+    /// The longest reply wait of a send (C5): ten times the default of 3 s. The engine checks
+    /// it before the lock.
+    pub const MAX_REPLY_WAIT: Duration = Duration::from_secs(30);
+
+    /// The config is within the settle caps and floor, its first readback waits no longer than
+    /// the interval, and a device call has at most [`Self::MAX_DEADLINE`]. A journal can only
+    /// hold a settle policy within the bounds ([`SettlePolicy::within_bounds`]): the live window
+    /// (`first_delay`, then an `interval` before each later read) is never longer than the
+    /// recovery window (an `interval` before each read).
     pub fn check(&self) -> Result<(), ConfigError> {
+        let n = self.settle_policy().readbacks.get();
+        let live = self.first_delay + self.interval * u32::from(n - 1);
         if self.readbacks > SettlePolicy::MAX_READBACKS {
             Err(ConfigError::TooManyReadbacks)
+        } else if self.readbacks < SettlePolicy::MIN_READBACKS {
+            Err(ConfigError::TooFewReadbacks)
         } else if self.interval > SettlePolicy::MAX_INTERVAL {
             Err(ConfigError::IntervalTooLong)
         } else if self.first_delay > self.interval {
             Err(ConfigError::FirstDelayTooLong)
+        } else if live < SettlePolicy::MIN_WINDOW {
+            Err(ConfigError::WindowTooShort)
+        } else if self.deadline > Self::MAX_DEADLINE {
+            Err(ConfigError::DeadlineTooLong)
         } else {
             Ok(())
         }
@@ -102,10 +123,18 @@ impl ApplyConfig {
 pub enum ConfigError {
     #[error("more readbacks than the settle cap")]
     TooManyReadbacks,
+    #[error("fewer readbacks than the settle floor")]
+    TooFewReadbacks,
     #[error("the readback interval is longer than the settle cap")]
     IntervalTooLong,
     #[error("the first readback waits longer than the readback interval")]
     FirstDelayTooLong,
+    #[error("the readbacks span less time than the settle floor")]
+    WindowTooShort,
+    #[error("the device call deadline is longer than its cap")]
+    DeadlineTooLong,
+    #[error("the reply wait is longer than its cap")]
+    ReplyWaitTooLong,
 }
 
 impl Default for ApplyConfig {
@@ -306,8 +335,12 @@ pub enum AbortReason {
     Storage(Storage),
     /// The send's connection never opened.
     NotSent,
-    /// The [`ApplyConfig`] is past a cap ([`ApplyConfig::check`]). Checked before the lock.
+    /// The [`ApplyConfig`] is outside its bounds ([`ApplyConfig::check`]), or the reply wait
+    /// is past its cap. Checked before the lock.
     Config(ConfigError),
+    /// A Restore whose offer is not open any more: a human decided it (a Restore of it landed,
+    /// or they kept the phone as it is), or the journal it names does not hold it.
+    OfferClosed,
 }
 
 /// Why a write that may have reached the phone did not end verified.

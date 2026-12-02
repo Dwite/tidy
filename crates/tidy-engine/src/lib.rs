@@ -37,7 +37,7 @@ pub use files::FileStore;
 pub use mem::MemStore;
 pub use port::{MemBackups, NoBackup, SendError, WriteDevice};
 pub use run::{
-    ApplyRequest, Host, RecoverError, Recovered, Report, RestoreOffer, RestoreRequest, Stopped,
-    Stores, apply, recover, restore,
+    ApplyRequest, Approval, Host, RecoverError, Recovered, Report, RestoreOffer, RestoreRequest,
+    Stopped, Stores, apply, keep_current, recover, restore,
 };
 pub use store::{ApplyId, BadApplyId, Journals, Locks, PinLedger, StoreError, WriteLock};
