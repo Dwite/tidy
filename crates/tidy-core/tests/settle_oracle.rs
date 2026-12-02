@@ -142,6 +142,7 @@ fn limits() -> Vec<Unverifiable> {
 fn reload_intent(kind: WriteKind, pins_only: bool, written_cfg: &ApplyConfig) -> Pending {
     let intent = Record::Intent {
         kind,
+        source: (kind == WriteKind::Restore).then(|| tidy_core::ApplyId::parse("apply-1").unwrap()),
         payload: [3; 32],
         backup: BackupId::parse("b").unwrap(),
         before: digest(1),
@@ -316,6 +317,7 @@ fn a_window_of_one_read_is_below_the_floor() {
     assert!(matches!(eff, Effect::Done(Outcome::Aborted(_))), "{eff:?}");
     let intent = Record::Intent {
         kind: WriteKind::Apply,
+        source: None,
         payload: [3; 32],
         backup: BackupId::parse("b").unwrap(),
         before: digest(1),

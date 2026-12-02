@@ -32,30 +32,37 @@
 //!   readback, the reply the user's session takes at the end, and every read of recovery.
 //! - A [`RestoreOffer`] names its phone and the content of its backup. A Restore runs only on
 //!   that phone, sends only that content, and refuses a phone whose read is view-only (G3).
-//! - A Restore offer is durable until a human decides it. The journal of an apply that ended
-//!   `Changed` holds it ([`tidy_core::open_offer`]), and [`recover`] offers it again each time.
-//!   A Restore that lands, or finds the phone already restored, records the decision; so does
-//!   [`keep_current`]. Nothing else closes an offer.
-//! - An [`Approval`] binds the content of the phone state the human planned on. A look that
-//!   finds other content is drift, also after the session took the new read: only a fresh
-//!   approval sends.
+//! - The Restore offer's lifecycle is [`tidy_core::offer`]: this runner feeds it events and
+//!   writes the lines it returns, and decides nothing about an offer on its own. An offer is
+//!   shown only once the journal holds it (`changed <seen>`), read back under the lock: never
+//!   from a pending journal. It stays open until a decision line: a Restore of it that lands
+//!   (live, or found by recovery), [`keep_current`], or a later apply on the phone that verifies
+//!   (written before that apply's end line). Its `seen` never changes: a Restore sends only over
+//!   the phone state the human was shown with the offer.
+//! - An [`Approval`] binds the phone it was made for, the approved draft (a digest of its
+//!   canonical form and pins), and the content of the phone state the human planned on. A
+//!   request for another phone is refused; a look that finds other content is drift, also
+//!   after the session took the new read: only a fresh approval sends.
 //!
 //! Waits use `tokio::time`, so tests run on tokio's paused clock with no real sleep.
 
 use std::fmt;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use sha2::{Digest, Sha256};
+use tidy_core::offer::{self, Offer, OfferEvent, OfferKey, OfferState, Refusal};
 use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, BackupId, Backups, Canon, ConfigError, Conflict,
-    ContentDigest, Decision, DecodeError, Device, DeviceError, Effect, Ended, Event, FailKind,
-    Grid, HelperList, Identity, Inventory, ItemId, Layout, Lock, Looked, Looks, Mark, Mismatch,
-    Observed, Op, OpenOffer, Outcome, PageUuid, PhoneRead, PinBook, PinChange, PinMark, PinStatus,
+    ContentDigest, DecodeError, Device, DeviceError, Effect, Ended, Event, FailKind, Grid,
+    HelperList, Identity, Inventory, ItemId, JournalError, Layout, Lock, Looked, Looks, Mark,
+    Mismatch, Observed, Op, Outcome, PageUuid, PhoneRead, PinBook, PinChange, PinMark, PinStatus,
     Plan, RawReply, Readback, ReadbackPolicy, Record, Recovery, Seen, Sent, Session, SettlePolicy,
     SettleWindow, Source, Storage, Udid, Unverifiable, Verdict, Warning, WireFlags, WirePayload,
     Write, WriteContext, WriteFacts, WriteKind, build_payload, canon, decode_inventory,
-    error_envelope, judge, open_offer, pending, reconcile, step, validate,
+    error_envelope, judge, pending, reconcile, step, validate,
 };
 
 use crate::port::{SendError, WriteDevice};
@@ -90,13 +97,13 @@ pub struct ApplyRequest<'a> {
     /// The approval's journal name. Reuse it for retries of that approval. A journal of this
     /// id refuses another send.
     pub id: ApplyId,
-    /// The phone the plan was made for. Never optional (P28).
+    /// The phone the plan was made for. Never optional (P28). It must be the approval's phone.
     pub udid: Udid,
     /// The editing session of the phone. Its draft is the target.
     pub session: &'a mut Session,
-    /// What the human approved. The write goes out only while the session's draft still has the
-    /// approved draft's canonical form and pins, and the phone still holds the content the
-    /// approval was planned on.
+    /// What the human approved. The write goes out only to the approval's phone, while the
+    /// session's draft still has the approved draft's canonical form and pins, and the phone
+    /// still holds the content the approval was planned on.
     pub approved: Approval,
     pub flags: WireFlags,
     pub policy: ReadbackPolicy,
@@ -122,30 +129,36 @@ pub struct RestoreRequest {
     pub reply_wait: Duration,
 }
 
-/// What a human approved for a write: the draft as they saw it, and the content of the phone
-/// state it was planned on (the session's base). Make it when the human approves, never later.
+/// What a human approved for a write: the phone, the draft as they saw it (a digest of its
+/// canonical form and pins), and the content of the phone state it was planned on (the
+/// session's base). Make it when the human approves, never later, in the process that runs the
+/// write: the draft digest is valid in that process only.
 ///
-/// The write refuses a phone that holds other content ([`AbortReason::Drift`], unless
-/// `force`), also on a retry after a drift refreshed the session: a refresh never makes an old
-/// approval valid again. `Debug` shows the base digest and the page count only.
-#[derive(Clone, PartialEq)]
+/// The write refuses another phone ([`AbortReason::OtherDevice`]), a draft that is not the
+/// approved one any more ([`AbortReason::PlanChanged`]), and a phone that holds other content
+/// ([`AbortReason::Drift`], unless `force`), also on a retry after a drift refreshed the
+/// session: a refresh never makes an old approval valid again. All three are checked at the
+/// look and again right before the send. `Debug` shows the UDID's length and the digests.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Approval {
-    layout: Layout,
+    udid: Udid,
+    draft: DraftDigest,
     base: ContentDigest,
 }
 
 impl Approval {
-    /// The approval of `session`'s draft, on the session's base.
-    pub fn of(session: &Session) -> Self {
+    /// The approval of `session`'s draft for the phone `udid`, on the session's base.
+    pub fn of(udid: &Udid, session: &Session) -> Self {
         Self {
-            layout: session.layout().clone(),
+            udid: udid.clone(),
+            draft: DraftDigest::of(session.layout()),
             base: session.base_reply().content_digest(),
         }
     }
 
-    /// The approved draft.
-    pub fn layout(&self) -> &Layout {
-        &self.layout
+    /// The phone the approval is for.
+    pub fn udid(&self) -> &Udid {
+        &self.udid
     }
 
     /// The content of the phone state the draft was planned on.
@@ -157,17 +170,53 @@ impl Approval {
 impl fmt::Debug for Approval {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Approval")
+            .field("udid", &self.udid)
+            .field("draft", &self.draft)
             .field("base", &self.base)
-            .field("pages", &self.layout.pages().len())
             .finish()
+    }
+}
+
+/// SHA-256 of a draft's canonical form and the pins of every non-empty page: what an approval
+/// binds. Fed through `Hash`, so it is stable within one process, which is all an approval
+/// needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DraftDigest([u8; 32]);
+
+impl DraftDigest {
+    fn of(l: &Layout) -> Self {
+        struct Sha(Sha256);
+        impl Hasher for Sha {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.update(bytes);
+            }
+            fn finish(&self) -> u64 {
+                0
+            }
+        }
+        let mut h = Sha(Sha256::new());
+        intent(l).hash(&mut h);
+        Self(h.0.finalize().into())
+    }
+}
+
+impl fmt::Debug for DraftDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DraftDigest(")?;
+        for b in &self.0[..8] {
+            write!(f, "{b:02x}")?;
+        }
+        write!(f, ")")
     }
 }
 
 /// What a human approves when they approve a Restore: the phone, the backup to send and its
 /// content, the phone state they were shown, and the pins of the backup's pages that tidy knew
 /// before the failed write. A Restore or [`keep_current`] consumes it. The offer stays open in
-/// the journal of the apply that failed ([`RestoreOffer::source`]) until a Restore of it lands or
-/// the human keeps the phone as it is, so [`recover`] offers it again.
+/// the journal of the apply that failed ([`RestoreOffer::source`]) until a Restore of it lands,
+/// the human keeps the phone as it is, or a later apply on the phone verifies, so [`recover`]
+/// offers it again. Its `seen` is the state the apply saw last, recorded in the journal: it
+/// never changes, and a Restore sends only over that state.
 ///
 /// ```compile_fail,E0599
 /// use tidy_engine::RestoreOffer;
@@ -181,8 +230,7 @@ pub struct RestoreOffer {
     udid: Udid,
     source: ApplyId,
     backup: BackupId,
-    backup_content: ContentDigest,
-    seen: ContentDigest,
+    key: OfferKey,
     pins: Option<PinBook>,
 }
 
@@ -195,7 +243,7 @@ impl RestoreOffer {
     /// The content of the backup the human approved. A Restore refuses a backup that loads with
     /// other content.
     pub fn backup_content(&self) -> ContentDigest {
-        self.backup_content
+        self.key.before
     }
 
     /// The apply whose journal holds the offer: the apply that ended `Changed`.
@@ -208,10 +256,10 @@ impl RestoreOffer {
         &self.backup
     }
 
-    /// The content of the phone state shown with the offer. A Restore refuses a phone that
-    /// holds anything else.
+    /// The content of the phone state shown with the offer: the last read of the failed apply's
+    /// settle window. A Restore refuses a phone that holds anything else.
     pub fn seen(&self) -> ContentDigest {
-        self.seen
+        self.key.seen
     }
 
     /// Whether the pins of the backup's pages are known (the offer of a live apply), so a
@@ -228,8 +276,8 @@ impl fmt::Debug for RestoreOffer {
             .field("udid", &self.udid)
             .field("source", &self.source)
             .field("backup", &self.backup)
-            .field("backup_content", &self.backup_content)
-            .field("seen", &self.seen)
+            .field("backup_content", &self.key.before)
+            .field("seen", &self.key.seen)
             .field("pins_known", &self.pins.is_some())
             .finish()
     }
@@ -284,8 +332,11 @@ impl Report {
         &self.difference
     }
 
-    /// The Restore a human may approve after [`Recovery::Changed`]. The apply's journal keeps it
-    /// open: if this report is lost, [`recover`] offers it again.
+    /// The Restore a human may approve, as the journals hold it open now (read back under the
+    /// lock). After an apply: its own offer, once its journal ended `Changed`; `None` while the
+    /// journal stays pending, whatever the window saw ([`recover`] offers it once it closes).
+    /// After a Restore that did not land: the offer it tried, if still open. If this report is
+    /// lost, [`recover`] offers it again.
     pub fn restore_offer(&self) -> Option<&RestoreOffer> {
         self.restore.as_ref()
     }
@@ -412,6 +463,9 @@ async fn drive<'r, D: WriteDevice, B: Backups>(
         difference: Vec::new(),
         warnings: Vec::new(),
         store_error: None,
+        begun: false,
+        source: None,
+        exposed: None,
     };
     if !reply_wait_ok {
         let o = Outcome::Aborted(AbortReason::Config(ConfigError::ReplyWaitTooLong));
@@ -512,6 +566,13 @@ struct Run<'a, 'r, D, B> {
     difference: Vec<Mismatch>,
     warnings: Vec<Warning>,
     store_error: Option<StoreError>,
+    /// This apply's journal holds its intent.
+    begun: bool,
+    /// A Restore: its offer's state in the source journal, as the look read it.
+    source: Option<OfferState>,
+    /// The offer the report shows, read back from the journals under the lock: an apply's own,
+    /// or the offer a Restore tried, while still open.
+    exposed: Option<RestoreOffer>,
 }
 
 /// Every judgment of a reply, as the step sees it.
@@ -646,7 +707,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             }
             Effect::ReleaseLock => {
                 if let ApplyState::Releasing(o) = state {
-                    self.decide(o);
+                    self.settle_offer(o);
                 }
                 self.lock = None;
                 Event::Released
@@ -658,6 +719,11 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
     /// Read the grid, the inventory and the icon state (last, so it is the last look), then
     /// judge and plan. See [`Looked`].
     async fn look(&mut self) -> Looked {
+        if let Job::Apply { approved, .. } = &self.job
+            && !approved.udid.same_device(&self.p.udid)
+        {
+            return refuse(AbortReason::OtherDevice);
+        }
         if let Err(reason) = self.check_journals() {
             return refuse(reason);
         }
@@ -678,7 +744,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         };
         if let Job::Restore { offer, session } = &mut self.job {
             match self.stores.backups.load(&self.p.udid, &offer.backup) {
-                Ok(reply) if reply.content_digest() != offer.backup_content => {
+                Ok(reply) if reply.content_digest() != offer.key.before => {
                     return refuse(AbortReason::PlanChanged);
                 }
                 Ok(reply) => match Session::read(&reply, grid.clone(), self.dev.looks()) {
@@ -694,7 +760,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         // The draft must still be the approved one, on the phone's grid now.
         if let Job::Apply { session, approved } = &self.job
             && (*grid != **session.layout().grid()
-                || intent(session.layout()) != intent(approved.layout()))
+                || DraftDigest::of(session.layout()) != approved.draft)
         {
             return refuse(AbortReason::PlanChanged);
         }
@@ -790,8 +856,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             Err(e) => return (false, Err(AbortReason::Unreadable(e))),
         };
         let drift = reply.content_digest() != approved.base;
-        let changed =
-            !conflicts.is_empty() || intent(session.layout()) != intent(approved.layout());
+        let changed = !conflicts.is_empty() || DraftDigest::of(session.layout()) != approved.draft;
         self.before_canon = Some(canon(session.base()));
         self.conflicts.extend(conflicts);
         (
@@ -810,10 +875,14 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         reply: &RawReply,
         grid: &Arc<Grid>,
     ) -> (bool, Result<(), AbortReason>) {
-        let Job::Restore { offer, .. } = &self.job else {
+        let (Job::Restore { offer, .. }, Some(state)) = (&self.job, &self.source) else {
             return (false, Err(AbortReason::PlanChanged));
         };
-        let drift = reply.content_digest() != offer.seen;
+        let asked = OfferEvent::Restore {
+            key: offer.key,
+            phone: Some(reply.content_digest()),
+        };
+        let drift = offer::next(state, asked) == Err(Refusal::Drift);
         match Session::read(reply, grid.clone(), &Looks::new()) {
             // G3: the phone holds a shape tidy does not model. Nothing is written over it.
             Ok((now, _)) => {
@@ -873,49 +942,73 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
     }
 
     /// Refuse a write while an earlier journal is open or cannot be read, and a Restore whose
-    /// offer is not open in its journal. A listed journal that reads empty vanished after the
-    /// listing: no one knows what it held, so it counts as open.
+    /// offer the lifecycle does not let go on (not open, or another offer now). A listed journal
+    /// that reads empty vanished after the listing: no one knows what it held, so it counts as
+    /// open.
     fn check_journals(&mut self) -> Result<(), AbortReason> {
         let j = self.stores.journals;
         let applies = j
             .applies(self.udid())
             .map_err(|error| self.store_failure(error, AbortReason::Unresolved))?;
         let mut unresolved = false;
-        let mut offer_open = false;
         for apply in applies {
             let records = listed_records(j, self.udid(), &apply)
                 .map_err(|error| self.store_failure(error, AbortReason::Unresolved))?;
             unresolved |= pending(&records).is_some();
-            if let Job::Restore { offer, .. } = &self.job
-                && apply == offer.source
-            {
-                offer_open = open_offer(&records).as_ref() == Some(&offer.open());
-            }
         }
         if unresolved {
             return Err(AbortReason::Unresolved);
         }
-        if matches!(self.job, Job::Restore { .. }) && !offer_open {
-            return Err(AbortReason::OfferClosed);
+        let Job::Restore { offer, .. } = &self.job else {
+            return Ok(());
+        };
+        let asked = OfferEvent::Restore {
+            key: offer.key,
+            phone: None,
+        };
+        match offer_state(j, self.udid(), &offer.source) {
+            Ok(state) => {
+                offer::next(&state, asked).map_err(|_| AbortReason::OfferClosed)?;
+                self.source = Some(state);
+                Ok(())
+            }
+            Err(error) => Err(self.store_failure(error, AbortReason::OfferClosed)),
         }
-        Ok(())
     }
 
-    /// A Restore that landed, or found the phone already restored, closes its offer. Under the
-    /// lock: called right before it is released. A failure leaves the offer open (recovery
-    /// offers it again) and is the report's store error, unless an earlier one is.
-    fn decide(&mut self, o: &Outcome) {
-        let Job::Restore { offer, .. } = &self.job else {
-            return;
+    /// Right before the lock is released: the offer events of this write's end, and the offer
+    /// the report may show, read back from the journals. A Restore that landed, or found the
+    /// phone already restored, closes its offer. A failure leaves the offer open (recovery offers
+    /// it again) and is the report's store error, unless an earlier one is.
+    fn settle_offer(&mut self, o: &Outcome) {
+        let (j, udid) = (self.stores.journals, &self.p.udid);
+        let result = match &self.job {
+            Job::Restore { offer, .. } => {
+                let landed = matches!(o, Outcome::Restored { .. } | Outcome::AlreadyApplied);
+                let event = OfferEvent::Restored { key: offer.key };
+                (if landed {
+                    feed(j, udid, &offer.source, event)
+                } else {
+                    Ok(())
+                })
+                .and_then(|()| offer_state(j, udid, &offer.source))
+                .map(|state| {
+                    self.exposed = state
+                        .open()
+                        .filter(|open| open.key == offer.key)
+                        .map(|open| {
+                            RestoreOffer::of_journal(udid, &offer.source, open, offer.pins.clone())
+                        });
+                })
+            }
+            Job::Apply { .. } if self.begun => offer_state(j, udid, &self.p.id).map(|state| {
+                self.exposed = state.open().map(|open| {
+                    RestoreOffer::of_journal(udid, &self.p.id, open, self.book_before.clone())
+                });
+            }),
+            Job::Apply { .. } => Ok(()),
         };
-        if !matches!(o, Outcome::Restored { .. } | Outcome::AlreadyApplied) {
-            return;
-        }
-        let record = Record::Decided(Decision::Restored);
-        if let Err(error) = self
-            .stores
-            .journals
-            .append(&self.p.udid, &offer.source, &record)
+        if let Err(error) = result
             && self.store_error.is_none()
         {
             self.store_error = Some(error);
@@ -948,6 +1041,10 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                 };
                 let record = Record::Intent {
                     kind: self.job.kind(),
+                    source: match &self.job {
+                        Job::Apply { .. } => None,
+                        Job::Restore { offer, .. } => Some(offer.source.clone()),
+                    },
                     backup,
                     payload: *p.hash(),
                     before: before.content_digest(),
@@ -957,7 +1054,9 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                     limits: self.limits.clone(),
                     settle: self.p.cfg.settle_policy(),
                 };
-                self.stores.journals.begin(udid, id, &record)
+                let begun = self.stores.journals.begin(udid, id, &record);
+                self.begun = begun.is_ok();
+                begun
             }
             // A store whose root changed or whose format is too old needs a human check.
             // Keep the intent open even if the original root is accessible again by now.
@@ -973,7 +1072,20 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             {
                 return Err(Storage("journal"));
             }
-            Mark::End(e) => self.stores.journals.append(udid, id, &Record::End(e)),
+            // The end line as the offer lifecycle writes it. An apply's `changed` end names the
+            // newest read: the window is complete and every read of it succeeded, or the step
+            // would not close the journal. A verified apply closes every older offer first.
+            Mark::End(ended) => {
+                let seen = self.newest.as_ref().map(|(r, _)| r.content_digest());
+                let event = OfferEvent::End { ended, seen };
+                let verified = ended == Ended::Verified && self.job.kind() == WriteKind::Apply;
+                (if verified {
+                    supersede(self.stores.journals, udid, id)
+                } else {
+                    Ok(())
+                })
+                .and_then(|()| feed(self.stores.journals, udid, id, event))
+            }
         }
         .map_err(|error| self.store_failure(error, Storage("journal")))
     }
@@ -1012,16 +1124,29 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         }
         let ok = match &mut self.job {
             Job::Apply { session, approved } => {
+                if !approved.udid.same_device(&self.p.udid) {
+                    return Some(AbortReason::OtherDevice);
+                }
                 session.base_reply().bytes() == before.bytes()
-                    && intent(session.layout()) == intent(approved.layout())
+                    && DraftDigest::of(session.layout()) == approved.draft
             }
             Job::Restore { offer, session } => {
-                if before.content_digest() != offer.seen {
-                    return Some(AbortReason::Drift);
+                // The offer, read again under the lock: still open, still this offer, and the
+                // phone still the state it showed.
+                let asked = OfferEvent::Restore {
+                    key: offer.key,
+                    phone: Some(before.content_digest()),
+                };
+                match offer_state(self.stores.journals, &self.p.udid, &offer.source)
+                    .map(|state| offer::next(&state, asked))
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(Refusal::Drift)) => return Some(AbortReason::Drift),
+                    Ok(Err(_)) | Err(_) => return Some(AbortReason::OfferClosed),
                 }
                 session
                     .as_ref()
-                    .is_some_and(|s| s.base_reply().content_digest() == offer.backup_content)
+                    .is_some_and(|s| s.base_reply().content_digest() == offer.key.before)
             }
         };
         (!ok).then_some(AbortReason::PlanChanged)
@@ -1111,25 +1236,9 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             self.conflicts.extend(c);
         }
         let changed = outcome == Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed));
-        let restore = match (self.job, &self.backup, &self.newest) {
-            _ if !changed => None,
-            // A Restore that went wrong offers the same backup again, against the phone now.
-            (Job::Restore { offer, .. }, _, Some((now, _))) => Some(RestoreOffer {
-                seen: now.content_digest(),
-                ..offer
-            }),
-            (Job::Apply { .. }, Some(backup), Some((now, _))) => {
-                self.before.as_ref().map(|before| RestoreOffer {
-                    udid: self.p.udid.clone(),
-                    source: self.p.id.clone(),
-                    backup: backup.clone(),
-                    backup_content: before.content_digest(),
-                    seen: now.content_digest(),
-                    pins: self.book_before.clone(),
-                })
-            }
-            _ => None,
-        };
+        // Only what the journals hold open now (read back under the lock): the apply's own
+        // offer, or the offer a Restore tried and did not close.
+        let restore = self.exposed;
         if !changed {
             self.difference.clear();
         }
@@ -1194,10 +1303,9 @@ fn give_pins(s: &mut Session, book: Option<&PinBook>) {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Recovered {
     pub apply: ApplyId,
-    /// How the apply ended. For an open offer from an earlier run: `RecoveryRequired(Changed)`
-    /// with the offer, or why there is none now (the phone could not be read, or another phone
-    /// answered). `RecoveryRequired(Unreadable)` also when this recovery had no time left for
-    /// the journal: the next recovery reads it.
+    /// How the apply ended. For an open offer from an earlier run: `RecoveryRequired(Changed)`.
+    /// `RecoveryRequired(Unreadable)` also when this recovery had no time left for the journal:
+    /// the next recovery reads it.
     pub outcome: Outcome,
     /// Why the store could not read or close this journal, if a store call failed. A listed
     /// journal that vanished before it was read is `Io(NotFound)`: it needs a human.
@@ -1206,9 +1314,11 @@ pub struct Recovered {
     /// the journal is corrupt or vanished, or recovery had no time left for it), and writes stay
     /// blocked.
     pub closed: bool,
-    /// After [`Recovery::Changed`] of an apply: the Restore a human may approve, again on every
-    /// recovery until a human decides it ([`restore`] or [`keep_current`]). Its pins are not
-    /// known (the book before the write died with the process). Its `seen` is the phone now.
+    /// The Restore a human may approve: the journal holds it open (`changed <seen>`, no decision
+    /// yet). Again on every recovery until a decision closes it ([`restore`], [`keep_current`],
+    /// or a later apply that verifies). Its pins are not known (the book before the write died
+    /// with the process). Its `seen` is the state the apply saw last, as the journal holds it:
+    /// recovery never reads the phone for an offer, and never refreshes it.
     pub offer: Option<RestoreOffer>,
 }
 
@@ -1222,7 +1332,8 @@ pub enum RecoverError {
     /// The config is outside its bounds ([`ApplyConfig::check`]). Checked before the lock.
     #[error(transparent)]
     Config(ConfigError),
-    /// The offer is not open in its journal any more: a human decided it.
+    /// The offer is not open in its journal any more: a human decided it, or a later apply on
+    /// the phone verified.
     #[error("the Restore offer is not open")]
     OfferClosed,
 }
@@ -1241,45 +1352,71 @@ fn listed_records(
     Ok(records)
 }
 
+/// The offer of `apply`'s journal, as its durable lines say. No journal: no offer.
+fn offer_state(j: &dyn Journals, udid: &Udid, apply: &ApplyId) -> Result<OfferState, StoreError> {
+    Ok(OfferState::of(&j.records(udid, apply)?))
+}
+
+/// Feed `event` to the offer of `apply`'s journal and write the line the lifecycle returns. The
+/// store appends a line only where it follows the journal it finds, so a decision that names
+/// one offer never lands on a journal that holds another ([`tidy_core::append_point`]).
+fn feed(
+    j: &dyn Journals,
+    udid: &Udid,
+    apply: &ApplyId,
+    event: OfferEvent,
+) -> Result<(), StoreError> {
+    let next = offer::next(&offer_state(j, udid, apply)?, event).map_err(refused)?;
+    match next.record {
+        Some(line) => j.append(udid, apply, &line),
+        None => Ok(()),
+    }
+}
+
+/// A verified apply closes every other open offer of the phone, before its own end line.
+fn supersede(j: &dyn Journals, udid: &Udid, verified: &ApplyId) -> Result<(), StoreError> {
+    for apply in j.applies(udid)? {
+        if &apply != verified {
+            feed(j, udid, &apply, OfferEvent::LaterVerified)?;
+        }
+    }
+    Ok(())
+}
+
+fn refused(_: Refusal) -> StoreError {
+    StoreError::Journal(JournalError::OutOfOrder)
+}
+
 impl RestoreOffer {
-    /// The offer of a journal: its open offer, against the phone that holds `seen`.
-    fn of_journal(udid: &Udid, source: &ApplyId, open: OpenOffer, seen: ContentDigest) -> Self {
+    /// The open offer of `source`'s journal, on `udid`.
+    fn of_journal(udid: &Udid, source: &ApplyId, open: &Offer, pins: Option<PinBook>) -> Self {
         Self {
             udid: udid.clone(),
             source: source.clone(),
-            backup: open.backup,
-            backup_content: open.before,
-            seen,
-            pins: None,
-        }
-    }
-
-    /// The offer as its journal holds it.
-    fn open(&self) -> OpenOffer {
-        OpenOffer {
-            backup: self.backup.clone(),
-            before: self.backup_content,
+            backup: open.backup.clone(),
+            key: open.key,
+            pins,
         }
     }
 }
 
 /// The human keeps the phone as it is: record the decision on the offer's journal, under the
-/// phone's write lock. Nothing is sent. Recovery offers it no more.
-/// [`RecoverError::OfferClosed`] when the offer is not open any more.
+/// phone's write lock. Nothing is read or sent, and the pin book is not touched. Recovery offers
+/// it no more. [`RecoverError::OfferClosed`] when the offer is not open any more.
 pub fn keep_current<B>(stores: &Stores<'_, B>, offer: RestoreOffer) -> Result<(), RecoverError> {
-    let open = offer.open();
-    let RestoreOffer { udid, source, .. } = offer;
+    let RestoreOffer {
+        udid, source, key, ..
+    } = offer;
     let _lock = stores
         .locks
         .try_lock(&udid)?
         .ok_or(RecoverError::LockBusy)?;
-    let records = listed_records(stores.journals, &udid, &source)?;
-    if open_offer(&records) != Some(open) {
-        return Err(RecoverError::OfferClosed);
+    let state = offer_state(stores.journals, &udid, &source)?;
+    let next =
+        offer::next(&state, OfferEvent::Keep { key }).map_err(|_| RecoverError::OfferClosed)?;
+    if let Some(line) = next.record {
+        stores.journals.append(&udid, &source, &line)?;
     }
-    stores
-        .journals
-        .append(&udid, &source, &Record::Decided(Decision::Kept))?;
     Ok(())
 }
 
@@ -1287,24 +1424,31 @@ pub fn keep_current<B>(stores: &Stores<'_, B>, offer: RestoreOffer) -> Result<()
 /// again every Restore offer no human decided yet. Never a write: a phone in neither state is a
 /// [`FailKind::RecoveryRequired`] for a human, and an apply cut short is not sent again (G11).
 ///
-/// The intent sets the read count and the wait before each read. A successful window has the
-/// state before followed by only the target's exact content, or only the target throughout.
-/// A window with only the state before closes as `NotApplied`. A failed read keeps the journal
-/// open. Every device call uses `cfg`'s deadline. Recovery checks the phone's identity before
-/// and after the window. An open offer takes one read of the phone now, for its `seen`.
-/// The store cuts a torn last line before it appends the journal end.
+/// Pending journals come first: an open offer needs no read of the phone, and a pending Restore
+/// may close the offer it restored. The intent sets the read count and the wait before each
+/// read. A successful window has the state before followed by only the target's exact content,
+/// or only the target throughout. A window with only the state before closes as `NotApplied`.
+/// A failed read keeps the journal open. Every device call uses `cfg`'s deadline. Recovery
+/// checks the phone's identity before and after the window. The store cuts a torn last line
+/// before it appends the journal end.
+///
+/// Before a journal's end line, the offer lifecycle ([`tidy_core::offer`]) hears what it means:
+/// an apply that closes `Verified` closes every other open offer of the phone (superseded), and
+/// a Restore that closes `Restored` closes the offer its intent names. If that line fails, the
+/// journal stays open, and the next recovery does both again.
 ///
 /// `cfg` is checked before the lock ([`RecoverError::Config`]). One recovery holds the lock
-/// for at most [`SettlePolicy::MAX_HOLD`]: before each journal it counts the longest that
-/// journal can take ([`SettlePolicy::hold`] with `cfg`'s deadline, four calls for an open
-/// offer), and a journal that does not fit any more waits for the next recovery. The first
-/// journal always fits.
+/// for at most [`SettlePolicy::MAX_HOLD`]. That bound is checked twice before each pending
+/// journal: in device time (the longest the journal can take, [`SettlePolicy::hold`] with
+/// `cfg`'s deadline, added to the journals before it), and in the time that really passed since
+/// the lock was taken plus that journal's longest. A journal that does not fit waits for the
+/// next recovery, left open. The first pending journal always runs: its longest fits.
 ///
-/// Every journal gets its own entry, also after a store error on another one: a journal that
-/// cannot be read or closed (a changed root too, or one that vanished after the listing) is an
-/// entry with its [`Recovered::store_error`], and the other journals keep their outcomes and
-/// Restore offers. `Err` only when recovery could not start: the config, the lock, or the list
-/// of journals.
+/// Every journal gets its own entry, sorted by apply, also after a store error on another one:
+/// a journal that cannot be read or closed (a changed root too, or one that vanished after the
+/// listing) is an entry with its [`Recovered::store_error`], and the other journals keep their
+/// outcomes and Restore offers. `Err` only when recovery could not start: the config, the lock,
+/// or the list of journals.
 pub async fn recover<D: Device, B: Backups>(
     dev: &D,
     stores: &Stores<'_, B>,
@@ -1313,45 +1457,80 @@ pub async fn recover<D: Device, B: Backups>(
 ) -> Result<Vec<Recovered>, RecoverError> {
     cfg.check().map_err(RecoverError::Config)?;
     let _lock = stores.locks.try_lock(udid)?.ok_or(RecoverError::LockBusy)?;
-    let mut left = SettlePolicy::MAX_HOLD;
+    let started = std::time::Instant::now();
+    let j = stores.journals;
     let mut out = Vec::new();
-    for apply in stores.journals.applies(udid)? {
-        let records = match listed_records(stores.journals, udid, &apply) {
-            Ok(records) => records,
+    let mut listed = Vec::new();
+    for apply in j.applies(udid)? {
+        match listed_records(j, udid, &apply) {
+            Ok(records) => listed.push((apply, records)),
+            Err(error) => out.push(still_open(apply, Some(error))),
+        }
+    }
+    let mut left = SettlePolicy::MAX_HOLD;
+    for (apply, records) in &listed {
+        let Some(p) = pending(records) else {
+            continue;
+        };
+        let hold = p.settle.hold(cfg.deadline);
+        // The first journal always runs: its longest fits in `MAX_HOLD`.
+        let first = left == SettlePolicy::MAX_HOLD;
+        let in_time = first || elapsed(started).saturating_add(hold) <= SettlePolicy::MAX_HOLD;
+        match left.checked_sub(hold).filter(|_| in_time) {
+            Some(rest) => {
+                left = rest;
+                out.push(close_pending(dev, stores, udid, apply.clone(), &p, cfg.deadline).await);
+            }
+            None => out.push(still_open(apply.clone(), None)),
+        }
+    }
+    for (apply, _) in &listed {
+        let offer = match offer_state(j, udid, apply) {
+            Ok(state) => state
+                .open()
+                .map(|open| RestoreOffer::of_journal(udid, apply, open, None)),
             Err(error) => {
-                out.push(Recovered {
-                    apply,
-                    outcome: Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
-                    store_error: Some(error),
-                    closed: false,
-                    offer: None,
-                });
+                if !out.iter().any(|r| &r.apply == apply) {
+                    out.push(still_open(apply.clone(), Some(error)));
+                }
                 continue;
             }
         };
-        let (hold, closed) = match (pending(&records), open_offer(&records)) {
-            (Some(p), _) => (p.settle.hold(cfg.deadline), false),
-            (None, Some(_)) => (cfg.deadline * 4, true),
-            (None, None) => continue,
-        };
-        let Some(rest) = left.checked_sub(hold) else {
-            out.push(Recovered {
-                apply,
-                outcome: Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
-                store_error: None,
-                closed,
-                offer: None,
-            });
+        let Some(offer) = offer else {
             continue;
         };
-        left = rest;
-        let entry = match pending(&records) {
-            Some(p) => close_pending(dev, stores, udid, apply, &p, cfg.deadline).await,
-            None => offer_again(dev, udid, apply, &records, cfg.deadline).await,
-        };
-        out.push(entry);
+        match out.iter_mut().find(|r| &r.apply == apply) {
+            Some(entry) => entry.offer = Some(offer),
+            None => out.push(Recovered {
+                apply: apply.clone(),
+                outcome: Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)),
+                store_error: None,
+                closed: true,
+                offer: Some(offer),
+            }),
+        }
     }
+    out.sort_by(|a, b| a.apply.cmp(&b.apply));
     Ok(out)
+}
+
+/// A journal this recovery leaves open: unread, unreadable, or no time left.
+fn still_open(apply: ApplyId, store_error: Option<StoreError>) -> Recovered {
+    Recovered {
+        apply,
+        outcome: Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
+        store_error,
+        closed: false,
+        offer: None,
+    }
+}
+
+/// The time that passed since `start`. Tests add to it to stand for a slow host.
+fn elapsed(start: std::time::Instant) -> Duration {
+    let real = start.elapsed();
+    #[cfg(test)]
+    let real = real.saturating_add(tests::slow_host());
+    real
 }
 
 /// Read the phone over the intent's window and close the journal when the window decides it.
@@ -1366,81 +1545,48 @@ async fn close_pending<D: Device, B>(
     let seen = observe(dev, udid, p.settle, deadline).await;
     let (outcome, close) = reconcile(p, &seen);
     let store_error = if close {
-        stores
-            .journals
-            .append(udid, &apply, &Record::End(Ended::of(&outcome)))
-            .err()
+        end_journal(stores.journals, udid, &apply, &outcome, &seen).err()
     } else {
         None
     };
-    let closed = close && store_error.is_none();
-    let offer = match (&outcome, &seen, p.kind) {
-        (
-            Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)),
-            Observed::Phone(reads),
-            WriteKind::Apply,
-        ) if closed => match reads.last() {
-            Some(Readback::Read(now)) => Some(RestoreOffer::of_journal(
-                udid,
-                &apply,
-                OpenOffer {
-                    backup: p.backup.clone(),
-                    before: p.before,
-                },
-                now.content,
-            )),
+    Recovered {
+        apply,
+        closed: close && store_error.is_none(),
+        outcome,
+        store_error,
+        offer: None,
+    }
+}
+
+/// The end line of a journal recovery closes, after the offer events it causes: a verified
+/// apply supersedes every other open offer, a landed Restore closes the offer its intent names.
+fn end_journal(
+    j: &dyn Journals,
+    udid: &Udid,
+    apply: &ApplyId,
+    outcome: &Outcome,
+    seen: &Observed,
+) -> Result<(), StoreError> {
+    let state = offer_state(j, udid, apply)?;
+    match (&state, outcome) {
+        (OfferState::Pending { .. }, Outcome::Verified { .. }) => supersede(j, udid, apply)?,
+        (OfferState::Restoring { source, key }, Outcome::Restored { .. }) => {
+            feed(j, udid, source, OfferEvent::Restored { key: *key })?;
+        }
+        _ => {}
+    }
+    let last = match seen {
+        Observed::Phone(reads) => match reads.last() {
+            Some(Readback::Read(r)) => Some(r.content),
             _ => None,
         },
         _ => None,
     };
-    Recovered {
-        apply,
-        outcome,
-        store_error,
-        closed,
-        offer,
-    }
-}
-
-/// The open offer of an ended journal, against one read of the phone now.
-async fn offer_again<D: Device>(
-    dev: &D,
-    udid: &Udid,
-    apply: ApplyId,
-    records: &[Record],
-    deadline: Duration,
-) -> Recovered {
-    let once = SettlePolicy {
-        readbacks: std::num::NonZeroU8::MIN,
-        interval: Duration::ZERO,
+    let event = OfferEvent::End {
+        ended: Ended::of(outcome),
+        seen: last,
     };
-    let (outcome, offer) = match (
-        observe(dev, udid, once, deadline).await,
-        open_offer(records),
-    ) {
-        (Observed::Phone(reads), Some(open)) => match reads.as_slice() {
-            [Readback::Read(now)] => (
-                Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)),
-                Some(RestoreOffer::of_journal(udid, &apply, open, now.content)),
-            ),
-            _ => (
-                Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
-                None,
-            ),
-        },
-        (Observed::OtherDevice, _) => (Outcome::Failed(FailKind::DeviceChanged), None),
-        _ => (
-            Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
-            None,
-        ),
-    };
-    Recovered {
-        apply,
-        outcome,
-        store_error: None,
-        closed: true,
-        offer,
-    }
+    feed(j, udid, apply, event)
 }
 
 /// The phone's content and grid over the whole settle window. A failed or superseded read
@@ -1491,5 +1637,120 @@ async fn observe_read<D: Device>(dev: &D, deadline: Duration) -> Readback {
             })
         }
         _ => Readback::Unreadable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! P2-6: the recovery's wall-clock check, with a host made slow on purpose.
+
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tidy_core::{DeviceInfo, PngBytes, RawInventory, RawMetrics, Transport};
+
+    use super::*;
+    use crate::{MemBackups, MemStore};
+
+    thread_local! {
+        static SLOW_HOST: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    /// Time the host spent outside device calls, as a test sets it.
+    pub(super) fn slow_host() -> Duration {
+        SLOW_HOST.with(Cell::get)
+    }
+
+    /// A phone that answers its identity and nothing else: its windows never complete.
+    struct Mute {
+        info: DeviceInfo,
+        looks: Looks,
+        identifies: AtomicUsize,
+        /// The host loses this much time at each identity check.
+        lag: Duration,
+    }
+
+    impl Device for Mute {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn looks(&self) -> &Looks {
+            &self.looks
+        }
+
+        async fn identify(&self) -> Result<Udid, DeviceError> {
+            self.identifies.fetch_add(1, Ordering::SeqCst);
+            SLOW_HOST.with(|s| s.set(s.get() + self.lag));
+            Ok(self.info.udid.clone())
+        }
+
+        async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
+            Err(DeviceError::Timeout(Op::IconState))
+        }
+
+        async fn read_inventory(&self) -> Result<RawInventory, DeviceError> {
+            Err(DeviceError::Timeout(Op::Inventory))
+        }
+
+        async fn read_metrics(&self) -> Result<RawMetrics, DeviceError> {
+            Err(DeviceError::Timeout(Op::Metrics))
+        }
+
+        async fn icon_png(&self, _: &tidy_core::BundleId) -> Result<Option<PngBytes>, DeviceError> {
+            Ok(None)
+        }
+
+        async fn wallpaper_png(&self) -> Result<Option<PngBytes>, DeviceError> {
+            Ok(None)
+        }
+    }
+
+    fn intent() -> Record {
+        let d = |n| ContentDigest::from_hex(&format!("{n:02x}").repeat(32)).unwrap();
+        Record::Intent {
+            kind: WriteKind::Apply,
+            source: None,
+            backup: BackupId::parse("b").unwrap(),
+            payload: [7; 32],
+            before: d(1),
+            target: d(2),
+            grid: tidy_core::GridDigest::from_hex(&"05".repeat(32)).unwrap(),
+            pins_only: false,
+            limits: Vec::new(),
+            settle: ApplyConfig::default().settle_policy(),
+        }
+    }
+
+    /// Review of PR 17 (second round), P2-6: `MAX_HOLD` counted device time only. A host that
+    /// loses time elsewhere kept the lock past it. Recovery now stops when the time that really
+    /// passed leaves no room for the next journal, and leaves that journal open.
+    #[tokio::test(start_paused = true)]
+    async fn p17b_recovery_stops_when_the_host_runs_past_the_bound() {
+        let udid = Udid::parse("00000000-0000000000000001").unwrap();
+        let store = MemStore::new();
+        for id in ["a-1", "a-2"] {
+            store
+                .begin(&udid, &ApplyId::parse(id).unwrap(), &intent())
+                .unwrap();
+        }
+        let dev = Mute {
+            info: DeviceInfo {
+                udid: udid.clone(),
+                transport: Transport::Usb,
+            },
+            looks: Looks::new(),
+            identifies: AtomicUsize::new(0),
+            lag: SettlePolicy::MAX_HOLD / 2,
+        };
+        let backups = MemBackups::default();
+        let stores = Stores::new(&backups, &store);
+        let rec = recover(&dev, &stores, &udid, &ApplyConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(rec.len(), 2, "{rec:?}");
+        assert!(rec.iter().all(|r| !r.closed), "{rec:?}");
+        // The first journal: an identity check before and after its window. The second: none.
+        assert_eq!(dev.identifies.load(Ordering::SeqCst), 2, "{rec:?}");
     }
 }

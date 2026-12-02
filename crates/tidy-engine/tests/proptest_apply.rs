@@ -442,7 +442,7 @@ fn a_stale_approval_after_recovery_required_is_drift() {
         // Review of PR 17, P1 finding 3: the same approval again, with the same id and the
         // same approved layout. The first try refreshed the session's base, and the second
         // was sent. Drift needs a fresh approval.
-        let approved = tidy_engine::Approval::of(&stale);
+        let approved = tidy_engine::Approval::of(&p.udid(), &stale);
         let id = common::apply_id();
         for round in 0..2 {
             let mut ids = common::uuids();

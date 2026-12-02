@@ -78,6 +78,7 @@ const NON_CANONICAL_SECS: f64 = 1e-12;
 const COVERED: &[&str] = &[
     "AbortReason",
     "ApplyState",
+    "BadApplyId",
     "BadBackupId",
     "BundleId",
     "Canon",
@@ -128,8 +129,12 @@ const COVERED: &[&str] = &[
     "Names",
     "NoteKey",
     "Observed",
+    "Next",
+    "Offer",
+    "OfferEvent",
+    "OfferKey",
+    "OfferState",
     "Opaque",
-    "OpenOffer",
     "Outcome",
     "Page",
     "PagePins reattach",
@@ -159,6 +164,7 @@ const COVERED: &[&str] = &[
     "RawReply legacy",
     "Readback",
     "Record",
+    "Refusal",
     "Rejection",
     "ReplayRefused",
     "Replayed",
@@ -199,6 +205,10 @@ const PRIVATE: &[&str] = &[
 /// Public types of core that no row formats, and why none can print text of the phone. A type
 /// that holds a private type counts on that type's own rows.
 const SAFE: &[(&str, &str)] = &[
+    (
+        "ApplyId",
+        "an id the app makes for one apply; parse takes only [a-z0-9-], and no read gives one",
+    ),
     ("ApplyConfig", "numbers, durations and a flag"),
     (
         "BackupId",
@@ -1310,6 +1320,7 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
     let target = reply(&source_value(Form::Written)).content_digest();
     let intent = Record::Intent {
         kind: WriteKind::Apply,
+        source: None,
         backup: BackupId::parse("icon-state-000000000001000.plist").expect("a backup id"),
         payload: [7; 32],
         before,
@@ -1335,13 +1346,41 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
         "BadBackupId",
         &BackupId::parse("qzk/phone").expect_err("not a file name"),
     );
-    let changed = [
-        intent.clone(),
-        tidy_core::Record::End(tidy_core::Ended::Changed),
-    ];
-    shown.add(
-        "OpenOffer",
-        &tidy_core::open_offer(&changed).expect("an open offer"),
+    // The offer lifecycle: ids and hashes only.
+    let changed = [intent.clone(), Record::Changed { seen: target }];
+    let state = tidy_core::OfferState::of(&changed);
+    shown.add("OfferState", &state);
+    let offer = state.open().expect("an open offer").clone();
+    shown.add("Offer", &offer);
+    shown.add("OfferKey", &offer.key);
+    let event = tidy_core::OfferEvent::Restore {
+        key: offer.key,
+        phone: Some(before),
+    };
+    shown.add("OfferEvent", &event);
+    let drift = tidy_core::offer::next(&state, event).expect_err("the phone changed");
+    shown.add_display("Refusal", &drift);
+    let kept = tidy_core::offer::next(&state, tidy_core::OfferEvent::Keep { key: offer.key })
+        .expect("an open offer is kept");
+    shown.add("Next", &kept);
+    let line = kept.record.expect("a decision line").encode();
+    assert!(line.contains(&target.to_hex()), "{line}");
+    let restore = Record::Intent {
+        kind: WriteKind::Restore,
+        source: Some(tidy_core::ApplyId::parse("apply-1").expect("an apply id")),
+        backup: BackupId::parse("icon-state-000000000002000.plist").expect("a backup id"),
+        payload: [8; 32],
+        before: target,
+        target: before,
+        grid: w.grid.digest(),
+        pins_only: false,
+        limits: Vec::new(),
+        settle: cfg.settle_policy(),
+    };
+    shown.add("OfferState", &tidy_core::OfferState::of(&[restore]));
+    shown.add_display(
+        "BadApplyId",
+        &tidy_core::ApplyId::parse("qzk/apply").expect_err("not an apply id"),
     );
     let open = pending(&[intent]).expect("an open intent");
     shown.add("Pending", &open);

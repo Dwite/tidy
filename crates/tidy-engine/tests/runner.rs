@@ -119,11 +119,19 @@ fn needs_a_human(r: &Report, p: &SimPhone) {
     assert!(r.restore_offer().is_some(), "a Restore is offered");
 }
 
-/// The journal of the only apply ends with `end`.
+/// The journal of the only apply ends with `end`. An apply's `Changed` end is the line that
+/// names what it saw.
 fn journal_ends(b: &Bench, p: &SimPhone, end: Ended) {
     let applies = b.store.applies(&p.udid()).unwrap();
     let rec = b.store.records(&p.udid(), &applies[0]).unwrap();
-    assert_eq!(rec.last(), Some(&Record::End(end)));
+    if end == Ended::Changed {
+        assert!(
+            matches!(rec.last(), Some(Record::Changed { .. })),
+            "{rec:?}"
+        );
+    } else {
+        assert_eq!(rec.last(), Some(&Record::End(end)));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -348,7 +356,7 @@ async fn an_edit_on_the_phone_since_the_read_is_drift() {
 async fn a_draft_edited_after_approval_is_not_written() {
     let p = phone(Quirks::ios27_2());
     let mut s = drafted(&p).await;
-    let approved = tidy_engine::Approval::of(&s);
+    let approved = tidy_engine::Approval::of(&p.udid(), &s);
     assert!(edit_move(&mut s, 1, 0, 0));
     let b = Bench::new();
     let mut ids = common::uuids();
@@ -646,7 +654,7 @@ async fn an_app_installed_during_the_write_is_tolerated_or_left_to_a_human() {
         faults(),
     );
     let mut s = drafted(&p).await;
-    let approved = tidy_engine::Approval::of(&s);
+    let approved = tidy_engine::Approval::of(&p.udid(), &s);
     let b = Bench::new();
     let mut ids = common::uuids();
     let now = common::now;
@@ -742,10 +750,12 @@ async fn g11_a_restore_is_sent_at_most_once_per_approval() {
     let mut r = side_effect_report(&p, &b).await;
     p.hooks().lost.push(2);
     let offer = r.take_restore_offer().unwrap();
+    let seen = offer.seen();
     let restored = b.restore(&p, offer).await;
     assert_eq!(restored.outcome, Outcome::NotApplied);
     assert!(r.take_restore_offer().is_none(), "the offer is spent");
-    assert!(restored.restore_offer().is_none());
+    // The offer stays open, as its journal holds it: a new approval may try again.
+    assert_eq!(restored.restore_offer().map(RestoreOffer::seen), Some(seen));
     assert_eq!(p.send_calls(), 2, "one apply and one Restore attempt");
 }
 
@@ -2382,7 +2392,15 @@ async fn p17_one_recovery_holds_the_lock_for_a_bounded_time() {
 /// The offer of `source`'s journal is closed by `d`.
 fn decided(b: &Bench, p: &SimPhone, source: &tidy_engine::ApplyId, d: tidy_core::Decision) {
     let records = b.store.records(&p.udid(), source).unwrap();
-    assert_eq!(records.last(), Some(&Record::Decided(d)), "{records:?}");
+    assert_eq!(
+        tidy_core::OfferState::of(&records),
+        tidy_core::OfferState::Decided(d),
+        "{records:?}"
+    );
+    assert!(
+        matches!(records.last(), Some(Record::Decided { decision, .. }) if *decision == d),
+        "{records:?}"
+    );
 }
 
 /// Review of PR 17, P1 finding 1: "keep the phone as it is" is a recorded decision. Recovery
@@ -2441,14 +2459,15 @@ async fn p17_a_restore_that_lands_closes_the_offer() {
     assert_eq!(p.sends(), 2);
 }
 
-/// Review of PR 17, P1 finding 1: a Restore refused because the phone changed keeps the offer
-/// open. Recovery offers it again against the phone now, and that Restore lands.
+/// A Restore refused because the phone changed keeps the offer open. Recovery offers it again
+/// as the journal holds it: `seen` is the state the apply saw, never refreshed (second review of
+/// PR 17, P1-2), so a new Restore of it is refused too. The human keeps the phone as it is.
 #[tokio::test(start_paused = true)]
-async fn p17_a_refused_restore_keeps_the_offer_and_recovery_renews_it() {
+async fn p17_a_refused_restore_keeps_the_offer_and_never_refreshes_it() {
     let p = phone(Quirks::ios27_2());
-    let before = p.sim().device().state().clone();
     let b = Bench::new();
     let offer = offer_after_a_side_effect(&p, &b).await;
+    let seen = offer.seen();
     someone_moves_an_app(p.sim().device_mut());
     let r = b.restore(&p, offer).await;
     assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
@@ -2456,53 +2475,52 @@ async fn p17_a_refused_restore_keeps_the_offer_and_recovery_renews_it() {
     assert_eq!(rec.len(), 1, "{rec:?}");
     assert!(rec[0].closed, "an open offer blocks no write");
     let offer = rec.into_iter().next().unwrap().offer.unwrap();
-    assert_eq!(
-        offer.seen(),
-        session(&p).await.base_reply().content_digest()
-    );
+    assert_eq!(offer.seen(), seen, "the state shown with the offer");
+    assert_ne!(seen, session(&p).await.base_reply().content_digest());
     assert!(!offer.pins_known());
     let r = b.restore(&p, offer).await;
-    assert!(matches!(r.outcome, Outcome::Restored { .. }), "{r:?}");
-    assert_eq!(p.sends(), 2);
-    assert_eq!(
-        common::shape(p.sim().device().state()),
-        common::shape(&before)
-    );
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
+    assert_eq!(p.sends(), 1, "only the write");
+    let offer = b.recover(&p).await.remove(0).offer.unwrap();
+    tidy_engine::keep_current(&b.stores(), offer).unwrap();
     assert_eq!(b.recover(&p).await, vec![]);
 }
 
-/// Review of PR 17, P1 finding 1: an open offer whose phone cannot be read now comes with no
-/// offer and says why. It is not lost: the next recovery offers it.
+/// An open offer needs no read of the phone: recovery offers it also when the phone does not
+/// answer, and reads nothing for it.
 #[tokio::test(start_paused = true)]
-async fn p17_an_open_offer_on_a_phone_that_cannot_be_read_comes_back_later() {
+async fn p17_an_open_offer_comes_back_without_a_read_of_the_phone() {
     let p = phone(Quirks::ios27_2());
     let b = Bench::new();
     drop(side_effect_report(&p, &b).await);
     p.hooks().identify_fail = 1;
-    let rec = b.recover(&p).await;
-    assert_eq!(
-        rec[0].outcome,
-        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable))
-    );
-    assert!(rec[0].offer.is_none());
+    let reads = p.reads();
     let rec = b.recover(&p).await;
     assert_eq!(rec[0].outcome, CHANGED);
     assert!(rec[0].offer.is_some());
+    assert_eq!(p.reads(), reads);
 }
 
-/// An open offer blocks no new write: it waits for the human's decision, and recovery keeps
-/// offering it.
+/// An open offer blocks no new write. A later apply that verifies supersedes it (second review
+/// of PR 17, P1-2): restoring the old backup would undo the later write.
 #[tokio::test(start_paused = true)]
-async fn p17_an_open_offer_blocks_no_new_write() {
+async fn p17_an_open_offer_blocks_no_new_write_and_a_verified_one_supersedes_it() {
     let p = phone(Quirks::ios27_2());
     let b = Bench::new();
-    drop(side_effect_report(&p, &b).await);
+    let mut first = side_effect_report(&p, &b).await;
+    let offer = first.take_restore_offer().unwrap();
+    let source = offer.source().clone();
     let mut s = drafted(&p).await;
     let r = b.run_with(&p, &mut s, cfg(2), None).await.unwrap();
     assert!(verified(&r.outcome), "{:?}", r.outcome);
-    let rec = b.recover(&p).await;
-    assert_eq!(rec.len(), 1);
-    assert!(rec[0].offer.is_some());
+    decided(&b, &p, &source, tidy_core::Decision::Superseded);
+    assert_eq!(b.recover(&p).await, vec![]);
+    let r = b.restore(&p, offer).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::OfferClosed));
+    assert!(matches!(
+        tidy_engine::keep_current(&b.stores(), side_effect_offer_from_recovery(&p, &b).await),
+        Ok(())
+    ));
 }
 
 /// Review of PR 17, P2 finding 5: the reply wait of a send adds to the lock time. Past its cap
@@ -2520,7 +2538,7 @@ async fn p17_a_reply_wait_past_the_cap_takes_no_lock() {
         tidy_engine::ApplyRequest {
             id: common::apply_id(),
             udid: p.udid(),
-            approved: tidy_engine::Approval::of(&s),
+            approved: tidy_engine::Approval::of(&p.udid(), &s),
             session: &mut s,
             flags: tidy_core::WireFlags::default(),
             policy: tidy_core::ReadbackPolicy::default(),
@@ -2545,11 +2563,10 @@ async fn p17_a_reply_wait_past_the_cap_takes_no_lock() {
     assert_eq!((r.effects, p.send_calls(), p.reads()), (0, 0, 1));
 }
 
-/// A Restore cut short after its send: recovery closes its journal `Restored`, and the offer
-/// it came from stays open. Approved again, the Restore finds the phone restored and closes
-/// the offer.
+/// A Restore cut short after its send: recovery closes its journal `Restored`, and closes the
+/// offer its intent names, before that end line (second review of PR 17, P1-2).
 #[tokio::test(start_paused = true)]
-async fn p17_a_restore_of_a_restored_phone_closes_the_offer() {
+async fn p17_a_recovered_restore_closes_its_offer() {
     // No stray web clip after the Restore's write (ios27_2 adds one).
     let p = phone(Quirks::ios26_6());
     let b = Bench::new();
@@ -2559,21 +2576,12 @@ async fn p17_a_restore_of_a_restored_phone_closes_the_offer() {
         .await
         .unwrap_err();
     let rec = b.recover(&p).await;
-    assert_eq!(rec.len(), 2, "{rec:?}");
+    assert_eq!(rec.len(), 1, "{rec:?}");
     assert!(
-        rec.iter()
-            .any(|r| matches!(r.outcome, Outcome::Restored { .. })),
+        matches!(rec[0].outcome, Outcome::Restored { .. }),
         "{rec:?}"
     );
-    let offer = rec.into_iter().find_map(|r| r.offer).unwrap();
-    let r = b.restore(&p, offer).await;
-    assert!(
-        matches!(
-            r.outcome,
-            Outcome::AlreadyApplied | Outcome::Restored { .. }
-        ),
-        "{r:?}"
-    );
+    assert!(rec[0].offer.is_none());
     decided(&b, &p, &source, tidy_core::Decision::Restored);
     assert_eq!(b.recover(&p).await, vec![]);
 }

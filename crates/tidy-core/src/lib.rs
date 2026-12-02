@@ -33,6 +33,7 @@ pub mod layout;
 mod looks;
 pub mod metrics;
 pub mod nonempty;
+pub mod offer;
 pub mod payload;
 pub mod pins;
 pub mod place;
@@ -82,8 +83,8 @@ pub use item::{
     WidgetBody, WidgetSize,
 };
 pub use journal::{
-    BackupId, BadBackupId, Decision, Ended, JournalError, Observed, OpenOffer, Pending, PhoneRead,
-    Readback, Record, WriteKind, append_point, begins_journal, decode_journal, open_offer, pending,
+    ApplyId, BackupId, BadApplyId, BadBackupId, Decision, Ended, JournalError, Observed, Pending,
+    PhoneRead, Readback, Record, WriteKind, append_point, begins_journal, decode_journal, pending,
     reconcile,
 };
 pub use layout::{
@@ -93,6 +94,7 @@ pub use layout::{
 pub use looks::Looks;
 pub use metrics::{METRICS_KEYS, MetricsError};
 pub use nonempty::NonEmptyVec;
+pub use offer::{Next, Offer, OfferEvent, OfferKey, OfferState, Refusal};
 pub use payload::{BadPageUuid, PageUuid, PayloadError, WirePayload, build_payload};
 pub use payload::{KeepRule, SelfCheckError};
 pub use pins::{PagePins, PinBook, PinBookError};

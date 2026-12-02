@@ -550,6 +550,7 @@ mod tests {
         let d = |n: u8| tidy_core::ContentDigest::from_hex(&format!("{n:02x}").repeat(32));
         Record::Intent {
             kind: tidy_core::WriteKind::Apply,
+            source: None,
             backup: tidy_core::BackupId::parse("b").unwrap(),
             payload: [3; 32],
             before: d(1).unwrap(),
