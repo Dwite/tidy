@@ -49,6 +49,7 @@ mod transform;
 pub mod untrusted;
 pub mod validate;
 pub mod wire;
+pub mod written;
 
 pub use apply::{
     AbortReason, ApplyConfig, ApplyState, ConfigError, Effect, Event, FailKind, Identity, Lock,
@@ -85,7 +86,7 @@ pub use item::{
 pub use journal::{
     ApplyId, BackupId, BadApplyId, BadBackupId, Decision, Ended, JournalError, Observed, Pending,
     PhoneRead, Readback, Record, WriteKind, append_point, begins_journal, closing, decode_journal,
-    pending, reconcile,
+    pending, reconcile, unended,
 };
 pub use layout::{
     DEVICE_MAX_PAGES, Grid, GridDigest, GridSource, Layout, LayoutError, MAX_PLACES, Page,
@@ -112,3 +113,4 @@ pub use wire::{
     frame_set_icon_state, normalize_dates,
 };
 pub use wire::{WriteLimits, frame_within};
+pub use written::Written;

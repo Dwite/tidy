@@ -590,6 +590,23 @@ pub struct Pending {
 /// The pending apply of `records`, or `None` when it ended or never wrote an intent (nothing
 /// left the host).
 pub fn pending(records: &[Record]) -> Option<Pending> {
+    if records.len() > 1 {
+        return None;
+    }
+    intent(records)
+}
+
+/// The intent of a journal that has no end: pending ([`pending`]), or closing, its end fixed by
+/// an `ending` line and not yet written ([`closing`]). Both are open: no new write starts on the
+/// phone until recovery finishes them, and the state their outcome stands for is the intent's.
+pub fn unended(records: &[Record]) -> Option<Pending> {
+    (pending(records).is_some() || closing(records).is_some())
+        .then(|| intent(records))
+        .flatten()
+}
+
+/// The first record as a [`Pending`], when it is an intent.
+fn intent(records: &[Record]) -> Option<Pending> {
     let Some(Record::Intent {
         kind,
         source,
@@ -605,9 +622,6 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
     else {
         return None;
     };
-    if records.len() > 1 {
-        return None;
-    }
     Some(Pending {
         kind: *kind,
         source: source.as_ref().map(|s| s.apply.clone()),

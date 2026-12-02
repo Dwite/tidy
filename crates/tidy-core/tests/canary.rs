@@ -317,6 +317,7 @@ const SAFE: &[(&str, &str)] = &[
     ("Transport", "fixed words"),
     ("Unproven", "fixed words"),
     ("Unverifiable", "fixed words"),
+    ("Written", "a fieldless enum"),
     ("Validator", "no Debug and no Display"),
     ("WebItemRemoval", "fixed words"),
     ("WidgetSize", "fixed words"),
