@@ -66,8 +66,8 @@ fn change_list(t: &Theme, tidy: &Tidy) -> El {
     }
     el().key("sheet-changes")
         .w_full()
-        .max_h(244.0)
-        .h(f32::from(u16::try_from(tidy.lines().len().min(6)).unwrap_or(6)) * 46.0 + 8.0)
+        .max_h(272.0)
+        .h(f32::from(u16::try_from(tidy.lines().len().min(6)).unwrap_or(6)) * 52.0 + 8.0)
         .child(
             col()
                 .w_full()
