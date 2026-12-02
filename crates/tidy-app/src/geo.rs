@@ -22,6 +22,9 @@ pub const PHONE_W: f32 = SCREEN_W + 2.0 * BEZEL;
 pub const PHONE_H: f32 = SCREEN_H + 2.0 * BEZEL;
 pub const PHONE_RADIUS: f32 = SCREEN_RADIUS + BEZEL;
 
+/// The strip at each side of the screen where a resting icon turns the page.
+pub const EDGE: f32 = SCREEN_W * 0.07;
+
 pub const COLS: u8 = 4;
 pub const ROWS: u8 = 6;
 

@@ -12,7 +12,7 @@ use tidy_core::{
 };
 use tidy_engine::RestoreOffer;
 
-use crate::aim::{self, Aim, Refusal, Scene, Target};
+use crate::aim::{self, Aim, Frame, Refusal, Scene, Spot, Target};
 use crate::art::IconCache;
 use crate::changes::{self, ChangeLine};
 use crate::demo::{DEMO_NAME, DemoPhone};
@@ -33,8 +33,6 @@ const LIFT_DISTANCE: f32 = 4.0;
 pub const MERGE_DWELL: f64 = 0.45;
 /// How long the pointer rests at a screen edge before the page turns.
 pub const EDGE_DWELL: f64 = 0.7;
-/// The strip at each side of the screen that turns the page.
-const EDGE: f32 = geo::SCREEN_W * 0.07;
 /// How long a notice shows.
 const NOTICE_SECONDS: f64 = 3.2;
 
@@ -67,6 +65,8 @@ pub struct Carry {
     pub preview: Option<Layout>,
     pub refusal: Option<Refusal>,
     pub hover: Hover,
+    /// The scene and the spot of the last aim: the aim runs again only on a new spot.
+    aimed: Option<(Frame, Spot)>,
 }
 
 /// A short message under the phone: why a drop was refused.
@@ -114,6 +114,8 @@ pub struct Tidy {
     notice: Option<Notice>,
     load_error: Option<LoadError>,
     clock: f64,
+    /// Times a drag ran the aim and its preview.
+    aims: u64,
 }
 
 impl Default for Tidy {
@@ -159,6 +161,7 @@ impl Tidy {
             notice: None,
             load_error: None,
             clock: 0.0,
+            aims: 0,
         };
         match loaded {
             Ok(loaded) => {
@@ -278,6 +281,13 @@ impl Tidy {
     #[must_use]
     pub fn names(&self) -> &AppNames {
         &self.names
+    }
+
+    /// Times a drag ran the aim and its preview: once per cell the pointer enters, not per frame
+    /// (O§12).
+    #[must_use]
+    pub fn aims(&self) -> u64 {
+        self.aims
     }
 
     /// The live offset of the held tile.
@@ -419,6 +429,7 @@ impl Tidy {
                         since: 0.0,
                         armed: false,
                     },
+                    aimed: None,
                 });
             }
             Phase::Move => self.carry_to([d.dx, d.dy], tx),
@@ -444,7 +455,7 @@ impl Tidy {
             c.lifted = true;
         }
         self.offset.set(travel);
-        if self.retarget(tx) {
+        if self.retarget(tx, false) {
             tx.animated();
         } else {
             tx.live_only();
@@ -452,13 +463,16 @@ impl Tidy {
     }
 
     /// Aim the held icon at the pointer again. `true` when the target or the refusal changed.
-    fn retarget(&mut self, tx: &mut Tx) -> bool {
+    /// Inside the spot of the last aim it does nothing, unless `fresh`: the page turned or a
+    /// wait armed a merge.
+    fn retarget(&mut self, tx: &mut Tx, fresh: bool) -> bool {
         let clock = tx.clock();
         let Self {
             carry,
             draft,
             page,
             open_folder,
+            aims,
             ..
         } = self;
         let Some(c) = carry.as_mut() else {
@@ -469,6 +483,15 @@ impl Tidy {
             page: *page,
             open_folder: *open_folder,
         };
+        let frame = match c.aimed {
+            Some((frame, _)) if !fresh => frame,
+            _ => Frame::of(&scene, &c.item),
+        };
+        let spot = aim::spot(&frame, c.pointer);
+        if !fresh && c.aimed.is_some_and(|(_, last)| last == spot) {
+            return false;
+        }
+        c.aimed = Some((frame, spot));
         let zone = zone_at(&scene, &c.item, c.pointer, *page, draft.pages().len());
         if zone != c.hover.zone {
             c.hover = Hover {
@@ -498,6 +521,7 @@ impl Tidy {
             preview,
             refusal,
         } = aim::aim(&scene, &c.item, c.pointer, armed.as_ref());
+        *aims += 1;
         let changed = target != c.target || refusal != c.refusal;
         c.target = target;
         c.preview = preview;
@@ -710,7 +734,7 @@ impl Tidy {
                 self.set_page(next);
             }
         }
-        self.retarget(tx);
+        self.retarget(tx, true);
         true
     }
 
@@ -883,10 +907,10 @@ fn zone_at(scene: &Scene, item: &ItemId, p: [f32; 2], page: usize, pages: usize)
         return Some(Zone::Tile(onto));
     }
     let on_screen = (0.0..geo::DOCK_Y).contains(&p[1]);
-    if on_screen && p[0] < EDGE && page > 0 {
+    if on_screen && p[0] < geo::EDGE && page > 0 {
         return Some(Zone::Left);
     }
-    (on_screen && p[0] > geo::SCREEN_W - EDGE && page + 1 < pages).then_some(Zone::Right)
+    (on_screen && p[0] > geo::SCREEN_W - geo::EDGE && page + 1 < pages).then_some(Zone::Right)
 }
 
 /// The label an icon shows, for tests and the sidebar.

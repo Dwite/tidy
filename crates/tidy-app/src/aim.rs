@@ -94,6 +94,96 @@ pub struct Scene<'a> {
     pub open_folder: Option<FolderKey>,
 }
 
+/// What [`Spot`] needs from the scene. Taken when an icon lifts, and again when the page turns
+/// or a wait arms a merge: never per frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    page: usize,
+    dots: usize,
+    /// The open folder's panel and how many of its icons stay.
+    panel: Option<(Rect, usize)>,
+    dock_slots: u8,
+    cols: u8,
+    rows: u8,
+}
+
+impl Frame {
+    #[must_use]
+    pub fn of(scene: &Scene, item: &ItemId) -> Self {
+        let layout = scene.layout;
+        let pages = layout.pages().len();
+        let can_new_page = pages < usize::from(layout.grid().page_cap());
+        let panel = scene
+            .open_folder
+            .and_then(|k| find_folder(layout, k))
+            .map(|f| {
+                (
+                    geo::panel_rect(f.icons().count()),
+                    f.icons().filter(|i| i.id() != item).count(),
+                )
+            });
+        Self {
+            page: scene.page,
+            dots: pages + usize::from(can_new_page),
+            panel,
+            dock_slots: layout.grid().dock_slots,
+            cols: layout.grid().cols,
+            rows: layout.grid().rows,
+        }
+    }
+}
+
+/// The pointer in the terms [`aim`] and the merge and edge waits can change on, found by
+/// arithmetic. A drag aims again only when its spot changes (O§12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    page: usize,
+    dot: Option<usize>,
+    panel: Option<usize>,
+    dock: Option<usize>,
+    /// The page cell the aim takes, with the pointer above the grid on the top row.
+    cell: Option<u8>,
+    /// Over the part of an icon that merges.
+    on_icon: bool,
+    /// In the strip at the left (-1) or right (1) edge of the screen.
+    edge: i8,
+}
+
+/// The spot of the pointer `p` in `frame`.
+#[must_use]
+pub fn spot(frame: &Frame, p: [f32; 2]) -> Spot {
+    let on_screen = p[1] < geo::DOCK_Y && (0.0..geo::SCREEN_W).contains(&p[0]);
+    let cell = on_screen
+        .then(|| geo::cell_at([p[0], p[1].max(geo::GRID_Y)], frame.cols, frame.rows))
+        .flatten();
+    let on_icon = on_screen
+        && geo::cell_at(p, frame.cols, frame.rows).is_some_and(|c| {
+            geo::icon_rect(geo::tile_rect(c, frame.cols))
+                .inset(geo::ICON * 0.2)
+                .contains(p)
+        });
+    let edge = match p {
+        [x, y] if (0.0..geo::DOCK_Y).contains(&y) && x < geo::EDGE => -1,
+        [x, y] if (0.0..geo::DOCK_Y).contains(&y) && x > geo::SCREEN_W - geo::EDGE => 1,
+        _ => 0,
+    };
+    Spot {
+        page: frame.page,
+        dot: geo::dot_at(p, frame.dots),
+        panel: frame
+            .panel
+            .filter(|(r, _)| r.contains(p))
+            .map(|(r, n)| geo::panel_slot_at(r, p, n)),
+        dock: geo::dock_rect()
+            .inset(-geo::p_dock_slop())
+            .contains(p)
+            .then(|| geo::dock_slot_at(p[0], frame.dock_slots)),
+        cell,
+        on_icon,
+        edge,
+    }
+}
+
 /// The anchor cell of each tile of a page, in tile order. A page that does not place keeps the
 /// reading order.
 #[must_use]

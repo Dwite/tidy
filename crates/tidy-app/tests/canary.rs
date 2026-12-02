@@ -47,6 +47,7 @@ const SAFE: &[(&str, &str)] = &[
     ("EngineHandle", "no Debug and no Display"),
     ("Event", "no Debug and no Display"),
     ("Finish", "no Debug and no Display"),
+    ("Frame", "numbers, a Rect and a count: no text"),
     (
         "Hover",
         "a zone, a time and a flag: the zone holds an ItemId, which prints no text",
@@ -66,6 +67,7 @@ const SAFE: &[(&str, &str)] = &[
     ("ApplyJob", "no Debug and no Display"),
     ("Scene", "holds a core Layout and numbers"),
     ("Sheet", "no Debug and no Display"),
+    ("Spot", "indexes, a cell number, a flag and a side: no text"),
     ("Stage", "a fieldless enum with a read count"),
     (
         "Target",

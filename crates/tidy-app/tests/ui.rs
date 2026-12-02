@@ -279,3 +279,22 @@ fn page_dots_and_arrow_keys_turn_the_page() {
     );
     assert!(ui.element("page-row-2").is_some());
 }
+
+#[test]
+fn a_drag_runs_the_aim_once_per_cell_not_per_frame() {
+    let mut ui = Ui::new();
+    let notes = ui.center_of("Notes 2");
+    let maps = ui.center_of("Maps Atlas");
+    // Lift, then wander for 120 frames inside the cell of Maps Atlas, never on its icon.
+    ui.drag_to(notes, [maps[0], maps[1] + 22.0], 12, 0.0);
+    let before = ui.rt.state.aims();
+    for i in 0..120u16 {
+        let dx = f32::from(i % 20) - 10.0;
+        ui.rt.pointer_move(maps[0] + dx, maps[1] + 22.0);
+        ui.rt.frame(1.0 / 120.0);
+    }
+    let inside = ui.rt.state.aims() - before;
+    assert!(inside <= 1, "120 frames in one cell aimed {inside} times");
+    ui.drop_at([maps[0], maps[1] + 22.0]);
+    assert_eq!(ui.change_texts().len(), 1, "the drop still lands");
+}
