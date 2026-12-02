@@ -48,18 +48,26 @@ use crate::settle::{SettlePolicy, SettleWindow, judge};
 use crate::validate::Rejection;
 
 /// Readback timing, the I/O deadline and the drift switch. Use the same config for every
-/// transition of an apply and when journaling its intent.
+/// transition of an apply and when journaling its intent. [`step`] checks it first
+/// ([`Self::check`]): a config past a cap ends the apply [`AbortReason::Config`] before the
+/// lock, with nothing sent and no journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApplyConfig {
-    /// Readbacks after a send (P24). Zero means one read. Persist the effective value with
+    /// Readbacks after a send (P24). From [`SettlePolicy::MIN_READBACKS`] to
+    /// [`SettlePolicy::MAX_READBACKS`]. Persist the effective value with
     /// [`Self::settle_policy`] so recovery uses the same window.
     pub readbacks: u8,
-    /// Wait before the first readback.
+    /// Wait before the first readback. At most [`Self::interval`]: recovery waits the interval
+    /// before its first read, so its first read never comes earlier after the send than the
+    /// live one.
     pub first_delay: Duration,
-    /// Wait between readbacks, and between reconnect tries.
+    /// Wait between readbacks, and between reconnect tries. At most
+    /// [`SettlePolicy::MAX_INTERVAL`]. The first delay and the later intervals span at least
+    /// [`SettlePolicy::MIN_WINDOW`].
     pub interval: Duration,
     /// The longest one device call may take: identify, metrics, inventory, a read, a send, a
-    /// reconnect. A read past it failed. A send past it is [`Sent::Uncertain`] (G11).
+    /// reconnect. A read past it failed. A send past it is [`Sent::Uncertain`] (G11). At most
+    /// [`Self::MAX_DEADLINE`].
     pub deadline: Duration,
     /// Write over edits made on the phone since the plan's read (drift). It never skips the
     /// identity check, and the draft must still be the approved one. A Restore ignores it.
@@ -74,6 +82,68 @@ impl ApplyConfig {
             interval: self.interval,
         }
     }
+
+    /// The longest [`Self::deadline`]: twice the default of 15 s. A USB call answers in well
+    /// under a second; a Wi-Fi reconnect (P23, P30-P32) takes seconds. A call that has not
+    /// answered in 30 s is not going to, and every second of a deadline can keep the write lock.
+    pub const MAX_DEADLINE: Duration = Duration::from_secs(30);
+    /// The longest reply wait of a send (C5): ten times the default of 3 s. The engine checks
+    /// it before the lock.
+    pub const MAX_REPLY_WAIT: Duration = Duration::from_secs(30);
+
+    /// The config is within the settle caps and floor, its first readback waits no longer than
+    /// the interval, and a device call has at most [`Self::MAX_DEADLINE`]. A journal can only
+    /// hold a settle policy within the bounds ([`SettlePolicy::within_bounds`]): the live window
+    /// (`first_delay`, then an `interval` before each later read) is never longer than the
+    /// recovery window (an `interval` before each read).
+    ///
+    /// The caps are compared before any arithmetic, and the window is summed with checked
+    /// math: no value panics.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        if self.readbacks > SettlePolicy::MAX_READBACKS {
+            return Err(ConfigError::TooManyReadbacks);
+        }
+        if self.readbacks < SettlePolicy::MIN_READBACKS {
+            return Err(ConfigError::TooFewReadbacks);
+        }
+        if self.interval > SettlePolicy::MAX_INTERVAL {
+            return Err(ConfigError::IntervalTooLong);
+        }
+        if self.first_delay > self.interval {
+            return Err(ConfigError::FirstDelayTooLong);
+        }
+        let live = self
+            .interval
+            .checked_mul(u32::from(self.readbacks - 1))
+            .and_then(|later| later.checked_add(self.first_delay));
+        if live.is_none_or(|live| live < SettlePolicy::MIN_WINDOW) {
+            Err(ConfigError::WindowTooShort)
+        } else if self.deadline > Self::MAX_DEADLINE {
+            Err(ConfigError::DeadlineTooLong)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Why an [`ApplyConfig`] cannot run. Fixed words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    #[error("more readbacks than the settle cap")]
+    TooManyReadbacks,
+    #[error("fewer readbacks than the settle floor")]
+    TooFewReadbacks,
+    #[error("the readback interval is longer than the settle cap")]
+    IntervalTooLong,
+    #[error("the first readback waits longer than the readback interval")]
+    FirstDelayTooLong,
+    #[error("the readbacks span less time than the settle floor")]
+    WindowTooShort,
+    #[error("the device call deadline is longer than its cap")]
+    DeadlineTooLong,
+    #[error("the reply wait is longer than its cap")]
+    ReplyWaitTooLong,
 }
 
 impl Default for ApplyConfig {
@@ -274,6 +344,12 @@ pub enum AbortReason {
     Storage(Storage),
     /// The send's connection never opened.
     NotSent,
+    /// The [`ApplyConfig`] is outside its bounds ([`ApplyConfig::check`]), or the reply wait
+    /// is past its cap. Checked before the lock.
+    Config(ConfigError),
+    /// A Restore whose offer is not open any more: a human decided it (a Restore of it landed,
+    /// or they kept the phone as it is), or the journal it names does not hold it.
+    OfferClosed,
 }
 
 /// Why a write that may have reached the phone did not end verified.
@@ -384,7 +460,10 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
     let settle = cfg.settle_policy();
     let tries_max = settle.readbacks.get();
     match (state, event) {
-        (S::Approved, E::Start) => (S::Locking, Effect::TakeLock),
+        (S::Approved, E::Start) => match cfg.check() {
+            Ok(()) => (S::Locking, Effect::TakeLock),
+            Err(e) => done(Outcome::Aborted(AbortReason::Config(e))),
+        },
         (S::Locking, E::Lock(Lock::Taken)) => (S::Identifying, Effect::Identify),
         (S::Locking, E::Lock(Lock::Busy)) => done(Outcome::Aborted(AbortReason::LockBusy)),
         (S::Locking, E::Lock(Lock::Failed)) => {

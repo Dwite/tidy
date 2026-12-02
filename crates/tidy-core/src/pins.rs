@@ -230,10 +230,8 @@ impl PinBook {
             return Err(corrupt);
         }
         let mut lines = body.lines();
-        let (magic, owner) = lines
-            .next()
-            .and_then(|h| h.split_once(' '))
-            .ok_or(corrupt)?;
+        let header = lines.next().ok_or(corrupt)?;
+        let (magic, owner) = header.split_once(' ').unwrap_or((header, ""));
         match magic {
             MAGIC => {}
             "tidy-pins-1" => return Err(PinBookError::UnsupportedVersion(1)),
@@ -425,6 +423,35 @@ mod tests {
         let error = PinBook::decode(&udid(), &format!("{body}sum {sum}\n")).unwrap_err();
         assert_eq!(error, PinBookError::UnsupportedVersion(1));
         assert_eq!(error.to_string(), "unsupported pin book format tidy-pins-1");
+    }
+
+    /// A first-format header with no owner is still the first format, not a corrupt book.
+    #[test]
+    fn a_bare_header_of_the_first_format_fails_closed() {
+        let body = "tidy-pins-1\n";
+        let sum = hex(&Sha256::digest(body.as_bytes()).into());
+        let error = PinBook::decode(&udid(), &format!("{body}sum {sum}\n")).unwrap_err();
+        assert_eq!(error, PinBookError::UnsupportedVersion(1));
+        let body = "tidy-pins-2\n";
+        let sum = hex(&Sha256::digest(body.as_bytes()).into());
+        let error = PinBook::decode(&udid(), &format!("{body}sum {sum}\n")).unwrap_err();
+        assert_eq!(error, PinBookError::Corrupt);
+    }
+
+    /// A cell reads only in the form the encoder writes it.
+    #[test]
+    fn a_cell_parses_only_as_written() {
+        let text = book().encode();
+        for bad in ["+3", "03"] {
+            let body = text[..text.rfind("sum ").unwrap()].replacen(" 3:", &format!(" {bad}:"), 1);
+            assert_ne!(body, text[..text.rfind("sum ").unwrap()], "{bad}");
+            let sum = hex(&Sha256::digest(body.as_bytes()).into());
+            assert_eq!(
+                PinBook::decode(&udid(), &format!("{body}sum {sum}\n")),
+                Err(PinBookError::Corrupt),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

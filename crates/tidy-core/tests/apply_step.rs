@@ -894,3 +894,130 @@ fn r3_a_failed_read_keeps_the_journal_open_after_a_mismatch() {
     );
     assert_eq!(end_lines(&eff), 0);
 }
+
+/// A config past a settle cap, or whose first readback waits longer than the interval, ends at
+/// `Start`: no lock, nothing sent, no journal. The caps themselves run.
+#[test]
+fn a_config_past_a_cap_ends_before_the_lock() {
+    use tidy_core::{ConfigError as E, SettlePolicy};
+    let max = SettlePolicy::MAX_INTERVAL;
+    let at_caps = ApplyConfig {
+        readbacks: SettlePolicy::MAX_READBACKS,
+        first_delay: max,
+        interval: max,
+        ..cfg()
+    };
+    assert_eq!(at_caps.check(), Ok(()));
+    assert_eq!(ApplyConfig::default().check(), Ok(()));
+    // The floor and the deadline's cap run too.
+    let at_floor = ApplyConfig {
+        readbacks: SettlePolicy::MIN_READBACKS,
+        first_delay: Duration::from_secs(3),
+        interval: Duration::from_secs(3),
+        deadline: ApplyConfig::MAX_DEADLINE,
+        ..cfg()
+    };
+    assert_eq!(at_floor.check(), Ok(()));
+    assert!(at_floor.settle_policy().within_bounds());
+    // One recovery's budget is one window at the caps, every call at the deadline's cap.
+    assert_eq!(
+        at_caps.settle_policy().hold(ApplyConfig::MAX_DEADLINE),
+        SettlePolicy::MAX_HOLD
+    );
+    assert!(at_caps.settle_policy().within_bounds());
+    for (c, why) in [
+        (
+            ApplyConfig {
+                readbacks: SettlePolicy::MAX_READBACKS + 1,
+                ..at_caps
+            },
+            E::TooManyReadbacks,
+        ),
+        (
+            ApplyConfig {
+                interval: max + Duration::from_nanos(1),
+                ..at_caps
+            },
+            E::IntervalTooLong,
+        ),
+        (
+            ApplyConfig {
+                first_delay: Duration::from_secs(4),
+                ..cfg()
+            },
+            E::FirstDelayTooLong,
+        ),
+        // Review of PR 17: the floor, and the deadline's cap.
+        (
+            ApplyConfig {
+                readbacks: SettlePolicy::MIN_READBACKS - 1,
+                ..cfg()
+            },
+            E::TooFewReadbacks,
+        ),
+        (
+            ApplyConfig {
+                readbacks: 0,
+                ..cfg()
+            },
+            E::TooFewReadbacks,
+        ),
+        (
+            ApplyConfig {
+                readbacks: 2,
+                first_delay: Duration::from_secs(2),
+                interval: Duration::from_secs(3) + Duration::from_nanos(999_999_999),
+                ..cfg()
+            },
+            E::WindowTooShort,
+        ),
+        (
+            ApplyConfig {
+                readbacks: SettlePolicy::MAX_READBACKS,
+                first_delay: Duration::ZERO,
+                interval: Duration::from_millis(315),
+                ..cfg()
+            },
+            E::WindowTooShort,
+        ),
+        (
+            ApplyConfig {
+                deadline: ApplyConfig::MAX_DEADLINE + Duration::from_nanos(1),
+                ..cfg()
+            },
+            E::DeadlineTooLong,
+        ),
+    ] {
+        assert_eq!(c.check(), Err(why), "{c:?}");
+        let (effects, state) = run_with(&c, vec![Event::Lock(Lock::Taken)]);
+        let aborted = Outcome::Aborted(AbortReason::Config(why));
+        assert_eq!(effects, vec![Effect::Done(aborted.clone())]);
+        assert_eq!(state, ApplyState::Done(aborted));
+    }
+}
+
+/// Review of PR 17 (second round), P2-7: `check` added the waits before it compared them with
+/// the caps, so `Duration::MAX` overflowed and panicked. Every extreme value is a refusal now.
+#[test]
+fn p17b_a_config_at_the_extremes_is_refused_without_a_panic() {
+    for (first_delay, interval) in [
+        (Duration::ZERO, Duration::MAX),
+        (Duration::MAX, Duration::MAX),
+        (Duration::MAX, Duration::ZERO),
+        (Duration::from_secs(3), Duration::MAX),
+    ] {
+        for readbacks in [0, 2, 6, 20, u8::MAX] {
+            for deadline in [Duration::ZERO, Duration::MAX] {
+                let cfg = ApplyConfig {
+                    readbacks,
+                    first_delay,
+                    interval,
+                    deadline,
+                    force: false,
+                };
+                let got = std::panic::catch_unwind(|| cfg.check());
+                assert!(matches!(got, Ok(Err(_))), "{cfg:?}: {got:?}");
+            }
+        }
+    }
+}

@@ -36,12 +36,70 @@ use crate::compare::{Tolerance, Unverifiable};
 use crate::journal::WriteKind;
 
 /// The read count and spacing saved in the journal before the send.
+///
+/// Recovery holds the phone's write lock for the whole window, so a window has caps: at most
+/// [`Self::MAX_READBACKS`] reads, at most [`Self::MAX_INTERVAL`] apart. A window also has a
+/// floor: at least [`Self::MIN_READBACKS`] reads over at least [`Self::MIN_WINDOW`]. A journal
+/// whose policy is outside these bounds is corrupt, and an [`ApplyConfig`](crate::ApplyConfig)
+/// outside them sends nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettlePolicy {
     /// The number of reads in a complete window.
     pub readbacks: NonZeroU8,
     /// The wait between reads of the window.
     pub interval: Duration,
+}
+
+impl SettlePolicy {
+    /// The longest wait between two reads of a window: 20 times the default of 3 s (P24).
+    /// SpringBoard settles a write in seconds, so a longer wait adds no evidence. It only keeps
+    /// the write lock longer.
+    pub const MAX_INTERVAL: Duration = Duration::from_secs(60);
+    /// The most reads of a window: more than three times the default of 6 (P24). With
+    /// [`Self::MAX_INTERVAL`], a recovery window waits 20 minutes at most, plus the device
+    /// deadlines.
+    pub const MAX_READBACKS: u8 = 20;
+    /// The fewest reads of a window. One read cannot tell a write SpringBoard shows late (P24)
+    /// from a write that did not land: `NotApplied` needs the state before on a later read too,
+    /// and `Verified` a read after the first.
+    pub const MIN_READBACKS: u8 = 2;
+    /// The shortest time a window spans: from the send to its last read live, and from the
+    /// start of the window to its last read in recovery. Two P24 intervals of 3 s: a write that
+    /// shows one P24 interval late still shows on a read of the window. P24 is the only timing
+    /// evidence tidy has (6 reads 3 s apart); no phone has measured it yet.
+    pub const MIN_WINDOW: Duration = Duration::from_secs(6);
+
+    /// The policy is within the caps and the floor: [`Self::MIN_READBACKS`] to
+    /// [`Self::MAX_READBACKS`] reads, at most [`Self::MAX_INTERVAL`] apart, and a recovery
+    /// window (a wait of `interval` before each read) of at least [`Self::MIN_WINDOW`].
+    pub fn within_bounds(&self) -> bool {
+        let n = self.readbacks.get();
+        (Self::MIN_READBACKS..=Self::MAX_READBACKS).contains(&n)
+            && self.interval <= Self::MAX_INTERVAL
+            && self.interval * u32::from(n) >= Self::MIN_WINDOW
+    }
+
+    /// The longest time one recovery holds the write lock: one window at the caps, with every
+    /// device call at [`ApplyConfig::MAX_DEADLINE`](crate::ApplyConfig::MAX_DEADLINE), so the
+    /// longest journal always fits. 20 reads 60 s apart, and 42 calls of 30 s: 41 minutes, a
+    /// bound for a phone that stalls on every call. With the defaults (6 reads 3 s apart, 15 s
+    /// per call) one window holds the lock for 18 s when the phone answers, and 228 s at most.
+    ///
+    /// This is a device-time budget: recovery adds up [`Self::hold`], the waits and device
+    /// deadlines of each journal, before it reads that journal. Time the host spends elsewhere
+    /// (store I/O, a slow disk, a busy machine) is not in that sum, so recovery also checks the
+    /// time that really passed (a monotonic clock) against this bound before each journal.
+    pub const MAX_HOLD: Duration = Duration::from_mins(41);
+
+    /// The longest time one recovery window of this policy holds the write lock when each
+    /// device call may take `deadline`: an identity check before and after, and for each read
+    /// the wait, the metrics and the icon state. Saturates instead of overflowing.
+    pub fn hold(&self, deadline: Duration) -> Duration {
+        let n = u32::from(self.readbacks.get());
+        self.interval
+            .saturating_mul(n)
+            .saturating_add(deadline.saturating_mul(2 * n + 2))
+    }
 }
 
 /// What [`judge`] knows of the write besides the reads.
