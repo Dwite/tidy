@@ -303,3 +303,52 @@ fn a_drag_runs_the_aim_once_per_cell_not_per_frame() {
     ui.drop_at([maps[0], maps[1] + 22.0]);
     assert_eq!(ui.change_texts().len(), 1, "the drop still lands");
 }
+
+#[test]
+fn an_arrow_key_during_a_drag_aims_at_the_page_it_turns_to() {
+    let mut ui = Ui::new();
+    let notes = ui.center_of("Notes 2");
+    let maps = ui.center_of("Maps Atlas");
+    let spot = [maps[0], maps[1] + 22.0];
+    ui.drag_to(notes, spot, 12, 0.0);
+    let on_first = ui
+        .rt
+        .state
+        .carry()
+        .and_then(|c| c.target.clone())
+        .expect("aimed at page 1");
+    ui.arrow(rune::Key::Right);
+    ui.arrow(rune::Key::Right);
+    assert_eq!(ui.rt.state.page(), 2);
+    let carry = ui.rt.state.carry().expect("still held");
+    assert_ne!(
+        carry.target.as_ref(),
+        Some(&on_first),
+        "the aim of page 1 does not survive the turn"
+    );
+    ui.drop_at(spot);
+    let held = ui.rt.state.draft().pages()[2].tiles().iter().any(|t| {
+        matches!(t, tidy_core::Tile::Icon(i)
+                if tidy_app::state::label_of(&ui.rt.state, i) == "Notes 2")
+    });
+    assert!(held, "the icon lands on the page the person turned to");
+}
+
+#[test]
+fn small_captions_use_the_secondary_label_colour_in_dark_mode() {
+    let mut ui = common::Ui::on(tidy_app::demo::DemoPhone::new(), true);
+    ui.edit(tidy_app::scenes::edited);
+    ui.settle();
+    let faint: Vec<String> = ui
+        .rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.text_style.as_ref().is_some_and(|s| s.size <= 11.0))
+        .filter(|e| e.text_color.is_some_and(|c| c.a < 0.6))
+        .map(|e| e.text.unwrap_or_default())
+        .collect();
+    assert!(
+        faint.is_empty(),
+        "11-pt text in a tertiary colour: {faint:?}"
+    );
+}

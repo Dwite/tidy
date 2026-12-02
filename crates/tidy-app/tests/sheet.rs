@@ -3,17 +3,10 @@
 
 mod common;
 
-use common::Ui;
+use common::{Ui, on_screen, reverse_first_page, swap_first_two, verdict};
 use tidy_app::demo::DemoPhone;
 use tidy_app::sheet::{Sheet, Verdict};
 use tidy_sim::Quirks;
-
-fn verdict(ui: &Ui) -> Option<Verdict> {
-    match ui.rt.state.sheet() {
-        Sheet::Done(f) => Some(f.verdict),
-        _ => None,
-    }
-}
 
 /// The centre of the first icon of page 1 in the draft.
 fn first_icon(ui: &Ui) -> [f32; 2] {
@@ -33,14 +26,7 @@ fn first_icon(ui: &Ui) -> [f32; 2] {
 fn needs_attention() -> Ui {
     let mut ui = Ui::new();
     ui.edit(tidy_app::scenes::edited);
-    ui.phone.interfere_after_send(|dev| {
-        if let Some(page) = dev.state_mut().pages.get_mut(0) {
-            page.slots.reverse();
-            for (i, slot) in page.slots.iter_mut().enumerate() {
-                slot.cell = u8::try_from(i).unwrap_or(0);
-            }
-        }
-    });
+    ui.phone.interfere_after_send(reverse_first_page);
     ui.click("review");
     ui.click("apply");
     ui.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
@@ -63,14 +49,35 @@ fn restore_from_the_toolbar(mut ui: Ui) {
 }
 
 #[test]
-fn keeping_what_is_on_the_phone_keeps_the_restore_offer() {
+fn keeping_what_is_on_the_phone_closes_the_offer_and_opens_the_gate() {
     let mut ui = needs_attention();
+    assert!(
+        !ui.rt.state.can_review(),
+        "no new write while the offer waits"
+    );
     ui.click("keep-current");
     assert!(!ui.has("sheet"));
     ui.frames(120);
     assert_eq!(ui.phone.sends(), 1, "no automatic rollback");
-    assert!(ui.has("restore-offer"), "a toolbar entry reaches it");
-    restore_from_the_toolbar(ui);
+    assert!(!ui.has("restore-offer"), "the offer is closed");
+    assert!(ui.rt.state.can_review(), "the person decided");
+
+    // The journal holds the decision: a check brings no offer back.
+    ui.rt.update(|s, _| s.check_phone());
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert!(!ui.has("restore"));
+    ui.click("done");
+    assert!(!ui.has("restore-offer"));
+
+    let icon = first_icon(&ui);
+    let dot = ui.center("dot-2");
+    ui.drag_to(icon, dot, 30, 0.0);
+    ui.drop_at(dot);
+    ui.click("review");
+    ui.click("apply");
+    ui.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::Verified));
+    assert_eq!(ui.phone.sends(), 2);
 }
 
 #[test]
@@ -84,23 +91,123 @@ fn escape_on_the_outcome_keeps_the_restore_offer() {
 }
 
 #[test]
-fn a_later_verified_write_retires_the_offer() {
+fn an_open_offer_comes_back_from_the_journal_after_a_check() {
     let mut ui = needs_attention();
-    ui.click("keep-current");
-    assert!(ui.has("restore-offer"));
-    let icon = first_icon(&ui);
-    let dot = ui.center("dot-2");
-    ui.drag_to(icon, dot, 30, 0.0);
-    ui.drop_at(dot);
+    ui.escape();
+    ui.rt.update(|s, _| s.check_phone());
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::NeedsAttention));
+    assert!(ui.has("restore"), "the journal still holds the offer");
+    assert!(
+        ui.has("difference-0"),
+        "the sheet lists the differences again"
+    );
+    assert_eq!(ui.phone.sends(), 1);
+}
+
+/// (f) The sheet showed the phone in another state than the offer's: Restore refuses, even when
+/// the phone has meanwhile gone back to the offer's state unseen.
+#[test]
+fn restore_sends_only_over_the_layout_the_sheet_showed() {
+    let mut ui = needs_attention();
+    ui.escape();
+    let mut seen = None;
+    ui.phone.edit(|dev| {
+        seen = Some(dev.state().clone());
+        swap_first_two(dev);
+    });
+    ui.rt.update(|s, _| s.check_phone());
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::NeedsAttention));
+    assert!(
+        !ui.has("restore"),
+        "no Restore from a sheet that shows another state"
+    );
+    assert!(
+        ui.has("keep-current"),
+        "the person can still close the offer"
+    );
+
+    // The phone goes back to the offer's state; the editor has not read it.
+    let seen = seen.expect("the state the offer showed");
+    ui.phone.edit(|dev| *dev.state_mut() = seen);
+    ui.rt.update(|s, _| s.restore());
+    ui.frames(60);
+    assert_eq!(
+        ui.phone.sends(),
+        1,
+        "a Restore never sends over a state the sheet did not show"
+    );
+    assert!(!matches!(ui.rt.state.sheet(), Sheet::Working(_)));
+
+    // A read that shows the offer's state again binds the sheet to it.
+    ui.click("check-phone");
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert!(ui.has("restore"));
+    ui.click("restore");
+    ui.wait("the restore ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::Restored));
+    assert_eq!(ui.phone.sends(), 2);
+}
+
+/// A Restore the engine refuses because the phone moved on sends nothing and shows the offer
+/// again, from the read made after the refusal.
+#[test]
+fn a_restore_the_phone_moved_away_from_shows_the_offer_again() {
+    let mut ui = needs_attention();
+    ui.phone.edit(swap_first_two);
+    ui.click("restore");
+    ui.wait("the restore ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(ui.phone.sends(), 1, "the engine refused: nothing was sent");
+    assert_eq!(verdict(&ui), Some(Verdict::NeedsAttention));
+    assert!(!ui.has("restore"), "the sheet shows the phone as it is now");
+    assert!(ui.has("keep-current"));
+}
+
+/// A window whose first read matches and whose second does not: the write needs a person, and
+/// no new write starts until they decide.
+#[test]
+fn a_mixed_readback_closes_the_apply_gate() {
+    let mut ui = Ui::new();
+    ui.edit(tidy_app::scenes::edited);
+    ui.phone.interfere_after_send_reads(1, reverse_first_page);
     ui.click("review");
     ui.click("apply");
     ui.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
-    assert_eq!(verdict(&ui), Some(Verdict::Verified));
-    ui.click("done");
+    assert_eq!(verdict(&ui), Some(Verdict::NeedsAttention));
+    assert!(!ui.rt.state.can_review());
+    ui.escape();
+    ui.edit(tidy_app::state::Tidy::review);
     assert!(
-        !ui.has("restore-offer"),
-        "the phone moved on from the state the offer was made against"
+        matches!(ui.rt.state.sheet(), Sheet::Closed),
+        "no review while the write needs a decision"
     );
+    let review = ui.element("review").expect("the review button");
+    assert!(!review.focusable, "the toolbar keeps Review off");
+    assert_eq!(ui.phone.sends(), 1);
+}
+
+/// A window with a mismatch and a failed read: the journal stays open, so there is no offer yet.
+/// The gate closes on Check Phone, and the check makes the offer.
+#[test]
+fn a_changed_write_whose_journal_stays_open_asks_for_a_check() {
+    let mut ui = Ui::new();
+    ui.edit(tidy_app::scenes::edited);
+    ui.phone.interfere_after_send(reverse_first_page);
+    ui.phone.fail_read_after_send(2);
+    ui.click("review");
+    ui.click("apply");
+    ui.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::NeedsAttention));
+    assert!(ui.rt.state.needs_check(), "the gate is closed");
+    assert!(!ui.has("restore"), "no offer from a pending journal");
+    assert!(ui.has("check-phone"));
+    ui.click("check-phone");
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::NeedsAttention));
+    assert!(ui.has("restore"), "the closed journal holds the offer");
+    assert!(!ui.rt.state.can_review());
+    assert_eq!(ui.phone.sends(), 1);
 }
 
 #[test]
@@ -283,6 +390,92 @@ fn after_an_unconfirmed_write_the_next_write_waits_for_a_check() {
     assert_eq!(ui.phone.sends(), 2);
 }
 
+/// (c) Recovery's reads say the write landed, then the check's own read shows the phone
+/// changed: the sheet never shows Verified from the older reads.
+#[test]
+fn check_phone_judges_by_its_latest_read() {
+    let mut ui = unconfirmed(exact_phone());
+    ui.phone.speak_again();
+    // Recovery reads the window (two reads), then the check reads once more.
+    ui.phone.interfere_after_reads(2, swap_first_two);
+    ui.click("check-phone");
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_ne!(
+        verdict(&ui),
+        Some(Verdict::Verified),
+        "a later, different read wins over the window's"
+    );
+    assert_eq!(verdict(&ui), Some(Verdict::MovedOn));
+    assert!(!ui.rt.state.needs_check(), "the write is closed");
+    assert_eq!(ui.phone.sends(), 1, "a check never writes");
+}
+
+#[test]
+fn a_long_list_of_refusals_scrolls_and_keeps_cancel_on_screen() {
+    let mut ui = Ui::on(common::phone_missing_apps(), false);
+    ui.edit(tidy_app::scenes::edited);
+    ui.click("review");
+    ui.settle();
+    let Sheet::Review(r) = ui.rt.state.sheet() else {
+        panic!("the review is open");
+    };
+    let problems = r.problems.len();
+    assert!(problems > 12, "a long list: {problems}");
+    assert!(ui.has(&format!("problem-{}", problems - 1)));
+    assert!(on_screen(&ui, "cancel"), "Cancel stays in the window");
+    assert!(on_screen(&ui, "apply"), "Apply stays in the window");
+    let body = ui.element("review-body").expect("the scrolling part").rect;
+    let cancel = ui.element("cancel").expect("cancel").rect;
+    assert!(
+        body[1] + body[3] <= cancel[1],
+        "the list ends above the buttons"
+    );
+    ui.click("cancel");
+    assert!(!ui.has("sheet"), "Cancel works");
+    assert_eq!(ui.phone.sends(), 0);
+}
+
+#[test]
+fn the_overflow_row_shows_the_rest_of_a_long_list() {
+    let mut ui = Ui::new();
+    ui.edit(|s| common::move_many(s, 10));
+    ui.phone.interfere_after_send(reverse_first_page);
+    ui.click("review");
+    ui.click("apply");
+    ui.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    ui.settle();
+    let Sheet::Done(f) = ui.rt.state.sheet() else {
+        unreachable!()
+    };
+    let (key, n) = if f.differences.len() > 6 {
+        ("difference", f.differences.len())
+    } else {
+        ("lost", f.lost.len())
+    };
+    assert!(n > 6, "a list past six lines");
+    assert!(ui.has(&format!("{key}-5")));
+    assert!(
+        !ui.has(&format!("{key}-6")),
+        "past six lines the rest waits"
+    );
+    let more = ui
+        .element(&format!("{key}-more"))
+        .expect("the overflow row");
+    assert_eq!(more.role, "button");
+    assert_eq!(
+        more.label.as_deref(),
+        Some(format!("Show {} More", n - 6).as_str())
+    );
+    ui.click(&format!("{key}-more"));
+    ui.settle();
+    assert!(ui.has(&format!("{key}-{}", n - 1)), "every line shows");
+    assert!(!ui.has(&format!("{key}-more")));
+    assert!(
+        on_screen(&ui, "keep-current"),
+        "the buttons stay in the window"
+    );
+}
+
 #[test]
 fn a_check_that_finds_neither_layout_offers_restore_and_writes_nothing() {
     // The iOS 27.2 profile adjusts a write on its own. Live, tidy tolerates that; a check after
@@ -296,4 +489,30 @@ fn a_check_that_finds_neither_layout_offers_restore_and_writes_nothing() {
     assert!(!ui.rt.state.needs_check(), "the write is closed");
     ui.frames(60);
     assert_eq!(ui.phone.sends(), 1, "a check never writes");
+}
+
+#[test]
+fn restore_is_never_the_most_prominent_control() {
+    let mut ui = needs_attention();
+    let fill = |ui: &Ui, key: &str| ui.element(key).expect(key).fill;
+    assert_eq!(
+        fill(&ui, "restore"),
+        fill(&ui, "keep-current"),
+        "Restore and Keep share the plain look: neither is the default"
+    );
+    ui.escape();
+    assert!(
+        fill(&ui, "restore-offer").a < 0.01,
+        "the toolbar's way back to the offer is borderless"
+    );
+    ui.click("restore-offer");
+    ui.click("keep-current");
+    ui.frames(60);
+    ui.edit(tidy_app::scenes::edited);
+    ui.click("review");
+    assert_ne!(
+        fill(&ui, "apply"),
+        fill(&ui, "cancel"),
+        "Apply stays the primary button"
+    );
 }

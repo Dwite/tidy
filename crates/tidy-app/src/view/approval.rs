@@ -16,6 +16,21 @@ use crate::state::Tidy;
 const WIDTH: f32 = 480.0;
 /// Side padding of every part of the sheet.
 const PAD: f32 = 20.0;
+/// Room left under the sheet: it never reaches the window's bottom edge.
+const BOTTOM: f32 = 24.0;
+
+/// The part of a sheet between its header and its buttons. It scrolls when the sheet would
+/// pass the window's bottom, so the header and the buttons always show.
+fn middle(key: &str) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .min_h(0.0)
+        .shrink()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+}
 
 fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> El {
     row()
@@ -62,23 +77,11 @@ fn footer(t: &Theme, buttons: Vec<El>) -> El {
 }
 
 fn change_list(t: &Theme, tidy: &Tidy) -> El {
-    let mut list = col().w_full();
+    let mut list = col().key("sheet-changes").w_full().py(4.0);
     for (i, line) in tidy.lines().iter().enumerate() {
         list = list.child(super::inspector::change_row(t, tidy, i, line));
     }
-    el().key("sheet-changes")
-        .w_full()
-        .max_h(272.0)
-        .h(f32::from(u16::try_from(tidy.lines().len().min(6)).unwrap_or(6)) * 52.0 + 8.0)
-        .child(
-            col()
-                .w_full()
-                .h_full()
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(list),
-        )
+    list
 }
 
 /// What the check of the draft found, above Apply: problems that keep Apply off, then warnings.
@@ -143,8 +146,11 @@ fn review(t: &Theme, tidy: &Tidy, r: &Review) -> El {
             "tidy backs up the Home Screen, sends the new layout, then reads the phone back to check it. If the phone shows something unexpected, tidy stops and asks. It never undoes anything by itself.",
         ))
         .child(rule(t, false))
-        .child(change_list(t, tidy))
-        .children(findings(t, r))
+        .child(
+            middle("review-body")
+                .child(change_list(t, tidy))
+                .children(findings(t, r)),
+        )
         .child(footer(
             t,
             vec![
@@ -306,15 +312,20 @@ fn working(t: &Theme, tidy: &Tidy, w: Work) -> El {
 const LIST_MAX: usize = 6;
 
 /// A titled list of lines, each keyed `{key}-{i}` and labelled with its text. Past
-/// [`LIST_MAX`] lines it counts the rest.
-fn line_list(t: &Theme, key: &str, title: &str, lines: &[String]) -> El {
+/// [`LIST_MAX`] lines a button (`{key}-more`) counts the rest and shows them.
+fn line_list(t: &Theme, tidy: &Tidy, key: &'static str, title: &str, lines: &[String]) -> El {
+    let shown = if tidy.expanded(key) {
+        lines.len()
+    } else {
+        LIST_MAX
+    };
     let mut list = col().w_full().gap(4.0).child(
         text(title.to_owned())
             .font(ty::BODY_EMPHASIS)
             .color(t.text)
             .wrap(),
     );
-    for (i, line) in lines.iter().enumerate().take(LIST_MAX) {
+    for (i, line) in lines.iter().enumerate().take(shown) {
         list = list.child(
             row()
                 .key(format!("{key}-{i}"))
@@ -338,15 +349,24 @@ fn line_list(t: &Theme, key: &str, title: &str, lines: &[String]) -> El {
                 ),
         );
     }
-    if lines.len() > LIST_MAX {
-        let more = lines.len() - LIST_MAX;
+    if lines.len() > shown {
+        let more = lines.len() - shown;
+        let label = format!("Show {more} More");
         list = list.child(
-            text(format!(
-                "{more} more change{} in the same places.",
-                if more == 1 { "" } else { "s" }
-            ))
-            .font(ty::CAPTION)
-            .color(t.text_tertiary),
+            row()
+                .key(format!("{key}-more"))
+                .role("button")
+                .label(label.clone())
+                .h(22.0)
+                .px(6.0)
+                .ml(6.0)
+                .radius(5.0)
+                .items_center()
+                .focusable(true)
+                .hover_fill(t.hover)
+                .press_fill(t.pressed)
+                .on_press(move |app: &mut Tidy| app.expand(key))
+                .child(text(label).font(ty::CALLOUT).color(t.accent_text)),
         );
     }
     list
@@ -357,7 +377,9 @@ fn verdict_style(t: &Theme, v: Verdict) -> (&'static [&'static str], Color) {
         Verdict::Verified | Verdict::Restored | Verdict::AlreadyApplied => {
             (glyphs::CHECK, t.success)
         }
-        Verdict::NotApplied | Verdict::Unconfirmed | Verdict::Stopped => (glyphs::INFO, t.warning),
+        Verdict::NotApplied | Verdict::Unconfirmed | Verdict::Stopped | Verdict::MovedOn => {
+            (glyphs::INFO, t.warning)
+        }
         Verdict::NeedsAttention => (glyphs::ALERT, t.danger),
     }
 }
@@ -365,7 +387,7 @@ fn verdict_style(t: &Theme, v: Verdict) -> (&'static [&'static str], Color) {
 fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     let (icon, tint) = verdict_style(t, f.verdict);
     let mut body = col().key("outcome").w_full().px(PAD).py(12.0).gap(8.0);
-    if f.verdict == Verdict::NeedsAttention {
+    if f.verdict == Verdict::NeedsAttention && f.shows.is_some() {
         body = body.child(if f.differences.is_empty() {
             text("The phone differs from both layouts.")
                 .font(ty::BODY_EMPHASIS)
@@ -373,6 +395,7 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
         } else {
             line_list(
                 t,
+                tidy,
                 "difference",
                 "To match your layout, the phone would still need:",
                 &f.differences,
@@ -382,6 +405,7 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     if !f.lost.is_empty() {
         body = body.child(line_list(
             t,
+            tidy,
             "lost",
             "Edits tidy took out of your draft, because the phone changed the same place:",
             &f.lost,
@@ -421,16 +445,24 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
                 ),
         );
     }
-    col()
+    let empty = !(f.verdict == Verdict::NeedsAttention && f.shows.is_some())
+        && f.lost.is_empty()
+        && f.backup.is_none()
+        && f.notes.is_empty();
+    let mut sheet = col()
         .w_full()
-        .child(header(t, icon, tint, &f.title, &f.detail))
-        .child(rule(t, false))
-        .child(body)
-        .child(footer(t, outcome_buttons(t, tidy, f)))
+        .child(header(t, icon, tint, &f.title, &f.detail));
+    if !empty {
+        sheet = sheet
+            .child(rule(t, false))
+            .child(middle("outcome-body").child(body));
+    }
+    sheet.child(footer(t, outcome_buttons(t, tidy, f)))
 }
 
-/// Check Phone after an unconfirmed write, Keep or Restore after one that needs attention, else
-/// Done.
+/// Check Phone after an unconfirmed write; Keep or Restore after one that needs attention, both
+/// in the plain look (neither is the safe default); Keep or Check Phone when the phone moved on
+/// from the state the offer showed; else Done.
 fn outcome_buttons(t: &Theme, tidy: &Tidy, f: &Finish) -> Vec<El> {
     let mut buttons = Vec::new();
     if f.verdict == Verdict::Unconfirmed || tidy.needs_check() {
@@ -460,16 +492,27 @@ fn outcome_buttons(t: &Theme, tidy: &Tidy, f: &Finish) -> Vec<El> {
             "Keep What’s on the Phone",
             Look::Plain,
             true,
-            |app: &mut Tidy, _| app.close_sheet(),
+            |app: &mut Tidy, _| app.keep(),
         ));
-        buttons.push(button(
-            t,
-            "restore",
-            "Restore Backup",
-            Look::Primary,
-            true,
-            |app: &mut Tidy, _| app.restore(),
-        ));
+        buttons.push(if f.shows.is_some() {
+            button(
+                t,
+                "restore",
+                "Restore Backup",
+                Look::Plain,
+                true,
+                |app: &mut Tidy, _| app.restore(),
+            )
+        } else {
+            button(
+                t,
+                "check-phone",
+                "Check Phone",
+                Look::Plain,
+                true,
+                |app: &mut Tidy, _| app.check_phone(),
+            )
+        });
     } else {
         buttons.push(
             button(
@@ -499,6 +542,8 @@ pub fn approval(t: &Theme, tidy: &Tidy) -> Option<El> {
     };
     let body = content
         .key(key)
+        .min_h(0.0)
+        .shrink()
         .transition(Transition::opacity())
         .transition_motion(
             Curve::tween(0.14, Easing::EASE_OUT),
@@ -515,6 +560,8 @@ pub fn approval(t: &Theme, tidy: &Tidy) -> Option<El> {
         .role("dialog")
         .label("Apply changes")
         .w(WIDTH)
+        .min_h(0.0)
+        .shrink()
         .corners([0.0, 0.0, 12.0, 12.0])
         .continuous_corners()
         .fill(t.card)
@@ -528,6 +575,7 @@ pub fn approval(t: &Theme, tidy: &Tidy) -> Option<El> {
             .fill(t.scrim)
             .items_center()
             .pt(super::toolbar::HEIGHT + 1.0)
+            .pb(BOTTOM)
             .modal(false, |app: &mut Tidy| app.close_sheet())
             .child(card),
     )

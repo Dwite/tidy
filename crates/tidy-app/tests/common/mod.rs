@@ -6,21 +6,9 @@ use std::time::{Duration, Instant};
 
 use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
 use tidy_app::demo::DemoPhone;
-use tidy_app::engine::Backend;
+use tidy_app::engine::{Backend, Pace, demo_config};
 use tidy_app::state::Tidy;
 use tidy_app::view::{WINDOW, spec};
-use tidy_core::ApplyConfig;
-
-/// Readbacks a test apply makes, with no real waiting.
-pub fn fast() -> ApplyConfig {
-    ApplyConfig {
-        readbacks: 2,
-        first_delay: Duration::from_millis(1),
-        interval: Duration::from_millis(1),
-        deadline: Duration::from_secs(5),
-        force: false,
-    }
-}
 
 pub struct Ui {
     pub rt: Runtime<Tidy>,
@@ -37,12 +25,18 @@ impl Ui {
     }
 
     pub fn scaled(phone: DemoPhone, dark: bool, scale: f32) -> Self {
+        Self::paced(phone, dark, scale, Pace::Instant)
+    }
+
+    /// The Demo app with the Demo's settle window (two reads over 6 s) on an engine clock at
+    /// `pace`: `Instant` runs the window with no real waits, in the same order.
+    pub fn paced(phone: DemoPhone, dark: bool, scale: f32, pace: Pace) -> Self {
         // Bundled fonts only, so text measures the same on every host. A run that wants the
         // system font for its pictures sets TIDY_SYSTEM_FONTS.
         rune::text::set_system_fonts(std::env::var_os("TIDY_SYSTEM_FONTS").is_some());
         let phone = Arc::new(phone);
         let mut rt = rune::App::new(spec()).headless_runtime(WINDOW, Env::new(dark, scale));
-        rt.state = Tidy::on(Backend::Demo(phone.clone()), &fast());
+        rt.state = Tidy::on(Backend::Demo(phone.clone()), &demo_config(), pace);
         rt.frame(0.0);
         Self { rt, phone }
     }
@@ -124,6 +118,15 @@ impl Ui {
         self.settle();
     }
 
+    /// An arrow key, Left or Right, with no modifier.
+    pub fn arrow(&mut self, key: Key) {
+        self.rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        self.rt.frame(1.0 / 120.0);
+    }
+
     pub fn key(&mut self, c: char, shift: bool) {
         self.rt.key(KeyEvent {
             key: Key::Command(c),
@@ -145,11 +148,11 @@ impl Ui {
         self.frames(3);
     }
 
-    /// Frames, with real time passing, until `done` or twenty seconds.
+    /// Frames, with real time passing, until `done` or thirty seconds.
     pub fn wait(&mut self, what: &str, done: impl Fn(&Tidy) -> bool) {
         let t0 = Instant::now();
         while !done(&self.rt.state) {
-            assert!(t0.elapsed() < Duration::from_secs(20), "timed out: {what}");
+            assert!(t0.elapsed() < Duration::from_secs(30), "timed out: {what}");
             self.rt.frame(1.0 / 60.0);
             std::thread::sleep(Duration::from_millis(4));
         }
@@ -172,4 +175,73 @@ impl Ui {
         }
         out
     }
+}
+
+/// The verdict of the ended sheet, if it shows one.
+pub fn verdict(ui: &Ui) -> Option<tidy_app::sheet::Verdict> {
+    match ui.rt.state.sheet() {
+        tidy_app::sheet::Sheet::Done(f) => Some(f.verdict),
+        _ => None,
+    }
+}
+
+/// Page 1 of the phone in reverse order, packed from the first cell: a state nobody wrote.
+pub fn reverse_first_page(dev: &mut tidy_sim::SimDevice) {
+    if let Some(page) = dev.state_mut().pages.get_mut(0) {
+        page.slots.reverse();
+        for (i, slot) in page.slots.iter_mut().enumerate() {
+            slot.cell = u8::try_from(i).unwrap_or(0);
+        }
+    }
+}
+
+/// The first two icons of page 1 swap places: a person moved them on the phone.
+pub fn swap_first_two(dev: &mut tidy_sim::SimDevice) {
+    if let Some(page) = dev.state_mut().pages.get_mut(0) {
+        page.slots.swap(0, 1);
+        let (a, b) = (page.slots[0].cell, page.slots[1].cell);
+        page.slots[0].cell = b;
+        page.slots[1].cell = a;
+    }
+}
+
+/// Move the first `n` icons of page 1 to the front of page 3, one edit each.
+pub fn move_many(tidy: &mut Tidy, n: usize) {
+    for _ in 0..n {
+        let Some(item) = tidy.draft().pages()[0]
+            .tiles()
+            .iter()
+            .find_map(|t| match t {
+                tidy_core::Tile::Icon(i) => Some(i.id().clone()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let target = tidy.draft().pages()[2].key();
+        tidy.edit(|s| {
+            let _ = s.move_item(
+                &item,
+                tidy_core::Place {
+                    container: tidy_core::Container::Page(target),
+                    index: 0,
+                },
+            );
+        });
+    }
+}
+
+/// A Demo phone where only the dock's first app is installed: every other app on the Home
+/// Screen is one the phone would drop, so a review lists a long run of refusals.
+pub fn phone_missing_apps() -> DemoPhone {
+    let mut state = tidy_app::demo::seed();
+    let keep = state.apps.keys().next().cloned();
+    state.apps.retain(|k, _| Some(k) == keep.as_ref());
+    DemoPhone::with_state(state, tidy_sim::Quirks::ios27_2())
+}
+
+/// Whether the element `key` lies inside the window, top to bottom.
+pub fn on_screen(ui: &Ui, key: &str) -> bool {
+    ui.element(key)
+        .is_some_and(|e| e.rect[1] >= 0.0 && e.rect[1] + e.rect[3] <= WINDOW.1)
 }

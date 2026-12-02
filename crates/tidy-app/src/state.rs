@@ -10,21 +10,21 @@ use tidy_core::{
     DockTile, Folder, FolderKey, Inventory, ItemId, Layout, PageKey, Session, Source, Tile,
     WireFlags, WriteContext, validate,
 };
-use tidy_engine::RestoreOffer;
+use tidy_engine::{ApplyId, Approval, RestoreOffer};
 
 use crate::aim::{self, Aim, Frame, Refusal, Scene, Spot, Target};
 use crate::art::IconCache;
 use crate::changes::{self, ChangeLine};
 use crate::demo::{DEMO_NAME, DemoPhone};
 use crate::engine::{
-    AppNames, Applied, ApplyJob, Backend, Checked, EngineHandle, Event, LoadError, Refreshed,
-    RestoreJob, Restored, Stage, demo_config, load_blocking,
+    AppNames, Applied, ApplyJob, Backend, Checked, EngineHandle, Event, KeepError, LoadError, Pace,
+    Reconciled, Refreshed, RestoreJob, Restored, Stage, demo_config, load_blocking,
 };
 use crate::geo::{self, Rect};
 use crate::labels::{each_item, icon_label, item_key};
 use crate::sheet::{
-    Finish, Job, Review, Sheet, Verdict, Work, finish_checked, finish_from, needs_check,
-    warning_text,
+    Finish, Job, Review, Sheet, Verdict, Work, finish_checked, finish_for, finish_from,
+    finish_moved_offer, needs_check, warning_text,
 };
 
 /// Pointer travel before a press becomes a lift.
@@ -75,12 +75,20 @@ pub struct Notice {
     due: f64,
 }
 
-/// A Restore the person may still approve, with the outcome it was offered with. The editor keeps
-/// it until a read shows the phone holds something else than the state the person saw.
+/// A Restore offer the journals hold open: the person decides, Restore or Keep. The journals
+/// are its only source (an apply's report, a Restore's report, a recovery), so the editor never
+/// holds an offer they closed.
 struct Attention {
     offer: RestoreOffer,
+    /// The words of the outcome that made the offer.
     finish: Finish,
+    /// The draft the person approved for the write that made the offer, when this run sent it:
+    /// the sheet lists what the phone still lacks of it.
+    approved: Option<Layout>,
 }
+
+/// How many approved drafts the editor keeps, for the differences of a later offer.
+const SENT_KEPT: usize = 8;
 
 /// The editor.
 pub struct Tidy {
@@ -109,8 +117,14 @@ pub struct Tidy {
     unchecked: bool,
     /// The base and the draft of the write in flight, for the sheet's differences.
     applying: Option<(Layout, Layout)>,
+    /// The drafts of writes this run sent, by journal name, newest last.
+    sent: Vec<(ApplyId, Layout)>,
+    /// The words and the draft of the offer a Restore in flight spends, in case it does not land.
+    restoring: Option<(Finish, Option<Layout>)>,
     /// The outcome of a Restore, waiting for the phone to be read again.
     restored: Option<Finish>,
+    /// Lists of the sheet the person expanded past their first lines.
+    expanded: Vec<&'static str>,
     notice: Option<Notice>,
     load_error: Option<LoadError>,
     clock: f64,
@@ -130,14 +144,20 @@ impl Tidy {
     /// The app on the Demo phone, with the apply paced for a person to watch.
     #[must_use]
     pub fn demo() -> Self {
-        Self::on(Backend::Demo(Arc::new(DemoPhone::new())), &demo_config())
+        Self::on(
+            Backend::Demo(Arc::new(DemoPhone::new())),
+            &demo_config(),
+            Pace::Real,
+        )
     }
 
-    /// The app on `backend`. The phone is read before the first frame: for Demo it is in memory.
+    /// The app on `backend`, its engine clock at `pace`. The phone is read before the first
+    /// frame: for Demo it is in memory. The engine then recovers ([`Event::Recovered`]): the
+    /// Restore offers the journals hold come back before any write.
     #[must_use]
-    pub fn on(backend: Backend, config: &tidy_core::ApplyConfig) -> Self {
+    pub fn on(backend: Backend, config: &tidy_core::ApplyConfig, pace: Pace) -> Self {
         let loaded = load_blocking(&backend);
-        let engine = EngineHandle::spawn(backend.clone(), *config);
+        let engine = EngineHandle::spawn(backend.clone(), *config, pace);
         let mut tidy = Self {
             backend,
             engine,
@@ -158,7 +178,10 @@ impl Tidy {
             attention: None,
             unchecked: false,
             applying: None,
+            sent: Vec::new(),
+            restoring: None,
             restored: None,
+            expanded: Vec::new(),
             notice: None,
             load_error: None,
             clock: 0.0,
@@ -263,6 +286,20 @@ impl Tidy {
     fn show(&mut self, sheet: Sheet) {
         self.sheet_fresh = matches!(self.sheet, Sheet::Closed);
         self.sheet = sheet;
+        self.expanded.clear();
+    }
+
+    /// Whether the person opened the whole of the sheet's list `key`.
+    #[must_use]
+    pub fn expanded(&self, key: &str) -> bool {
+        self.expanded.contains(&key)
+    }
+
+    /// Show every line of the sheet's list `key`.
+    pub fn expand(&mut self, key: &'static str) {
+        if !self.expanded.contains(&key) {
+            self.expanded.push(key);
+        }
     }
 
     #[must_use]
@@ -280,10 +317,17 @@ impl Tidy {
         self.unchecked
     }
 
-    /// Whether a Restore offer waits for the person.
+    /// Whether a Restore offer waits for the person to decide, Restore or Keep. No review of a
+    /// new write until they do.
     #[must_use]
     pub fn can_restore(&self) -> bool {
         self.attention.is_some()
+    }
+
+    /// Whether a new write may be reviewed: no write is open and no offer waits for a decision.
+    #[must_use]
+    pub fn can_review(&self) -> bool {
+        !self.unchecked && self.attention.is_none()
     }
 
     #[must_use]
@@ -407,12 +451,31 @@ impl Tidy {
         self.sync();
     }
 
+    /// Show `page`. A drag in flight loses its aim, which was on the page before: a drop
+    /// before the next aim lands nowhere. [`Tidy::turn_page`] aims again at once.
     pub fn set_page(&mut self, page: usize) {
         let last = self.page_count().saturating_sub(1);
         let page = page.min(last);
         if page != self.page {
             self.page = page;
             self.open_folder = None;
+            if let Some(c) = self.carry.as_mut() {
+                c.aimed = None;
+                c.target = None;
+                c.preview = None;
+                c.refusal = None;
+            }
+        }
+    }
+
+    /// Show `page` from the keyboard. A held icon aims again at the new page, under the same
+    /// pointer.
+    pub fn turn_page(&mut self, page: usize, tx: &mut Tx) {
+        let before = self.page;
+        self.set_page(page);
+        if self.page != before && self.carry.as_ref().is_some_and(|c| c.lifted) {
+            self.retarget(tx, true);
+            tx.animated();
         }
     }
 
@@ -592,7 +655,7 @@ impl Tidy {
     /// Open the sheet on the change list, with what a check of the draft finds.
     pub fn review(&mut self) {
         if self.carry.is_some()
-            || self.unchecked
+            || !self.can_review()
             || self.lines.is_empty()
             || !matches!(self.sheet, Sheet::Closed)
         {
@@ -651,10 +714,38 @@ impl Tidy {
         if self.carry.is_some() || !matches!(self.sheet, Sheet::Closed) {
             return;
         }
-        if let Some(a) = &self.attention {
-            let finish = a.finish.clone();
-            self.show(Sheet::Done(finish));
+        if let Some(f) = self.offer_sheet() {
+            self.show(Sheet::Done(f));
         }
+    }
+
+    /// The sheet of the open offer, from the editor's latest read of the phone. Its differences
+    /// and its Restore are bound to that read, and only when it is the offer's `seen`: tidy
+    /// never takes another read as the state the offer showed.
+    fn offer_sheet(&self) -> Option<Finish> {
+        let a = self.attention.as_ref()?;
+        let session = self.session.as_ref()?;
+        let read = session.base_reply().content_digest();
+        let mut f = if a.finish.verdict == Verdict::NeedsAttention {
+            a.finish.clone()
+        } else {
+            finish_for(&tidy_core::Outcome::Failed(
+                tidy_core::FailKind::RecoveryRequired(tidy_core::Recovery::Changed),
+            ))
+        };
+        if read != a.offer.seen() {
+            let mut moved = finish_moved_offer();
+            moved.backup = f.backup;
+            return Some(moved);
+        }
+        f.differences = a.approved.as_ref().map_or_else(Vec::new, |approved| {
+            changes::lines(session.base(), approved, &self.names)
+                .into_iter()
+                .map(|l| l.text)
+                .collect()
+        });
+        f.shows = Some(read);
+        Some(f)
     }
 
     /// The Apply button: send the draft the person approved, through the engine.
@@ -665,8 +756,8 @@ impl Tidy {
         let Some(session) = self.session.take() else {
             return;
         };
-        let approved = session.layout().clone();
-        self.applying = Some((session.base().clone(), approved.clone()));
+        let approved = Approval::of(self.backend.udid(), &session);
+        self.applying = Some((session.base().clone(), session.layout().clone()));
         self.engine.apply(ApplyJob { session, approved });
         self.show(Sheet::Working(Work {
             job: Job::Apply,
@@ -691,19 +782,50 @@ impl Tidy {
     }
 
     /// The Restore button. It only runs from the ended sheet that shows the offer, so tidy never
-    /// restores by itself.
+    /// restores by itself, and only over the phone state that sheet shows: the offer's `seen`,
+    /// which is still the editor's latest read. Otherwise it sends nothing and shows the offer
+    /// again from the latest read. The engine checks the phone against `seen` once more.
     pub fn restore(&mut self) {
-        if !matches!(&self.sheet, Sheet::Done(f) if f.verdict == Verdict::NeedsAttention) {
+        let Sheet::Done(f) = &self.sheet else { return };
+        if f.verdict != Verdict::NeedsAttention {
             return;
         }
-        let Some(Attention { offer, .. }) = self.attention.take() else {
+        let (Some(a), Some(session)) = (&self.attention, &self.session) else {
             return;
         };
+        let seen = a.offer.seen();
+        if f.shows != Some(seen) || session.base_reply().content_digest() != seen {
+            if let Some(again) = self.offer_sheet() {
+                self.show(Sheet::Done(again));
+            }
+            return;
+        }
+        let Some(Attention {
+            offer,
+            finish,
+            approved,
+        }) = self.attention.take()
+        else {
+            return;
+        };
+        self.restoring = Some((finish, approved));
         self.engine.restore(RestoreJob { offer });
         self.show(Sheet::Working(Work {
             job: Job::Restore,
             stage: Stage::Checking,
         }));
+    }
+
+    /// Keep What's on the Phone: the offer closes in its journal, and writes may go on.
+    pub fn keep(&mut self) {
+        if !matches!(&self.sheet, Sheet::Done(f) if f.verdict == Verdict::NeedsAttention) {
+            return;
+        }
+        let Some(a) = self.attention.take() else {
+            return;
+        };
+        self.engine.keep(a.offer);
+        self.sheet = Sheet::Closed;
     }
 
     // ---- poll ------------------------------------------------------------------------------
@@ -770,27 +892,7 @@ impl Tidy {
                 true
             }
             Event::Applied(done) => {
-                let Applied {
-                    session,
-                    mut report,
-                    backup_at,
-                } = *done;
-                self.session = Some(session);
-                self.forget_moot_offer();
-                self.unchecked |= needs_check(&report.outcome);
-                let mut finish = finish_from(&report, backup_at.map(time_text));
-                if let (Some((base, approved)), Some(s)) = (self.applying.take(), &self.session) {
-                    if finish.verdict == Verdict::NeedsAttention {
-                        finish.differences = changes::lines(s.base(), &approved, &self.names)
-                            .into_iter()
-                            .map(|l| l.text)
-                            .collect();
-                    }
-                    finish.lost = changes::lost(&base, &approved, &self.names, report.conflicts());
-                }
-                self.offered(report.take_restore_offer(), &finish);
-                self.show(Sheet::Done(finish));
-                self.sync();
+                self.applied(*done);
                 true
             }
             Event::Restored(done) => {
@@ -798,9 +900,15 @@ impl Tidy {
                     mut report,
                     backup_at,
                 } = *done;
-                self.unchecked |= needs_check(&report.outcome);
+                let offer = report.take_restore_offer();
+                self.unchecked |= needs_check(&report.outcome, offer.is_some());
                 let finish = finish_from(&report, backup_at.map(time_text));
-                self.offered(report.take_restore_offer(), &finish);
+                let (words, approved) = self.restoring.take().unzip();
+                self.attention = offer.map(|offer| Attention {
+                    offer,
+                    finish: words.unwrap_or_else(|| finish.clone()),
+                    approved: approved.flatten(),
+                });
                 self.restored = Some(finish);
                 if let Some(session) = self.session.take() {
                     self.engine.refresh(session);
@@ -808,24 +916,31 @@ impl Tidy {
                 true
             }
             Event::Refreshed(done) => {
-                let Refreshed { session, loaded } = *done;
-                self.session = Some(session);
-                self.sync();
-                if loaded.is_ok() {
-                    self.forget_moot_offer();
-                }
-                let mut finish = self.restored.take();
-                if let (Err(_), Some(f)) = (loaded, finish.as_mut()) {
-                    f.notes
-                        .push("tidy could not read the phone again after the restore.".to_owned());
-                }
-                if let Some(f) = finish {
-                    self.show(Sheet::Done(f));
-                }
+                self.refreshed(*done);
                 true
             }
             Event::Checked(done) => {
                 self.checked(*done);
+                true
+            }
+            Event::Recovered(done) => {
+                let Reconciled { open, offers, .. } = *done;
+                self.unchecked |= open;
+                self.take_offers(offers);
+                true
+            }
+            Event::Kept(kept) => {
+                match kept {
+                    Ok(()) | Err(KeepError::Closed) => {}
+                    Err(KeepError::NotRecorded) => {
+                        // The offer stays open in its journal: Check Phone brings it back.
+                        self.unchecked = true;
+                        self.say(
+                            "tidy could not record your choice. Click Check Phone.",
+                            self.clock,
+                        );
+                    }
+                }
                 true
             }
         }
@@ -833,55 +948,138 @@ impl Tidy {
 }
 
 impl Tidy {
+    fn applied(&mut self, done: Applied) {
+        let Applied {
+            id,
+            session,
+            mut report,
+            backup_at,
+        } = done;
+        self.session = Some(session);
+        let offer = report.take_restore_offer();
+        self.unchecked |= needs_check(&report.outcome, offer.is_some());
+        let mut finish = finish_from(&report, backup_at.map(time_text));
+        let approved = self.applying.take().map(|(base, approved)| {
+            finish.lost = changes::lost(&base, &approved, &self.names, report.conflicts());
+            approved
+        });
+        if let Some(approved) = &approved {
+            self.sent.push((id, approved.clone()));
+            let extra = self.sent.len().saturating_sub(SENT_KEPT);
+            self.sent.drain(..extra);
+        }
+        self.attention = offer.map(|offer| Attention {
+            offer,
+            finish: finish.clone(),
+            approved,
+        });
+        let shown = self
+            .offer_sheet()
+            .map(|f| Finish {
+                lost: finish.lost.clone(),
+                ..f
+            })
+            .unwrap_or(finish);
+        self.show(Sheet::Done(shown));
+        self.sync();
+    }
+
+    fn refreshed(&mut self, done: Refreshed) {
+        let Refreshed { session, loaded } = done;
+        self.session = Some(session);
+        self.sync();
+        let mut finish = self.restored.take();
+        if let (Err(_), Some(f)) = (&loaded, finish.as_mut()) {
+            f.notes
+                .push("tidy could not read the phone again after the restore.".to_owned());
+        }
+        // A Restore that did not land leaves its offer open: show it again, from the
+        // read just made.
+        if let Some(mut again) = self.offer_sheet() {
+            if let Some(f) = &finish {
+                again.notes.insert(0, format!("{} {}", f.title, f.detail));
+            }
+            finish = Some(again);
+        }
+        if let Some(f) = finish {
+            self.show(Sheet::Done(f));
+        }
+    }
+
     fn checked(&mut self, done: Checked) {
         let Checked {
             session,
-            recovered,
+            reconciled,
             loaded,
         } = done;
+        // The check's own read, the latest: an outcome stands only if it still shows its
+        // content.
+        let latest = loaded
+            .is_ok()
+            .then(|| session.base_reply().content_digest());
         self.session = Some(session);
-        // `None`: recovery could not run, so a write may still be open.
-        let open = recovered
-            .as_ref()
-            .is_none_or(|all| all.iter().any(|r| !r.closed));
-        let mut recovered = recovered.unwrap_or_default();
-        let outcome = recovered.last().map(|r| r.outcome.clone());
-        let offer = recovered.iter_mut().find_map(|r| r.offer.take());
-        let mut finish = finish_checked(outcome.as_ref(), open);
+        let Reconciled {
+            open,
+            closed,
+            offers,
+        } = reconciled;
+        let last = closed.last();
+        let current = last.is_none_or(|c| c.holds.is_none_or(|h| Some(h) == latest));
+        let mut finish = finish_checked(last.map(|c| &c.outcome), current, open);
         match &loaded {
             // `base` and `draft` still hold the layouts from before the check.
             Ok(conflicts) => {
                 finish.lost = changes::lost(&self.base, &self.draft, &self.names, conflicts);
-                self.forget_moot_offer();
             }
             Err(_) => finish
                 .notes
                 .push("tidy could not read the Home Screen after the check.".to_owned()),
         }
         self.unchecked = open || loaded.is_err();
-        self.offered(offer, &finish);
-        self.show(Sheet::Done(finish));
+        let made_here = last.is_some_and(|c| {
+            matches!(
+                c.outcome,
+                tidy_core::Outcome::Failed(tidy_core::FailKind::RecoveryRequired(_))
+            )
+        });
+        self.take_offers(offers);
+        if made_here && let Some(a) = self.attention.as_mut() {
+            a.finish = finish.clone();
+        }
+        let shown = match self.offer_sheet() {
+            Some(f) if !open => Finish {
+                lost: finish.lost.clone(),
+                notes: finish.notes.clone(),
+                ..f
+            },
+            _ => finish,
+        };
+        self.show(Sheet::Done(shown));
         self.sync();
     }
 
-    fn offered(&mut self, offer: Option<RestoreOffer>, finish: &Finish) {
-        if let Some(offer) = offer {
-            self.attention = Some(Attention {
-                offer,
-                finish: finish.clone(),
-            });
-        }
-    }
-
-    /// Drop the Restore offer once the session's last read of the phone is not the state the
-    /// person was shown: a Restore would refuse it (`Drift`), so the offer is moot.
-    fn forget_moot_offer(&mut self) {
-        let (Some(a), Some(session)) = (&self.attention, &self.session) else {
+    /// The offers the journals hold open now replace the editor's: it shows the newest.
+    fn take_offers(&mut self, offers: Vec<RestoreOffer>) {
+        let Some(offer) = offers.into_iter().last() else {
+            self.attention = None;
             return;
         };
-        if session.base_reply().content_digest() != a.offer.seen() {
-            self.attention = None;
-        }
+        let approved = self
+            .sent
+            .iter()
+            .find(|(id, _)| id == offer.source())
+            .map(|(_, l)| l.clone());
+        let finish = match self.attention.take() {
+            Some(a) if a.offer == offer => a.finish,
+            _ => finish_for(&tidy_core::Outcome::Failed(
+                tidy_core::FailKind::RecoveryRequired(tidy_core::Recovery::Changed),
+            )),
+        };
+        self.attention = Some(Attention {
+            offer,
+            finish,
+            approved,
+        });
     }
 }
 

@@ -43,7 +43,7 @@ pub fn change_row(t: &Theme, tidy: &Tidy, i: usize, line: &ChangeLine) -> El {
         words = words.child(
             text(detail.clone())
                 .font(ty::CAPTION)
-                .color(t.text_tertiary)
+                .color(t.text_secondary)
                 .wrap(),
         );
     }

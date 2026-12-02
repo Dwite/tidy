@@ -17,13 +17,14 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use rune::Waker;
 use tidy_core::{
-    ApplyConfig, BackupId, Backups, BundleId, Conflict, Device, DeviceError, DeviceInfo,
-    HelperList, Inventory, Layout, Looks, PageUuid, PngBytes, PrivateText, RawInventory,
-    RawMetrics, RawReply, ReadbackPolicy, Session, Udid, WireFlags, decode_inventory,
+    ApplyConfig, BackupId, Backups, BundleId, Conflict, ContentDigest, Device, DeviceError,
+    DeviceInfo, HelperList, Inventory, Looks, Outcome, PageUuid, PngBytes, PrivateText,
+    RawInventory, RawMetrics, RawReply, ReadbackPolicy, Session, Udid, WireFlags, decode_inventory,
+    pending,
 };
 use tidy_engine::{
-    ApplyId, ApplyRequest, Host, MemBackups, MemStore, Recovered, Report, RestoreOffer,
-    RestoreRequest, SendError, Stores, WriteDevice,
+    ApplyId, ApplyRequest, Approval, Host, Journals, MemBackups, MemStore, RecoverError, Recovered,
+    Report, RestoreOffer, RestoreRequest, SendError, Stores, WriteDevice,
 };
 
 use crate::demo::DemoPhone;
@@ -83,10 +84,12 @@ pub enum LoadError {
     Decode,
 }
 
-/// A write the user approved: the session whose draft is the target, and the draft as shown.
+/// A write the user approved: the session whose draft is the target, and the approval made
+/// when they clicked Apply ([`Approval::of`]): the phone, the draft and the phone state it was
+/// planned on.
 pub struct ApplyJob {
     pub session: Session,
-    pub approved: Layout,
+    pub approved: Approval,
 }
 
 /// A Restore the user approved with a click.
@@ -95,6 +98,8 @@ pub struct RestoreJob {
 }
 
 pub struct Applied {
+    /// The apply's journal name: a Restore offer of this write names it as its source.
+    pub id: ApplyId,
     pub session: Session,
     pub report: Report,
     /// When the backup of the report was saved.
@@ -111,14 +116,48 @@ pub struct Refreshed {
     pub loaded: Result<(), LoadError>,
 }
 
+/// What one recovery left: the writes it closed, whether one stays open, and every Restore
+/// offer the journals hold open. The journals are the only source of an offer: the app never
+/// keeps one they do not hold.
+pub struct Reconciled {
+    /// A write stays open: recovery could not run (another writer holds the phone, or the store
+    /// failed), or a journal stays pending. Writes wait for Check Phone.
+    pub open: bool,
+    /// How each write that was pending before this recovery ended, oldest first, when its
+    /// journal closed.
+    pub closed: Vec<Closed>,
+    /// The offers the journals hold open now, oldest first.
+    pub offers: Vec<RestoreOffer>,
+}
+
+/// A write a recovery closed, and the phone content its outcome stands for.
+pub struct Closed {
+    pub outcome: Outcome,
+    /// The content the outcome says the phone held at the end of the recovery's window: the
+    /// target after `Verified` or `Restored`, the state before after `NotApplied`. `None` when
+    /// the outcome names no content. A later read that shows other content makes the outcome
+    /// history, not the phone's state.
+    pub holds: Option<ContentDigest>,
+}
+
 /// Check Phone: the open writes closed by reading the phone, then the phone read again.
 pub struct Checked {
     pub session: Session,
-    /// How each open write ended. `None` when recovery could not run (another writer holds the
-    /// phone, or the store failed).
-    pub recovered: Option<Vec<Recovered>>,
-    /// The read after recovery, with the edits it could not keep.
+    pub reconciled: Reconciled,
+    /// The read after recovery, with the edits it could not keep. On success the session's
+    /// base is this read: the latest one.
     pub loaded: Result<Vec<Conflict>, LoadError>,
+}
+
+/// Why "Keep What's on the Phone" was not recorded. Fixed words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum KeepError {
+    /// The offer is not open any more: decided, or superseded by a later verified write.
+    #[error("the Restore offer is not open any more")]
+    Closed,
+    /// Another write holds the phone's lock, or the store failed: nothing was recorded.
+    #[error("tidy could not record the choice")]
+    NotRecorded,
 }
 
 pub enum Event {
@@ -127,23 +166,40 @@ pub enum Event {
     Restored(Box<Restored>),
     Refreshed(Box<Refreshed>),
     Checked(Box<Checked>),
+    /// The recovery at app start: offers the journals still hold, and writes left open.
+    Recovered(Box<Reconciled>),
+    /// The person kept the phone as it is.
+    Kept(Result<(), KeepError>),
 }
 
 enum Command {
+    Recover,
     Apply(ApplyJob),
     Restore(RestoreJob),
+    Keep(RestoreOffer),
     Refresh(Session),
     Check(Session),
 }
 
-/// How the Demo apply paces itself: enough delay for a person to see each step, not the 3 s of a
-/// real phone.
+/// How the engine thread's clock runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// Real time: every wait of the settle window takes as long as it says.
+    Real,
+    /// A paused clock that jumps to the next timer whenever the engine waits (tokio's
+    /// auto-advance), so a settle window takes no real time. The order of every read and send
+    /// stays the same. For headless tests.
+    Instant,
+}
+
+/// How the Demo apply paces itself: the shortest settle window the engine accepts (two reads
+/// over 6 s, `SettlePolicy::MIN_WINDOW`), so a person sees each step.
 #[must_use]
 pub fn demo_config() -> ApplyConfig {
     ApplyConfig {
-        readbacks: 4,
-        first_delay: Duration::from_millis(450),
-        interval: Duration::from_millis(450),
+        readbacks: 2,
+        first_delay: Duration::from_secs(3),
+        interval: Duration::from_secs(3),
         deadline: Duration::from_secs(5),
         force: false,
     }
@@ -363,12 +419,14 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    /// Start the thread for `backend`, applying with `config`.
+    /// Start the thread for `backend`, applying with `config` on a clock that runs at `pace`.
+    /// The thread first runs a recovery ([`Event::Recovered`]): the Restore offers the journals
+    /// hold, and writes a crash left open.
     ///
     /// # Panics
     /// When the OS refuses to start a thread.
     #[must_use]
-    pub fn spawn(backend: Backend, config: ApplyConfig) -> Self {
+    pub fn spawn(backend: Backend, config: ApplyConfig, pace: Pace) -> Self {
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let waker = Arc::new(Mutex::new(None));
@@ -379,9 +437,10 @@ impl EngineHandle {
         std::thread::Builder::new()
             .name("tidy-engine".to_owned())
             .spawn(move || match backend {
-                Backend::Demo(phone) => run(&phone, &config, &notify, &command_rx),
+                Backend::Demo(phone) => run(&phone, &config, pace, &notify, &command_rx),
             })
             .expect("the engine thread starts");
+        let _ = commands.send(Command::Recover);
         Self {
             commands,
             events,
@@ -402,6 +461,11 @@ impl EngineHandle {
         let _ = self.commands.send(Command::Restore(job));
     }
 
+    /// Record that the person keeps the phone as it is: the offer closes ([`Event::Kept`]).
+    pub fn keep(&self, offer: RestoreOffer) {
+        let _ = self.commands.send(Command::Keep(offer));
+    }
+
     /// Read the phone again into `session`, after a Restore.
     pub fn refresh(&self, session: Session) {
         let _ = self.commands.send(Command::Refresh(session));
@@ -419,9 +483,16 @@ impl EngineHandle {
     }
 }
 
-fn run(phone: &Arc<DemoPhone>, config: &ApplyConfig, notify: &Notifier, rx: &Receiver<Command>) {
+fn run(
+    phone: &Arc<DemoPhone>,
+    config: &ApplyConfig,
+    pace: Pace,
+    notify: &Notifier,
+    rx: &Receiver<Command>,
+) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
+        .start_paused(pace == Pace::Instant)
         .build()
         .expect("a current-thread runtime");
     let store = MemStore::default();
@@ -440,6 +511,18 @@ fn run(phone: &Arc<DemoPhone>, config: &ApplyConfig, notify: &Notifier, rx: &Rec
         };
         let stores = Stores::new(&backups, &store);
         match command {
+            Command::Recover => {
+                let udid = watched.info().udid.clone();
+                let reconciled = rt.block_on(reconcile(&watched, &store, &stores, &udid, config));
+                notify.send(Event::Recovered(Box::new(reconciled)));
+            }
+            Command::Keep(offer) => {
+                let kept = tidy_engine::keep_current(&stores, offer).map_err(|e| match e {
+                    RecoverError::OfferClosed => KeepError::Closed,
+                    _ => KeepError::NotRecorded,
+                });
+                notify.send(Event::Kept(kept));
+            }
             Command::Apply(job) => {
                 let applied = rt.block_on(apply_one(&watched, &backups, &stores, config, job));
                 notify.send(Event::Applied(Box::new(applied)));
@@ -453,7 +536,7 @@ fn run(phone: &Arc<DemoPhone>, config: &ApplyConfig, notify: &Notifier, rx: &Rec
                 notify.send(Event::Refreshed(Box::new(refreshed)));
             }
             Command::Check(session) => {
-                let checked = rt.block_on(check_one(&watched, &stores, config, session));
+                let checked = rt.block_on(check_one(&watched, &store, &stores, config, session));
                 notify.send(Event::Checked(Box::new(checked)));
             }
         }
@@ -473,11 +556,12 @@ async fn apply_one<D: WriteDevice>(
     } = job;
     let mut ids = page_ids();
     let now = SystemTime::now;
+    let id = next_apply_id();
     let report = tidy_engine::apply(
         dev,
         stores,
         ApplyRequest {
-            id: next_apply_id(),
+            id: id.clone(),
             udid: dev.info().udid.clone(),
             session: &mut session,
             approved,
@@ -497,6 +581,7 @@ async fn apply_one<D: WriteDevice>(
     .expect("no stop was asked");
     let backup_at = backups.saved_at(report.backup.as_ref());
     Applied {
+        id,
         session,
         report,
         backup_at,
@@ -536,14 +621,68 @@ async fn restore_one<D: WriteDevice>(
     Restored { report, backup_at }
 }
 
+/// Run a recovery and sort what it found for the app. Each journal pending before it names the
+/// content its outcome stands for, from its intent.
+async fn reconcile<D: WriteDevice>(
+    dev: &Watched<D>,
+    journals: &dyn Journals,
+    stores: &Stores<'_, WatchedBackups>,
+    udid: &Udid,
+    config: &ApplyConfig,
+) -> Reconciled {
+    let was_pending: HashMap<ApplyId, (ContentDigest, ContentDigest)> = journals
+        .applies(udid)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| {
+            let p = pending(&journals.records(udid, &id).ok()?)?;
+            Some((id, (p.before, p.target)))
+        })
+        .collect();
+    let Ok(recovered) = tidy_engine::recover(dev, stores, udid, config).await else {
+        return Reconciled {
+            open: true,
+            closed: Vec::new(),
+            offers: Vec::new(),
+        };
+    };
+    let open = recovered.iter().any(|r| !r.closed);
+    let mut closed = Vec::new();
+    let mut offers = Vec::new();
+    for Recovered {
+        apply,
+        outcome,
+        closed: ended,
+        offer,
+        ..
+    } in recovered
+    {
+        if let (true, Some(&(before, target))) = (ended, was_pending.get(&apply)) {
+            let holds = match outcome {
+                Outcome::Verified { .. } | Outcome::Restored { .. } => Some(target),
+                Outcome::NotApplied => Some(before),
+                _ => None,
+            };
+            closed.push(Closed { outcome, holds });
+        }
+        offers.extend(offer);
+    }
+    Reconciled {
+        open,
+        closed,
+        offers,
+    }
+}
+
 async fn check_one<D: WriteDevice>(
     dev: &Watched<D>,
+    journals: &dyn Journals,
     stores: &Stores<'_, WatchedBackups>,
     config: &ApplyConfig,
     mut session: Session,
 ) -> Checked {
     let udid = dev.info().udid.clone();
-    let recovered = tidy_engine::recover(dev, stores, &udid, config).await.ok();
+    let reconciled = reconcile(dev, journals, stores, &udid, config).await;
     let loaded = async {
         let grid = dev.read_grid().await.map_err(|_| LoadError::Device)?;
         let reply = dev.read_icon_state().await.map_err(|_| LoadError::Device)?;
@@ -555,7 +694,7 @@ async fn check_one<D: WriteDevice>(
     .await;
     Checked {
         session,
-        recovered,
+        reconciled,
         loaded,
     }
 }

@@ -1,10 +1,11 @@
 //! The approval sheet's state: review, work in flight, and the outcome in words a person reads.
 //!
 //! No rollback happens here or in the runner (user decision 2026-12-01). A write that leaves the
-//! phone in neither state ends [`Verdict::NeedsAttention`]. The editor keeps the Restore offer
-//! until a read shows the phone moved on, and only a click on Restore spends it.
+//! phone in neither state ends [`Verdict::NeedsAttention`]. The Restore offer lives in the
+//! journals until the person decides: a click on Restore or on Keep, never tidy on its own. The
+//! sheet offers Restore only over the phone state its differences show ([`Finish::shows`]).
 
-use tidy_core::{AbortReason, FailKind, Outcome, Recovery, Unverifiable, Warning};
+use tidy_core::{AbortReason, ContentDigest, FailKind, Outcome, Recovery, Unverifiable, Warning};
 use tidy_engine::Report;
 
 use crate::engine::Stage;
@@ -57,6 +58,8 @@ pub enum Verdict {
     AlreadyApplied,
     /// The phone kept its old layout.
     NotApplied,
+    /// The write closed, but a later read shows the phone holds something else now.
+    MovedOn,
     /// The phone shows neither layout. A person decides.
     NeedsAttention,
     /// The write may have landed and tidy could not tell.
@@ -82,6 +85,10 @@ pub struct Finish {
     pub lost: Vec<String>,
     /// When the backup taken before the write was saved, as a person reads a time.
     pub backup: Option<String>,
+    /// For `NeedsAttention`: the content of the phone state the differences show, when it is the
+    /// Restore offer's `seen`. Restore runs only from a sheet that has it, over exactly that
+    /// state. `None`: the sheet shows no state a Restore may send over.
+    pub shows: Option<ContentDigest>,
 }
 
 /// A validation warning in words.
@@ -169,6 +176,7 @@ fn finish(verdict: Verdict, title: &str, detail: &str) -> Finish {
         differences: Vec::new(),
         lost: Vec::new(),
         backup: None,
+        shows: None,
     }
 }
 
@@ -182,17 +190,33 @@ pub fn finish_from(report: &Report, backup_at: Option<String>) -> Finish {
 }
 
 /// Whether tidy must read the phone before it plans another write: a write may have landed
-/// unseen, or an earlier one is still open.
+/// unseen, or an earlier one is still open. A write that left the phone changed and holds no
+/// Restore offer yet (`offered: false`) is one: its journal stays pending (a read of its window
+/// failed, or the store did), so only Check Phone can close it and make the offer.
 #[must_use]
-pub fn needs_check(outcome: &Outcome) -> bool {
-    matches!(
-        outcome,
+pub fn needs_check(outcome: &Outcome, offered: bool) -> bool {
+    match outcome {
+        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)) => !offered,
         Outcome::Failed(
-            FailKind::RecoveryRequired(Recovery::Unreadable)
-                | FailKind::DeviceChanged
-                | FailKind::Inconclusive(_)
-                | FailKind::PinsUnknown
-        ) | Outcome::Aborted(AbortReason::Unresolved)
+            FailKind::RecoveryRequired(_)
+            | FailKind::DeviceChanged
+            | FailKind::Inconclusive(_)
+            | FailKind::PinsUnknown,
+        )
+        | Outcome::Aborted(AbortReason::Unresolved) => true,
+        _ => false,
+    }
+}
+
+/// The sheet of a Restore offer whose `seen` state the editor does not hold: the phone changed
+/// since the offer was made, and a Restore would refuse it. tidy never takes a later read as the
+/// offer's state.
+#[must_use]
+pub fn finish_moved_offer() -> Finish {
+    finish(
+        Verdict::NeedsAttention,
+        "The phone changed since tidy offered a Restore",
+        "tidy restores the backup only over the Home Screen it showed you, and the phone now shows something else. Check Phone reads it again. Keep closes the offer.",
     )
 }
 
@@ -277,14 +301,28 @@ pub fn finish_for(outcome: &Outcome) -> Finish {
 }
 
 /// The sheet's words after Check Phone. `outcome` is how the open write ended, if one was open;
-/// `open` is whether one stays open because the phone did not answer.
+/// `current` is whether the check's own read, the latest, still shows the content that outcome
+/// stands for; `open` is whether a write stays open because the phone did not answer. An
+/// outcome a later read contradicts is history: the sheet never shows it as the phone's state.
 #[must_use]
-pub fn finish_checked(outcome: Option<&Outcome>, open: bool) -> Finish {
+pub fn finish_checked(outcome: Option<&Outcome>, current: bool, open: bool) -> Finish {
     if open {
         return finish(
             Verdict::Unconfirmed,
             "tidy still could not read the phone",
             "The earlier write stays open. Reconnect the phone, then click Check Phone again. tidy writes nothing until it has read it.",
+        );
+    }
+    if !current
+        && matches!(
+            outcome,
+            Some(Outcome::Verified { .. } | Outcome::Restored { .. } | Outcome::NotApplied)
+        )
+    {
+        return finish(
+            Verdict::MovedOn,
+            "The Home Screen changed after the write",
+            "The earlier write is closed, but the phone shows a different Home Screen now. The editor shows what the phone holds now.",
         );
     }
     match outcome {

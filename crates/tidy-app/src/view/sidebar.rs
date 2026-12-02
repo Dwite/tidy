@@ -118,7 +118,7 @@ fn page_row(t: &Theme, tidy: &Tidy, i: usize) -> El {
     }
     r.child(
         text(items.to_string()).font(ty::CAPTION).color(
-            pick.ink(t.text_tertiary)
+            pick.ink(t.text_secondary)
                 .alpha(if pick == Pick::Active { 0.8 } else { 1.0 }),
         ),
     )
@@ -149,7 +149,7 @@ pub fn sidebar(t: &Theme, tidy: &Tidy) -> El {
         .child(
             text("Changes apply to a simulator. Real iPhones come later.")
                 .font(ty::CAPTION)
-                .color(t.text_tertiary)
+                .color(t.text_secondary)
                 .wrap(),
         );
     col()

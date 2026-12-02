@@ -14,6 +14,9 @@ pub(crate) enum Look {
     Primary,
     /// A white (or dark-grey) button with a hairline.
     Plain,
+    /// A borderless toolbar button: text only until the pointer is over it. For a way back to
+    /// something, never the next step.
+    Quiet,
 }
 
 /// A push button. `key` names it for tests and for keyboard focus.
@@ -43,6 +46,13 @@ pub fn button<S: 'static>(
             t.accent.mix(Color::BLACK, 0.16),
         ),
         Look::Plain => (t.control, t.text, t.control_border, t.hover, t.pressed),
+        Look::Quiet => (
+            Color::TRANSPARENT,
+            t.text_secondary,
+            Color::TRANSPARENT,
+            t.hover,
+            t.pressed,
+        ),
     };
     let mut b = row()
         .key(key.to_owned())
@@ -56,7 +66,7 @@ pub fn button<S: 'static>(
         .border(1.0, edge)
         .center()
         .child(text(label.to_owned()).font(ty::BODY_EMPHASIS).color(ink));
-    if look != Look::Primary || !enabled {
+    if look == Look::Plain || !enabled {
         b = b.shadow(0.5, 1.5, t.shadow.alpha(if t.dark { 0.0 } else { 0.1 }));
     }
     if enabled {
@@ -128,6 +138,6 @@ pub fn section(t: &Theme, title: &str) -> El {
     col().px(10.0).pt(14.0).pb(4.0).child(
         text(title.to_owned())
             .font(ty::SECTION)
-            .color(t.text_tertiary),
+            .color(t.text_secondary),
     )
 }

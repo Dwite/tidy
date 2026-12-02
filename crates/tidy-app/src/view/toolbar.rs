@@ -70,7 +70,7 @@ pub fn toolbar(t: &Theme, tidy: &Tidy) -> El {
                 t,
                 "restore-offer",
                 "Restore Backup…",
-                Look::Plain,
+                Look::Quiet,
                 true,
                 |app: &mut Tidy, _| app.show_restore(),
             )
@@ -82,7 +82,7 @@ pub fn toolbar(t: &Theme, tidy: &Tidy) -> El {
         "review",
         &review_label,
         Look::Primary,
-        count > 0 && !tidy.needs_check(),
+        count > 0 && tidy.can_review(),
         |app: &mut Tidy, _| app.review(),
     ));
     row()

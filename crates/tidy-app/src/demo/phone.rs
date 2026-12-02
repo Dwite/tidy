@@ -34,6 +34,14 @@ struct Script {
     silent_after_send: bool,
     /// Reads of the Home Screen fail.
     silent: bool,
+    /// Runs once, right after this many more Home Screen reads answered.
+    after_reads: Option<(usize, Interference)>,
+    /// Armed by the next send as `after_reads`.
+    after_send_reads: Option<(usize, Interference)>,
+    /// After the next send, this read of the Home Screen (counting from 1) fails, once.
+    fail_read_after_send: Option<usize>,
+    /// Armed by a send: reads left before the one that fails.
+    fail_in: Option<usize>,
 }
 
 /// The Demo phone. No file, no network, no real phone.
@@ -88,6 +96,35 @@ impl DemoPhone {
     /// Run `change` on the phone's state once, right after the next send applied.
     pub fn interfere_after_send(&self, change: impl FnOnce(&mut SimDevice) + Send + 'static) {
         self.script().after_send = Some(Box::new(change));
+    }
+
+    /// Change the phone's state now, as a person holding the phone would.
+    pub fn edit(&self, change: impl FnOnce(&mut SimDevice)) {
+        change(self.sim().device_mut());
+    }
+
+    /// Run `change` on the phone's state once, right after `reads` more Home Screen reads
+    /// answered: the phone changes between one read and the next.
+    pub fn interfere_after_reads(
+        &self,
+        reads: usize,
+        change: impl FnOnce(&mut SimDevice) + Send + 'static,
+    ) {
+        self.script().after_reads = Some((reads, Box::new(change)));
+    }
+
+    /// As [`DemoPhone::interfere_after_reads`], counting the reads from the next send.
+    pub fn interfere_after_send_reads(
+        &self,
+        reads: usize,
+        change: impl FnOnce(&mut SimDevice) + Send + 'static,
+    ) {
+        self.script().after_send_reads = Some((reads, Box::new(change)));
+    }
+
+    /// After the next send, read number `n` of the Home Screen (from 1) fails, once.
+    pub fn fail_read_after_send(&self, n: usize) {
+        self.script().fail_read_after_send = Some(n);
     }
 
     /// The next send is lost: the phone keeps its state, and the runner learns only that the
@@ -156,7 +193,22 @@ impl Device for DemoPhone {
     }
 
     async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
-        if self.script().silent {
+        let fails = {
+            let mut script = self.script();
+            let planned = match script.fail_in.as_mut() {
+                Some(1) => {
+                    script.fail_in = None;
+                    true
+                }
+                Some(n) => {
+                    *n -= 1;
+                    false
+                }
+                None => false,
+            };
+            script.silent || planned
+        };
+        if fails {
             self.looks.saw_other();
             return Err(DeviceError::Gone);
         }
@@ -166,6 +218,22 @@ impl Device for DemoPhone {
         match &got {
             Ok(reply) => self.looks.saw(reply),
             Err(_) => self.looks.saw_other(),
+        }
+        if got.is_ok() {
+            let change = {
+                let mut script = self.script();
+                match script.after_reads.as_mut() {
+                    Some((1, _)) => script.after_reads.take().map(|(_, change)| change),
+                    Some((n, _)) => {
+                        *n -= 1;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if let Some(change) = change {
+                change(self.sim().device_mut());
+            }
         }
         got
     }
@@ -204,6 +272,10 @@ impl WriteDevice for DemoPhone {
         let (lose, after) = {
             let mut script = self.script();
             script.silent = std::mem::take(&mut script.silent_after_send);
+            script.fail_in = script.fail_read_after_send.take();
+            if let Some(armed) = script.after_send_reads.take() {
+                script.after_reads = Some(armed);
+            }
             (
                 std::mem::take(&mut script.lose_next_send),
                 script.after_send.take(),

@@ -6,9 +6,10 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::Ui;
+use common::{Ui, reverse_first_page};
 use rune::render::{Gpu, Offscreen, Renderer, write_png};
 use tidy_app::demo::DemoPhone;
+use tidy_app::engine::Pace;
 use tidy_app::sheet::Sheet;
 use tidy_app::view::WINDOW;
 
@@ -90,7 +91,8 @@ fn the_screens_render() {
     drag.drop_at(to);
 
     for (dark, theme) in [(false, "light"), (true, "dark")] {
-        let mut changes = Ui::scaled(DemoPhone::new(), dark, SCALE);
+        // Real time, so the shot of the apply in flight catches it in flight.
+        let mut changes = Ui::paced(DemoPhone::new(), dark, SCALE, Pace::Real);
         changes.edit(tidy_app::scenes::edited);
         changes.settle();
         cam.shoot(&mut changes, &format!("change-list-{theme}"));
@@ -106,14 +108,7 @@ fn the_screens_render() {
 
         let mut hurt = Ui::scaled(DemoPhone::new(), dark, SCALE);
         hurt.edit(tidy_app::scenes::edited);
-        hurt.phone.interfere_after_send(|dev| {
-            if let Some(page) = dev.state_mut().pages.get_mut(0) {
-                page.slots.reverse();
-                for (i, slot) in page.slots.iter_mut().enumerate() {
-                    slot.cell = u8::try_from(i).unwrap_or(0);
-                }
-            }
-        });
+        hurt.phone.interfere_after_send(reverse_first_page);
         hurt.click("review");
         hurt.click("apply");
         hurt.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
@@ -122,5 +117,40 @@ fn the_screens_render() {
         hurt.click("keep-current");
         hurt.settle();
         cam.shoot(&mut hurt, &format!("restore-offer-kept-{theme}"));
+
+        let mut refused = Ui::scaled(common::phone_missing_apps(), dark, SCALE);
+        refused.edit(tidy_app::scenes::edited);
+        refused.click("review");
+        refused.settle();
+        cam.shoot(&mut refused, &format!("refusals-long-{theme}"));
+
+        let mut long = Ui::scaled(DemoPhone::new(), dark, SCALE);
+        long.edit(|s| common::move_many(s, 10));
+        long.phone.interfere_after_send(reverse_first_page);
+        long.click("review");
+        long.click("apply");
+        long.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+        long.settle();
+        cam.shoot(&mut long, &format!("overflow-collapsed-{theme}"));
+        let more = ["difference-more", "lost-more"]
+            .into_iter()
+            .find(|k| long.has(k))
+            .expect("an overflow row");
+        long.click(more);
+        long.settle();
+        cam.shoot(&mut long, &format!("overflow-expanded-{theme}"));
+
+        let mut moved = Ui::scaled(DemoPhone::new(), dark, SCALE);
+        moved.edit(tidy_app::scenes::edited);
+        moved.phone.interfere_after_send(reverse_first_page);
+        moved.click("review");
+        moved.click("apply");
+        moved.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+        moved.escape();
+        moved.phone.edit(common::swap_first_two);
+        moved.rt.update(|s, _| s.check_phone());
+        moved.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+        moved.settle();
+        cam.shoot(&mut moved, &format!("restore-offer-moved-{theme}"));
     }
 }

@@ -77,7 +77,7 @@ pub fn view(tidy: &Tidy, cx: &mut Cx<Tidy>) -> El {
 }
 
 /// Cmd-Z and Shift-Cmd-Z, and the arrow keys between pages.
-fn on_key(tidy: &mut Tidy, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(tidy: &mut Tidy, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('z') && ev.mods.shift {
         tidy.redo();
         return true;
@@ -88,11 +88,11 @@ fn on_key(tidy: &mut Tidy, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     match ev.key {
         Key::Left if !ev.mods.cmd => {
-            tidy.set_page(tidy.page().saturating_sub(1));
+            tidy.turn_page(tidy.page().saturating_sub(1), tx);
             true
         }
         Key::Right if !ev.mods.cmd => {
-            tidy.set_page(tidy.page() + 1);
+            tidy.turn_page(tidy.page() + 1, tx);
             true
         }
         _ => false,

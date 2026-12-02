@@ -4,18 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tidy_app::demo::DemoPhone;
-use tidy_app::engine::{ApplyJob, Backend, EngineHandle, Event, load_blocking};
-use tidy_core::{ApplyConfig, Container, ItemId, Outcome, Place};
-
-fn fast() -> ApplyConfig {
-    ApplyConfig {
-        readbacks: 2,
-        first_delay: Duration::from_millis(1),
-        interval: Duration::from_millis(1),
-        deadline: Duration::from_secs(5),
-        force: false,
-    }
-}
+use tidy_app::engine::{ApplyJob, Backend, EngineHandle, Event, Pace, demo_config, load_blocking};
+use tidy_core::{Container, Device, ItemId, Outcome, Place};
+use tidy_engine::Approval;
 
 fn wait_applied(engine: &EngineHandle) -> Box<tidy_app::engine::Applied> {
     let t0 = Instant::now();
@@ -36,7 +27,7 @@ fn the_demo_phone_loads_and_a_move_applies_and_verifies() {
     let phone = Arc::new(DemoPhone::new());
     let backend = Backend::Demo(phone.clone());
     let mut loaded = load_blocking(&backend).expect("the demo loads");
-    let engine = EngineHandle::spawn(backend, fast());
+    let engine = EngineHandle::spawn(backend, demo_config(), Pace::Instant);
 
     let layout = loaded.session.layout().clone();
     let item = layout.pages()[0]
@@ -60,7 +51,7 @@ fn the_demo_phone_loads_and_a_move_applies_and_verifies() {
             },
         )
         .expect("the move is legal");
-    let approved = loaded.session.layout().clone();
+    let approved = Approval::of(&phone.info().udid, &loaded.session);
     engine.apply(ApplyJob {
         session: loaded.session,
         approved,

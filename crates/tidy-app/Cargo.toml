@@ -19,7 +19,9 @@ tidy-sim = { path = "../tidy-sim" }
 bytes.workspace = true
 getrandom = "0.4"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+# `test-util`: `start_paused`, for `engine::Pace::Instant` (headless tests run a settle window
+# with no real waits).
+tokio = { workspace = true, features = ["rt", "time", "test-util"] }
 
 [dev-dependencies]
 serde_json.workspace = true
