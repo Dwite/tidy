@@ -322,6 +322,12 @@ impl Session {
         &self.source.reply
     }
 
+    /// What the last read of the phone showed: the base's reply and the grid it was read on.
+    /// The state an approval of this session's draft is planned on.
+    pub fn observed(&self) -> crate::journal::PhoneRead {
+        crate::journal::PhoneRead::of(&self.source.reply, &self.source.grid)
+    }
+
     pub fn can_undo(&self) -> bool {
         self.history.can_undo()
     }

@@ -43,8 +43,9 @@
 //! The journal holds ids and hashes only: no app id, no plist, no UDID.
 //!
 //! The seventh format (`tidy-journal-7`) added the source of a Restore, the phone state an
-//! offer showed, and the offer a decision closes. Older journals are
-//! [`JournalError::UnsupportedVersion`].
+//! offer showed, and the offer a decision closes. The eighth (`tidy-journal-8`) names that phone
+//! state by content and grid ([`PhoneRead`]): a grid-only change is another state. Older
+//! journals are [`JournalError::UnsupportedVersion`].
 
 use std::fmt;
 use std::sync::Arc;
@@ -275,15 +276,14 @@ pub enum Record {
     /// [`Record::Changed`] instead.
     End(Ended),
     /// The end of an apply that left the phone in a third state: it opens a Restore offer
-    /// against `seen`, the content of the last read of its complete settle window.
-    Changed { seen: ContentDigest },
+    /// against `seen`, the last read of its complete settle window (content and grid).
+    Changed { seen: PhoneRead },
     /// What closed the offer `offer` of this journal. At most one.
     Decided { decision: Decision, offer: OfferKey },
 }
 
-/// The seventh format: the source of a Restore, the state an offer showed, and the offer a
-/// decision closes.
-const MAGIC: &str = "tidy-journal-7";
+/// The eighth format: the state an offer showed is content and grid.
+const MAGIC: &str = "tidy-journal-8";
 
 fn old_version(magic: &str) -> Option<u8> {
     match magic {
@@ -293,6 +293,7 @@ fn old_version(magic: &str) -> Option<u8> {
         "tidy-journal-4" => Some(4),
         "tidy-journal-5" => Some(5),
         "tidy-journal-6" => Some(6),
+        "tidy-journal-7" => Some(7),
         _ => None,
     }
 }
@@ -361,12 +362,17 @@ impl Record {
                 settle.interval.subsec_nanos()
             ),
             Self::End(e) => format!("{MAGIC} end {}", e.word()),
-            Self::Changed { seen } => format!("{MAGIC} changed {}", seen.to_hex()),
+            Self::Changed { seen } => format!(
+                "{MAGIC} changed {} {}",
+                seen.content.to_hex(),
+                seen.grid.to_hex()
+            ),
             Self::Decided { decision, offer } => format!(
-                "{MAGIC} decided {} {} {}",
+                "{MAGIC} decided {} {} {} {}",
                 decision.word(),
                 offer.before.to_hex(),
-                offer.seen.to_hex()
+                offer.seen.content.to_hex(),
+                offer.seen.grid.to_hex()
             ),
         };
         format!("{body} #{}\n", sum(&body))
@@ -421,14 +427,14 @@ impl Record {
                 .filter(SettlePolicy::within_bounds)?,
             }),
             [m, "end", e] if *m == MAGIC => Ended::parse(e).map(Self::End),
-            [m, "changed", seen] if *m == MAGIC => Some(Self::Changed {
-                seen: ContentDigest::from_hex(seen)?,
+            [m, "changed", content, grid] if *m == MAGIC => Some(Self::Changed {
+                seen: PhoneRead::from_hex(content, grid)?,
             }),
-            [m, "decided", d, before, seen] if *m == MAGIC => Some(Self::Decided {
+            [m, "decided", d, before, content, grid] if *m == MAGIC => Some(Self::Decided {
                 decision: Decision::parse(d)?,
                 offer: OfferKey {
                     before: ContentDigest::from_hex(before)?,
-                    seen: ContentDigest::from_hex(seen)?,
+                    seen: PhoneRead::from_hex(content, grid)?,
                 },
             }),
             _ => None,
@@ -598,11 +604,31 @@ pub enum Readback {
     Read(PhoneRead),
 }
 
-/// One read of the phone during recovery: the content of the reply and the grid it was read on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What one read of the phone shows: the content of the Home Screen reply and the grid it was
+/// read on. Two reads show the same state only when both are equal: a grid-only change (another
+/// column count, dock size or page cap) is another state. Every decision that binds a phone
+/// state binds this: an approval, a Restore offer's `seen`, and the sheet that shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PhoneRead {
     pub content: ContentDigest,
     pub grid: GridDigest,
+}
+
+impl PhoneRead {
+    /// The state `reply` shows, read on `grid`.
+    pub fn of(reply: &crate::raw::RawReply, grid: &crate::layout::Grid) -> Self {
+        Self {
+            content: reply.content_digest(),
+            grid: grid.digest(),
+        }
+    }
+
+    fn from_hex(content: &str, grid: &str) -> Option<Self> {
+        Some(Self {
+            content: ContentDigest::from_hex(content)?,
+            grid: GridDigest::from_hex(grid)?,
+        })
+    }
 }
 
 /// The outcome of closing `p`, and whether to write it as the journal's end. `false` keeps the
@@ -798,11 +824,14 @@ mod tests {
 
     const OFFER: OfferKey = OfferKey {
         before: ContentDigest([1; 32]),
-        seen: ContentDigest([9; 32]),
+        seen: PhoneRead {
+            content: ContentDigest([9; 32]),
+            grid: GridDigest([5; 32]),
+        },
     };
 
     fn changed() -> Record {
-        Record::Changed { seen: d(9) }
+        Record::Changed { seen: OFFER.seen }
     }
 
     #[test]
@@ -870,7 +899,18 @@ mod tests {
                 ..OFFER
             },
             OfferKey {
-                seen: d(8),
+                seen: PhoneRead {
+                    content: d(8),
+                    ..OFFER.seen
+                },
+                ..OFFER
+            },
+            // Review r3 of PR 16: the same content on another grid is another offer.
+            OfferKey {
+                seen: PhoneRead {
+                    grid: g(6),
+                    ..OFFER.seen
+                },
                 ..OFFER
             },
         ] {
@@ -935,10 +975,10 @@ mod tests {
     }
 
     #[test]
-    fn an_intent_of_the_sixth_format_fails_closed() {
-        for old in [5, 6] {
+    fn an_intent_of_an_older_format_fails_closed() {
+        for old in [5, 6, 7] {
             let line = intent(false).encode().replace(
-                "tidy-journal-7 intent apply -",
+                "tidy-journal-8 intent apply -",
                 &format!("tidy-journal-{old} intent apply"),
             );
             let (body, _) = line.trim_end().rsplit_once(" #").unwrap();
@@ -948,6 +988,22 @@ mod tests {
                 Err(JournalError::UnsupportedVersion(old))
             );
         }
+    }
+
+    /// Review r3 of PR 16: a seventh-format journal names the state an offer showed by content
+    /// only. It never reads as an eighth-format one: an open offer of it fails closed.
+    #[test]
+    fn an_open_offer_of_the_seventh_format_fails_closed() {
+        let seventh = |r: &Record| {
+            let line = r.encode().replacen("tidy-journal-8", "tidy-journal-7", 1);
+            let (body, _) = line.trim_end().rsplit_once(" #").unwrap();
+            format!("{body} #{}\n", sum(body))
+        };
+        let text = format!("{}{}", seventh(&intent(false)), seventh(&changed()));
+        assert_eq!(
+            decode_journal(text.as_bytes()),
+            Err(JournalError::UnsupportedVersion(7))
+        );
     }
 
     #[test]

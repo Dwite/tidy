@@ -5,21 +5,36 @@
 
 use tidy_core::offer::{OfferEvent, OfferKey, OfferState, Refusal, next};
 use tidy_core::{
-    ApplyConfig, ApplyId, BackupId, ContentDigest, Decision, Ended, GridDigest, Record, WriteKind,
-    decode_journal,
+    ApplyConfig, ApplyId, BackupId, ContentDigest, Decision, Ended, GridDigest, PhoneRead, Record,
+    WriteKind, decode_journal,
 };
 
 fn d(n: u8) -> ContentDigest {
     ContentDigest::from_hex(&format!("{n:02x}").repeat(32)).unwrap()
 }
 
-const BEFORE: u8 = 1;
-const SEEN: [u8; 2] = [7, 8];
+fn g(n: u8) -> GridDigest {
+    GridDigest::from_hex(&format!("{n:02x}").repeat(32)).unwrap()
+}
 
-fn key(seen: u8) -> OfferKey {
+const BEFORE: u8 = 1;
+/// The grid of the intents.
+const GRID: u8 = 5;
+/// The phone states an offer may show: two contents on the intent's grid, and the first content
+/// on another grid (review r3 of PR 16: a grid-only change is another state).
+const SEEN: [(u8, u8); 3] = [(7, GRID), (8, GRID), (7, 6)];
+
+fn read((content, grid): (u8, u8)) -> PhoneRead {
+    PhoneRead {
+        content: d(content),
+        grid: g(grid),
+    }
+}
+
+fn key(seen: (u8, u8)) -> OfferKey {
     OfferKey {
         before: d(BEFORE),
-        seen: d(seen),
+        seen: read(seen),
     }
 }
 
@@ -33,10 +48,10 @@ fn intent(kind: WriteKind) -> Record {
         before: d(if kind == WriteKind::Apply {
             BEFORE
         } else {
-            SEEN[0]
+            SEEN[0].0
         }),
         target: d(if kind == WriteKind::Apply { 2 } else { BEFORE }),
-        grid: GridDigest::from_hex(&"05".repeat(32)).unwrap(),
+        grid: g(GRID),
         pins_only: false,
         limits: Vec::new(),
         settle: ApplyConfig::default().settle_policy(),
@@ -51,13 +66,13 @@ fn events() -> Vec<OfferEvent> {
         Ended::Changed,
         Ended::Failed,
     ] {
-        for seen in [None, Some(d(SEEN[0])), Some(d(SEEN[1]))] {
+        for seen in [None].into_iter().chain(SEEN.map(|s| Some(read(s)))) {
             out.push(OfferEvent::End { ended, seen });
         }
     }
     for s in SEEN {
         let key = key(s);
-        for phone in [None, Some(d(SEEN[0])), Some(d(SEEN[1]))] {
+        for phone in [None].into_iter().chain(SEEN.map(|s| Some(read(s)))) {
             out.push(OfferEvent::Restore { key, phone });
         }
         out.push(OfferEvent::Restored { key });
@@ -73,7 +88,7 @@ struct Oracle {
     restore: bool,
     ended: bool,
     /// An apply's `changed` end: the `seen` it names.
-    offer: Option<ContentDigest>,
+    offer: Option<PhoneRead>,
     decision: Option<Decision>,
 }
 

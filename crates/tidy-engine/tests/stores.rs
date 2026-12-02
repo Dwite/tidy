@@ -125,7 +125,10 @@ fn journal_contract(j: &dyn Journals) {
     );
     // Review of PR 17 (second round), P2-5: a decision lands only on the journal whose offer
     // it names, checked on the bytes the store appends to.
-    let seen = |n: &str| ContentDigest::from_hex(&n.repeat(32)).unwrap();
+    let seen = |n: &str| tidy_core::PhoneRead {
+        content: ContentDigest::from_hex(&n.repeat(32)).unwrap(),
+        grid: tidy_core::GridDigest::from_hex(&"05".repeat(32)).unwrap(),
+    };
     j.begin(&udid(), &apply("o1"), &intent()).unwrap();
     j.append(&udid(), &apply("o1"), &Record::Changed { seen: seen("09") })
         .unwrap();

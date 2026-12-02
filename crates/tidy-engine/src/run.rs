@@ -40,9 +40,10 @@
 //!   (written before that apply's end line). Its `seen` never changes: a Restore sends only over
 //!   the phone state the human was shown with the offer.
 //! - An [`Approval`] binds the phone it was made for, the approved draft (a digest of its
-//!   canonical form and pins), and the content of the phone state the human planned on. A
-//!   request for another phone is refused; a look that finds other content is drift, also
-//!   after the session took the new read: only a fresh approval sends.
+//!   canonical form and pins), and the phone state the human planned on: its content and its
+//!   grid ([`PhoneRead`]). A request for another phone is refused; a look that finds other
+//!   content or another grid is drift, also after the session took the new read: only a fresh
+//!   approval sends. A Restore offer's `seen` is a [`PhoneRead`] too.
 //!
 //! Waits use `tokio::time`, so tests run on tokio's paused clock with no real sleep.
 
@@ -130,29 +131,30 @@ pub struct RestoreRequest {
 }
 
 /// What a human approved for a write: the phone, the draft as they saw it (a digest of its
-/// canonical form and pins), and the content of the phone state it was planned on (the
-/// session's base). Make it when the human approves, never later, in the process that runs the
+/// canonical form and pins), and the phone state it was planned on (the session's base: its
+/// content and grid, [`Session::observed`]). Make it when the human approves, never later, in the process that runs the
 /// write: the draft digest is valid in that process only.
 ///
 /// The write refuses another phone ([`AbortReason::OtherDevice`]), a draft that is not the
 /// approved one any more ([`AbortReason::PlanChanged`]), and a phone that holds other content
-/// ([`AbortReason::Drift`], unless `force`), also on a retry after a drift refreshed the
+/// or another grid ([`AbortReason::Drift`], unless `force`), also on a retry after a drift refreshed the
 /// session: a refresh never makes an old approval valid again. All three are checked at the
 /// look and again right before the send. `Debug` shows the UDID's length and the digests.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Approval {
     udid: Udid,
     draft: DraftDigest,
-    base: ContentDigest,
+    base: PhoneRead,
 }
 
 impl Approval {
-    /// The approval of `session`'s draft for the phone `udid`, on the session's base.
+    /// The approval of `session`'s draft for the phone `udid`, on the session's base: the
+    /// content and the grid of its last read.
     pub fn of(udid: &Udid, session: &Session) -> Self {
         Self {
             udid: udid.clone(),
             draft: DraftDigest::of(session.layout()),
-            base: session.base_reply().content_digest(),
+            base: session.observed(),
         }
     }
 
@@ -161,8 +163,8 @@ impl Approval {
         &self.udid
     }
 
-    /// The content of the phone state the draft was planned on.
-    pub fn base(&self) -> ContentDigest {
+    /// The phone state the draft was planned on: content and grid.
+    pub fn base(&self) -> PhoneRead {
         self.base
     }
 }
@@ -256,9 +258,10 @@ impl RestoreOffer {
         &self.backup
     }
 
-    /// The content of the phone state shown with the offer: the last read of the failed apply's
-    /// settle window. A Restore refuses a phone that holds anything else.
-    pub fn seen(&self) -> ContentDigest {
+    /// The phone state shown with the offer, content and grid: the last read of the failed
+    /// apply's settle window. A Restore refuses a phone that holds anything else, another grid
+    /// included.
+    pub fn seen(&self) -> PhoneRead {
         self.key.seen
     }
 
@@ -317,9 +320,18 @@ pub struct Report {
     conflicts: Vec<Conflict>,
     difference: Vec<Mismatch>,
     restore: Option<RestoreOffer>,
+    last_read: Option<PhoneRead>,
 }
 
 impl Report {
+    /// The newest read of the phone this write judged while it was the phone's last answer:
+    /// the last readback of its window, or the look that found the target already there. What
+    /// the outcome stands for as the phone's state; a later read that shows another state
+    /// makes the outcome history. `None` when no such read was made.
+    pub fn last_read(&self) -> Option<PhoneRead> {
+        self.last_read
+    }
+
     /// Edits the session could not keep when it took the phone's state: at the look before the
     /// write, and at the end.
     pub fn conflicts(&self) -> &[Conflict] {
@@ -359,6 +371,7 @@ impl fmt::Debug for Report {
             .field("conflicts", &self.conflicts.len())
             .field("difference", &self.difference.len())
             .field("restore", &self.restore)
+            .field("last_read", &self.last_read)
             .finish()
     }
 }
@@ -831,6 +844,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             match session.readback_after_apply(&reply, grid.clone(), held) {
                 Ok(_) => {
                     self.matched = true;
+                    self.newest = Some((reply, grid.clone()));
                     return Ok(None);
                 }
                 // Another answer came between the match and its use: read again.
@@ -855,7 +869,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             Ok((_, c)) => c,
             Err(e) => return (false, Err(AbortReason::Unreadable(e))),
         };
-        let drift = reply.content_digest() != approved.base;
+        let drift = PhoneRead::of(reply, grid) != approved.base;
         let changed = !conflicts.is_empty() || DraftDigest::of(session.layout()) != approved.draft;
         self.before_canon = Some(canon(session.base()));
         self.conflicts.extend(conflicts);
@@ -880,7 +894,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         };
         let asked = OfferEvent::Restore {
             key: offer.key,
-            phone: Some(reply.content_digest()),
+            phone: Some(PhoneRead::of(reply, grid)),
         };
         let drift = offer::next(state, asked) == Err(Refusal::Drift);
         match Session::read(reply, grid.clone(), &Looks::new()) {
@@ -1078,7 +1092,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             // apply's `changed` end names the newest read: the window is complete and every read
             // of it succeeded, or the step would not close the journal.
             Mark::End(ended) => {
-                let seen = self.newest.as_ref().map(|(r, _)| r.content_digest());
+                let seen = self.newest.as_ref().map(|(r, g)| PhoneRead::of(r, g));
                 feed(
                     self.stores.journals,
                     udid,
@@ -1115,7 +1129,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
     ///   that reply is the state the human saw, and the backup is the content they approved.
     ///   Else [`AbortReason::Drift`] or [`AbortReason::PlanChanged`].
     fn recheck(&mut self) -> Option<AbortReason> {
-        let Some(before) = self.before.clone() else {
+        let (Some(before), Some(grid)) = (self.before.clone(), self.grid.clone()) else {
             return Some(AbortReason::PlanChanged);
         };
         let look = self.dev.looks().look_of(&before);
@@ -1135,7 +1149,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                 // phone still the state it showed.
                 let asked = OfferEvent::Restore {
                     key: offer.key,
-                    phone: Some(before.content_digest()),
+                    phone: Some(PhoneRead::of(&before, &grid)),
                 };
                 match offer_state(self.stores.journals, &self.p.udid, &offer.source)
                     .map(|state| offer::next(&state, asked))
@@ -1271,6 +1285,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                 .collect(),
             _ => Vec::new(),
         };
+        let last_read = self.newest.as_ref().map(|(r, g)| PhoneRead::of(r, g));
         Report {
             outcome,
             store_error: self.store_error,
@@ -1281,6 +1296,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             conflicts: self.conflicts,
             difference: self.difference,
             restore,
+            last_read,
         }
     }
 }
@@ -1575,7 +1591,7 @@ fn end_journal(
 ) -> Result<(), StoreError> {
     let last = match seen {
         Observed::Phone(reads) => match reads.last() {
-            Some(Readback::Read(r)) => Some(r.content),
+            Some(Readback::Read(r)) => Some(*r),
             _ => None,
         },
         _ => None,

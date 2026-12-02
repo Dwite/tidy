@@ -1348,7 +1348,11 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
         &BackupId::parse("qzk/phone").expect_err("not a file name"),
     );
     // The offer lifecycle: ids and hashes only.
-    let changed = [intent.clone(), Record::Changed { seen: target }];
+    let seen = tidy_core::PhoneRead {
+        content: target,
+        grid: w.grid.digest(),
+    };
+    let changed = [intent.clone(), Record::Changed { seen }];
     let state = tidy_core::OfferState::of(&changed);
     shown.add("OfferState", &state);
     let offer = state.open().expect("an open offer").clone();
@@ -1356,7 +1360,10 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
     shown.add("OfferKey", &offer.key);
     let event = tidy_core::OfferEvent::Restore {
         key: offer.key,
-        phone: Some(before),
+        phone: Some(tidy_core::PhoneRead {
+            content: before,
+            ..seen
+        }),
     };
     shown.add("OfferEvent", &event);
     let drift = tidy_core::offer::next(&state, event).expect_err("the phone changed");
