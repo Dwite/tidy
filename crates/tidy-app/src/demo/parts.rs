@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use tidy_core::Written;
 use tidy_sim::SbState;
-use tidy_sim::model::{Icon, IconKind, Page, Slot, Widget};
+use tidy_sim::model::{Footprint, Icon, IconKind, Page, Slot, Widget};
 
 /// A field of the sim that changed and that no part of a send covers: a send is not meant to
 /// change it (the phone's identity, its grid, its installed apps).
@@ -48,11 +48,6 @@ pub fn changed(before: &SbState, after: &SbState) -> (BTreeSet<Written>, BTreeSe
     not_written(*ios_version == before.ios_version, "ios_version");
     not_written(*grid == before.grid, "grid");
     not_written(*apps == before.apps, "apps");
-    // The web items the phone knows, on the screen or not: which of them are on the screen is
-    // the read's list.
-    if *web_items != before.web_items || *unreported_web != before.unreported_web {
-        parts.insert(Written::Items);
-    }
     icons(&before.dock, dock, &mut parts);
     if pages.len() != before.pages.len() {
         parts.insert(Written::Items);
@@ -60,6 +55,15 @@ pub fn changed(before: &SbState, after: &SbState) -> (BTreeSet<Written>, BTreeSe
     for (a, b) in before.pages.iter().zip(pages) {
         page(a, b, &mut parts);
     }
+    // The web items the phone knows, on the screen or not. They move between these lists only
+    // when a web item goes on or off the screen, which the read's list shows. A change with the
+    // screen the same is one no read shows and no part names.
+    let screen = parts.contains(&Written::Items);
+    not_written(screen || *web_items == before.web_items, "web_items");
+    not_written(
+        screen || *unreported_web == before.unreported_web,
+        "unreported_web",
+    );
     (parts, other)
 }
 
@@ -128,7 +132,10 @@ fn icon(a: &Icon, b: &Icon, parts: &mut BTreeSet<Written>) {
                 uid,
                 chosen,
             } = y;
-            if *footprint != x.footprint || *stack != x.stack || *uid != x.uid {
+            // The cells the widget takes, from its `gridSize`, which `raw` holds and a read
+            // shows. Named field by field: a field added here needs its part.
+            let Footprint { w, h } = *footprint;
+            if (w, h) != (x.footprint.w, x.footprint.h) || *stack != x.stack || *uid != x.uid {
                 parts.insert(Written::Items);
             }
             if *chosen != x.chosen {
