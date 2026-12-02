@@ -373,6 +373,8 @@ impl Journals for FileStore {
             f.sync_all()
         })();
         let linked = written.map_err(StoreError::from).and_then(|()| {
+            #[cfg(all(test, unix))]
+            tests::before_write_root_check();
             self.check_root()?;
             std::fs::hard_link(&tmp, &path).map_err(StoreError::from)
         });
@@ -391,6 +393,8 @@ impl Journals for FileStore {
         let mut f = private_options().read(true).write(true).open(&path)?;
         let bytes = read_all(&mut f)?;
         let at = append_point(&bytes, record)?;
+        #[cfg(all(test, unix))]
+        tests::before_write_root_check();
         self.check_root()?;
         if at < bytes.len() {
             f.set_len(at as u64)?;
@@ -452,6 +456,8 @@ impl PinLedger for FileStore {
             f.write_all(book.encode().as_bytes())?;
             f.sync_all()?;
             drop(f);
+            #[cfg(all(test, unix))]
+            tests::before_write_root_check();
             self.check_root()?;
             std::fs::rename(&tmp, dir.join("pins.ledger")).map_err(StoreError::from)
         })();
@@ -468,12 +474,66 @@ impl PinLedger for FileStore {
 #[cfg(all(test, unix))]
 mod tests {
     use std::cell::RefCell;
+    use std::os::unix::fs::symlink;
+
+    use tidy_core::{Ended, Looks, RawReply, Session, pending};
 
     use super::*;
 
     thread_local! {
         /// Every directory `sync_dir` synced on this thread.
         pub(super) static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static BEFORE_WRITE_ROOT_CHECK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Retarget the root link after the initial check without timing another thread.
+    pub(super) fn before_write_root_check() {
+        let hook = BEFORE_WRITE_ROOT_CHECK.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    struct RootLink(PathBuf);
+
+    impl RootLink {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(temp_name("tidy-engine-root-link"));
+            std::fs::create_dir(&path).unwrap();
+            let base = Self(path);
+            std::fs::create_dir(base.0.join("original")).unwrap();
+            std::fs::create_dir(base.0.join("other")).unwrap();
+            symlink(base.0.join("original"), base.0.join("alias")).unwrap();
+            base
+        }
+
+        fn store(&self) -> FileStore {
+            FileStore::new(self.0.join("alias")).unwrap()
+        }
+
+        fn original(&self) -> FileStore {
+            FileStore::new(self.0.join("original")).unwrap()
+        }
+
+        fn retarget_before_write(&self) {
+            let alias = self.0.join("alias");
+            let replacement = self.0.join("replacement");
+            symlink(self.0.join("other"), &replacement).unwrap();
+            BEFORE_WRITE_ROOT_CHECK.set(Some(Box::new(move || {
+                std::fs::rename(replacement, alias).unwrap();
+            })));
+        }
+    }
+
+    impl Drop for RootLink {
+        fn drop(&mut self) {
+            BEFORE_WRITE_ROOT_CHECK.take();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn udid() -> Udid {
+        Udid::parse("0000000a-000000000000000b").unwrap()
     }
 
     /// Every directory synced on this thread since the last clear, by its canonical path.
@@ -501,6 +561,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn root_change_during_begin_is_reported() {
+        let root = RootLink::new();
+        let store = root.store();
+        let udid = udid();
+        let _lock = store.try_lock(&udid).unwrap().unwrap();
+        let apply = ApplyId::parse("a1").unwrap();
+
+        root.retarget_before_write();
+        let result = store.begin(&udid, &apply, &intent());
+        assert!(matches!(result, Err(StoreError::RootChanged)), "{result:?}");
+        assert_eq!(
+            root.original().applies(&udid).unwrap(),
+            Vec::<ApplyId>::new()
+        );
+    }
+
+    #[test]
+    fn root_change_during_save_is_reported() {
+        let root = RootLink::new();
+        let store = root.store();
+        let udid = udid();
+        let _lock = store.try_lock(&udid).unwrap().unwrap();
+        let empty = PinBook::new(udid.clone());
+        store.save(&empty).unwrap();
+        let path = root.original().phone(&udid).unwrap().join("pins.ledger");
+        let before = std::fs::read(&path).unwrap();
+
+        let mut icon = plist::Dictionary::new();
+        icon.insert("displayIdentifier".to_owned(), "test.icon".into());
+        let doc = plist::Value::Array(vec![
+            plist::Value::Array(Vec::new()),
+            plist::Value::Array(vec![plist::Value::Dictionary(icon)]),
+        ]);
+        let mut bytes = Vec::new();
+        doc.to_writer_binary(&mut bytes).unwrap();
+        let reply = RawReply::parse(bytes.into()).unwrap();
+        let (session, _) = Session::read(&reply, Arc::default(), &Looks::new()).unwrap();
+        let mut book = empty;
+        book.mark_pending(session.layout());
+        assert!(!book.is_empty());
+
+        root.retarget_before_write();
+        let result = store.save(&book);
+        assert!(matches!(result, Err(StoreError::RootChanged)), "{result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn root_change_during_append_is_reported() {
+        let root = RootLink::new();
+        let store = root.store();
+        let udid = udid();
+        let _lock = store.try_lock(&udid).unwrap().unwrap();
+        let apply = ApplyId::parse("a1").unwrap();
+        store.begin(&udid, &apply, &intent()).unwrap();
+        let path = root.original().journal_path(&udid, &apply).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        root.retarget_before_write();
+        let result = store.append(&udid, &apply, &Record::End(Ended::Verified));
+        assert!(matches!(result, Err(StoreError::RootChanged)), "{result:?}");
+        assert!(pending(&root.original().records(&udid, &apply).unwrap()).is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
     /// Review round 2 (PR 14), finding 6: a parent was synced only by the call that made its
     /// child, so a process that died between the two left a name the next one took as durable.
     /// Every `begin` syncs the whole chain up to the root's parent, on every call.
@@ -509,7 +635,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("tidy-engine-chain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("store");
-        let udid = Udid::parse("0000000a-000000000000000b").unwrap();
+        let udid = udid();
         FileStore::new(&root)
             .unwrap()
             .begin(&udid, &ApplyId::parse("a1").unwrap(), &intent())
@@ -544,7 +670,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("tidy-engine-nest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("a").join("b").join("store");
-        let udid = Udid::parse("0000000a-000000000000000b").unwrap();
+        let udid = udid();
         FileStore::new(&root)
             .unwrap()
             .begin(&udid, &ApplyId::parse("a1").unwrap(), &intent())
