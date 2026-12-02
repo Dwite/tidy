@@ -19,10 +19,11 @@ use common::{
     restore_on, session,
 };
 use tidy_core::{
-    AbortReason, ApplyConfig, CanonKey, Cell, Device, DeviceError, Ended, FailKind, Op, Outcome,
-    PinStatus, PitfallHint, Record, Recovery, Storage, Tolerance, Unproven, canon, fingerprint,
+    AbortReason, ApplyConfig, CanonKey, Cell, Device, DeviceError, Ended, FailKind, JournalError,
+    Op, Outcome, PinBookError, PinStatus, PitfallHint, Record, Recovery, Storage, Tolerance,
+    Unproven, canon, fingerprint,
 };
-use tidy_engine::{Journals, Locks, PinLedger, Report, RestoreOffer};
+use tidy_engine::{Journals, Locks, PinLedger, Report, RestoreOffer, StoreError};
 use tidy_sim::{Faults, Icon, Quirks, SimDevice, Slot, WireEvent};
 
 /// Move one app to another page: a write every profile takes.
@@ -387,6 +388,32 @@ async fn a_corrupt_pin_ledger_blocks_writes() {
     let r = b.run(&p, &mut s).await;
     assert_eq!(r.outcome, Outcome::Aborted(AbortReason::PinLedger));
     assert_eq!(p.sends(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_pin_book_blocks_restore_with_its_version() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
+    let u = p.udid();
+    let body = format!("tidy-pins-1 {}\n", u.as_str());
+    let mut line = format!("{body}sum ");
+    for byte in Sha256::digest(body.as_bytes()) {
+        write!(line, "{byte:02x}").unwrap();
+    }
+    line.push('\n');
+    b.store.set_pins_text(&u, &line);
+
+    let r = b.restore(&p, offer).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::PinLedger));
+    assert_eq!(
+        r.store_error,
+        Some(StoreError::Pins(PinBookError::UnsupportedVersion(1)))
+    );
+    assert_eq!(p.send_calls(), 1, "only the original apply was sent");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1004,8 +1031,58 @@ async fn an_apply_cut_short_before_the_send_recovers_as_not_applied() {
     let rec = b.recover(&p).await;
     assert_eq!(rec[0].outcome, Outcome::NotApplied);
     // Every read of the settle window was the state before.
-    let c = ApplyConfig::default();
-    assert_eq!(start.elapsed(), c.first_delay + c.interval * 5);
+    assert_eq!(start.elapsed(), cfg(2).interval * 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_waits_for_six_successful_reads_from_the_intent() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    let live = ApplyConfig {
+        first_delay: Duration::from_millis(29),
+        interval: Duration::from_millis(17),
+        ..cfg(6)
+    };
+    b.run_with(&p, &mut s, live, Some(7)).await.unwrap_err();
+    let u = p.udid();
+    let a = &b.store.applies(&u).unwrap()[0];
+    let pending = || tidy_core::pending(&b.store.records(&u, a).unwrap());
+    assert_eq!(pending().unwrap().settle, live.settle_policy());
+
+    let caller = ApplyConfig {
+        first_delay: Duration::from_millis(41),
+        interval: Duration::from_millis(43),
+        deadline: Duration::from_millis(89),
+        ..cfg(1)
+    };
+    let before = p.reads();
+    p.hooks()
+        .stall_reads
+        .push(usize::try_from(before).unwrap() + 6);
+    let start = tokio::time::Instant::now();
+    let rec = tidy_engine::recover(&p, &b.stores(), &u, &caller)
+        .await
+        .unwrap();
+    assert_eq!(
+        p.reads() - before,
+        6,
+        "recovery must try all six stored reads"
+    );
+    assert_eq!(start.elapsed(), live.interval * 6 + caller.deadline);
+    assert!(!rec[0].closed);
+    assert!(pending().is_some());
+
+    let start = tokio::time::Instant::now();
+    let rec = tidy_engine::recover(&p, &b.stores(), &u, &caller)
+        .await
+        .unwrap();
+    assert_eq!(p.reads() - before, 12);
+    assert_eq!(start.elapsed(), live.interval * 6);
+    assert!(rec[0].closed);
+    assert!(verified(&rec[0].outcome));
+    assert!(pending().is_none());
+    assert_eq!(p.send_calls(), 1);
 }
 
 /// The limit of exact evidence: on a profile that resets a stack's selection on every write
@@ -1060,7 +1137,7 @@ async fn review_recovery_waits_for_a_write_that_shows_late() {
     let mut s = drafted(&p).await;
     let target = s.layout().clone();
     let b = Bench::new();
-    b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
+    b.run_with(&p, &mut s, cfg(3), Some(7)).await.unwrap_err();
     let rec = b.recover(&p).await;
     assert!(verified(&rec[0].outcome), "{:?}", rec[0].outcome);
     let now = session(&p).await;
@@ -1111,7 +1188,7 @@ async fn review3_recovery_checks_identity_after_the_last_read() {
     let b = Bench::new();
     b.run_with(&p, &mut s, cfg(2), Some(7)).await.unwrap_err();
     let next = usize::try_from(p.reads()).unwrap() + 1;
-    let last = next + usize::from(ApplyConfig::default().readbacks) - 1;
+    let last = next + usize::from(cfg(2).readbacks) - 1;
     p.hooks().before_read.push((
         last,
         Box::new(|d| d.state_mut().udid = "00000001-0000000000000000".to_owned()),
@@ -1173,7 +1250,7 @@ async fn recovery_reads_past_a_failure_and_a_mismatch_without_closing() {
     assert!(!rec[0].closed && rec[0].offer.is_none());
     assert_eq!(
         p.reads(),
-        u64::try_from(before).unwrap() + u64::from(ApplyConfig::default().readbacks)
+        u64::try_from(before).unwrap() + u64::from(cfg(2).readbacks)
     );
     assert_eq!(p.send_calls(), 1);
 }
@@ -1221,6 +1298,127 @@ async fn a_corrupt_journal_blocks_writes_and_stays_open() {
         b.run(&p, &mut s2).await.outcome,
         Outcome::Aborted(AbortReason::Unresolved)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_journal_blocks_a_new_apply_with_its_version() {
+    let p = phone(Quirks::ios26_6());
+    let mut s = drafted(&p).await;
+    let b = Bench::new();
+    let u = p.udid();
+    let a = common::apply_id();
+    // A checksummed intent in the v4 format, which had no settle policy.
+    let old = format!(
+        "tidy-journal-4 intent apply b {} {} {} {} 0 hidden-pages #2abb24aa761a06ad\n",
+        "07".repeat(32),
+        "01".repeat(32),
+        "02".repeat(32),
+        "05".repeat(32)
+    );
+    b.store.set_journal_bytes(&u, &a, old.as_bytes().to_vec());
+
+    let r = b.run(&p, &mut s).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Unresolved));
+    assert_eq!(
+        r.store_error,
+        Some(StoreError::Journal(JournalError::UnsupportedVersion(4)))
+    );
+    let rec = b.recover(&p).await;
+    assert_eq!(rec.len(), 1);
+    assert!(!rec[0].closed);
+    assert_eq!(rec[0].store_error, r.store_error);
+    assert_eq!(p.send_calls(), 0);
+    assert!(b.backups.is_empty());
+    assert_eq!(
+        b.store.journal_bytes(&u, &a).as_deref(),
+        Some(old.as_bytes())
+    );
+}
+
+#[cfg(unix)]
+mod root_change {
+    use std::{fs, path::PathBuf};
+
+    use super::*;
+    use tidy_core::{PinBook, Udid};
+    use tidy_engine::{ApplyId, FileStore, MemBackups, Stores, WriteLock};
+
+    /// Move the configured root out of the way for the pin save just after the durable intent.
+    struct MovedRoot {
+        store: FileStore,
+        path: PathBuf,
+    }
+
+    impl Locks for MovedRoot {
+        fn try_lock(&self, u: &Udid) -> Result<Option<WriteLock>, StoreError> {
+            self.store.try_lock(u)
+        }
+    }
+
+    impl Journals for MovedRoot {
+        fn begin(&self, u: &Udid, a: &ApplyId, r: &Record) -> Result<(), StoreError> {
+            self.store.begin(u, a, r)
+        }
+
+        fn append(&self, u: &Udid, a: &ApplyId, r: &Record) -> Result<(), StoreError> {
+            self.store.append(u, a, r)
+        }
+
+        fn records(&self, u: &Udid, a: &ApplyId) -> Result<Vec<Record>, StoreError> {
+            self.store.records(u, a)
+        }
+
+        fn applies(&self, u: &Udid) -> Result<Vec<ApplyId>, StoreError> {
+            self.store.applies(u)
+        }
+    }
+
+    impl PinLedger for MovedRoot {
+        fn load(&self, u: &Udid) -> Result<PinBook, StoreError> {
+            self.store.load(u)
+        }
+
+        fn save(&self, book: &PinBook) -> Result<(), StoreError> {
+            let path = self.path.join("store");
+            let moved = self.path.join("moved");
+            fs::rename(&path, &moved).unwrap();
+            let result = self.store.save(book);
+            // Even if the old root is accessible again, the runner must leave the intent open.
+            fs::rename(&moved, &path).unwrap();
+            result
+        }
+    }
+
+    impl Drop for MovedRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_root_change_leaves_the_intent_pending_and_sends_nothing() {
+        let p = phone(Quirks::ios26_6());
+        let mut s = drafted(&p).await;
+        let path = std::env::temp_dir().join(format!("tidy-runner-root-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let store = MovedRoot {
+            store: FileStore::new(path.join("store")).unwrap(),
+            path,
+        };
+        let backups = MemBackups::new();
+        let stores = Stores::new(&backups, &store);
+
+        let r = apply_on(&p, &stores, &mut s, cfg(2)).await;
+        assert_eq!(p.send_calls(), 0);
+        let u = p.udid();
+        let applies = store.applies(&u).unwrap();
+        assert_eq!(applies.len(), 1);
+        assert!(
+            tidy_core::pending(&store.records(&u, &applies[0]).unwrap()).is_some(),
+            "a root change must leave the durable intent open"
+        );
+        assert_eq!(r.store_error, Some(StoreError::RootChanged));
+    }
 }
 
 // ---- deadlines -----------------------------------------------------------------------------------

@@ -162,6 +162,7 @@ const COVERED: &[&str] = &[
     "ReplayRefused",
     "Replayed",
     "Seen",
+    "SettlePolicy",
     "Session",
     "Source",
     "Storage",
@@ -1313,6 +1314,7 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
         grid: w.grid.digest(),
         pins_only: false,
         limits: vec![tidy_core::Unverifiable::HiddenPages],
+        settle: cfg.settle_policy(),
     };
     shown.add("Record", &intent);
     let line = intent.encode();
@@ -1323,11 +1325,16 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
         &decode_journal(b"qzk not a journal\n").expect_err("not a journal"),
     );
     shown.add_display(
+        "JournalError",
+        &tidy_core::JournalError::UnsupportedVersion(4),
+    );
+    shown.add_display(
         "BadBackupId",
         &BackupId::parse("qzk/phone").expect_err("not a file name"),
     );
     let open = pending(&[intent]).expect("an open intent");
     shown.add("Pending", &open);
+    shown.add("SettlePolicy", &open.settle);
     let read = PhoneRead {
         content: target,
         grid: w.grid.digest(),
@@ -1338,7 +1345,7 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
     shown.add("Readback", &Readback::Unreadable);
     let seen = Observed::Phone(window);
     shown.add("Observed", &seen);
-    let (closed, _) = reconcile(&open, &seen, &cfg);
+    let (closed, _) = reconcile(&open, &seen);
     assert!(matches!(closed, Outcome::Verified { .. }), "{closed:?}");
     shown.add("Outcome", &closed);
 
@@ -1366,6 +1373,10 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
     shown.add_display(
         "PinBookError",
         &PinBook::decode(&udid, "qzk not a pin book\n").expect_err("corrupt"),
+    );
+    shown.add_display(
+        "PinBookError",
+        &tidy_core::PinBookError::UnsupportedVersion(1),
     );
 }
 

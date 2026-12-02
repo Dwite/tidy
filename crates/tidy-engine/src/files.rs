@@ -15,6 +15,11 @@
 //!   it back.
 //! - `<root>/<phone>/pins.ledger`: a new temp file, synced, then renamed over the old one.
 //!
+//! A store resolves its configured root when it opens. The lock and all store files use
+//! that canonical path. If the configured path stops resolving to the same directory,
+//! store operations fail closed. Unix checks the device and inode of the open root directory.
+//! Windows checks the canonical path and cannot detect a replacement at that same path.
+//!
 //! Durability. On Unix a record is synced (`fsync`) before `begin` or `append` returns. `begin`,
 //! the pin book's `save` and a new key also sync every directory from the one that holds the new
 //! name up to the file system's root (by the canonical path), each time, not only when the call
@@ -34,7 +39,11 @@
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
@@ -49,7 +58,10 @@ const MAX_FILE: u64 = 1 << 20;
 /// root only: a path may name the user, and a caller may put a UDID in it.
 #[derive(Clone)]
 pub struct FileStore {
+    configured_root: PathBuf,
     root: PathBuf,
+    #[cfg(unix)]
+    root_dir: Arc<File>,
 }
 
 impl std::fmt::Debug for FileStore {
@@ -57,14 +69,49 @@ impl std::fmt::Debug for FileStore {
         write!(
             f,
             "FileStore {{ root: <{} bytes> }}",
-            self.root.as_os_str().len()
+            self.configured_root.as_os_str().len()
         )
     }
 }
 
 impl FileStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    /// Open the store, creating missing directories. Keep this store or a clone for all
+    /// operations under its write lock.
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let configured_root = std::path::absolute(root.into())?;
+        private_dirs(&configured_root)?;
+        let root = std::fs::canonicalize(&configured_root)?;
+        #[cfg(unix)]
+        let root_dir = Arc::new(File::open(&root)?);
+        let store = Self {
+            configured_root,
+            root,
+            #[cfg(unix)]
+            root_dir,
+        };
+        store.check_root()?;
+        Ok(store)
+    }
+
+    fn check_root(&self) -> Result<(), StoreError> {
+        let current =
+            std::fs::canonicalize(&self.configured_root).map_err(|_| StoreError::RootChanged)?;
+        if current != self.root {
+            return Err(StoreError::RootChanged);
+        }
+        let current = std::fs::symlink_metadata(current).map_err(|_| StoreError::RootChanged)?;
+        if !current.is_dir() {
+            return Err(StoreError::RootChanged);
+        }
+        #[cfg(unix)]
+        {
+            // The open directory also prevents reuse of its inode while this store lives.
+            let opened = self.root_dir.metadata()?;
+            if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+                return Err(StoreError::RootChanged);
+            }
+        }
+        Ok(())
     }
 
     /// The directory of `udid`: an opaque name, see the module docs.
@@ -99,6 +146,7 @@ impl FileStore {
     /// its name only if no key is there. A phone directory is only ever made after the key is
     /// linked and synced, so a phone directory with no key means the key was lost.
     fn device_key(&self) -> Result<[u8; 32], StoreError> {
+        self.check_root()?;
         let path = self.root.join("device-key");
         if let Some(bytes) = read_capped(&path)? {
             return key_of(&bytes);
@@ -114,13 +162,14 @@ impl FileStore {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|_| StoreError::Io(io::ErrorKind::Other))?;
         let tmp = self.root.join(temp_name("device-key"));
-        let made = (|| {
+        let made = (|| -> Result<(), StoreError> {
             let mut f = private_options().write(true).create_new(true).open(&tmp)?;
             f.write_all(&key)?;
             f.write_all(&key_check(&key))?;
             f.sync_all()?;
+            self.check_root()?;
             match std::fs::hard_link(&tmp, &path) {
-                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e.into()),
                 _ => Ok(()),
             }
         })();
@@ -300,7 +349,10 @@ impl Locks for FileStore {
             .truncate(false)
             .open(dir.join("write.lock"))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(WriteLock::new(file))),
+            Ok(()) => {
+                self.check_root()?;
+                Ok(Some(WriteLock::new(file)))
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -320,10 +372,13 @@ impl Journals for FileStore {
             f.write_all(record.encode().as_bytes())?;
             f.sync_all()
         })();
-        let linked = written.and_then(|()| std::fs::hard_link(&tmp, &path));
+        let linked = written.map_err(StoreError::from).and_then(|()| {
+            self.check_root()?;
+            std::fs::hard_link(&tmp, &path).map_err(StoreError::from)
+        });
         let _ = std::fs::remove_file(&tmp);
         match linked {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(StoreError::Exists),
+            Err(StoreError::Io(io::ErrorKind::AlreadyExists)) => return Err(StoreError::Exists),
             r => r?,
         }
         #[cfg(unix)]
@@ -336,6 +391,7 @@ impl Journals for FileStore {
         let mut f = private_options().read(true).write(true).open(&path)?;
         let bytes = read_all(&mut f)?;
         let at = append_point(&bytes, record)?;
+        self.check_root()?;
         if at < bytes.len() {
             f.set_len(at as u64)?;
         }
@@ -391,12 +447,13 @@ impl PinLedger for FileStore {
         private_dirs(&dir)?;
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".pins-{}-{n}.tmp", std::process::id()));
-        let written = (|| {
+        let written = (|| -> Result<(), StoreError> {
             let mut f = private_options().write(true).create_new(true).open(&tmp)?;
             f.write_all(book.encode().as_bytes())?;
             f.sync_all()?;
             drop(f);
-            std::fs::rename(&tmp, dir.join("pins.ledger"))
+            self.check_root()?;
+            std::fs::rename(&tmp, dir.join("pins.ledger")).map_err(StoreError::from)
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -440,6 +497,7 @@ mod tests {
             grid: tidy_core::GridDigest::from_hex(&"05".repeat(32)).unwrap(),
             pins_only: false,
             limits: vec![tidy_core::Unverifiable::HiddenPages],
+            settle: tidy_core::ApplyConfig::default().settle_policy(),
         }
     }
 
@@ -453,10 +511,11 @@ mod tests {
         let root = base.join("store");
         let udid = Udid::parse("0000000a-000000000000000b").unwrap();
         FileStore::new(&root)
+            .unwrap()
             .begin(&udid, &ApplyId::parse("a1").unwrap(), &intent())
             .unwrap();
         // Another process: every directory is there, and it made none of them.
-        let f = FileStore::new(&root);
+        let f = FileStore::new(&root).unwrap();
         let journal = f.journal_dir(&udid).unwrap();
         SYNCED.with(|s| s.borrow_mut().clear());
         f.begin(&udid, &ApplyId::parse("a2").unwrap(), &intent())
@@ -487,10 +546,12 @@ mod tests {
         let root = base.join("a").join("b").join("store");
         let udid = Udid::parse("0000000a-000000000000000b").unwrap();
         FileStore::new(&root)
+            .unwrap()
             .begin(&udid, &ApplyId::parse("a1").unwrap(), &intent())
             .unwrap();
         SYNCED.with(|s| s.borrow_mut().clear());
         FileStore::new(&root)
+            .unwrap()
             .begin(&udid, &ApplyId::parse("a2").unwrap(), &intent())
             .unwrap();
         let synced = synced_dirs();
@@ -502,6 +563,7 @@ mod tests {
         // The pin book and a new key sync the same chain.
         SYNCED.with(|s| s.borrow_mut().clear());
         FileStore::new(&root)
+            .unwrap()
             .save(&PinBook::new(udid.clone()))
             .unwrap();
         let synced = synced_dirs();
@@ -511,7 +573,7 @@ mod tests {
         );
         let fresh = base.join("c").join("d").join("store");
         SYNCED.with(|s| s.borrow_mut().clear());
-        FileStore::new(&fresh).device_key().unwrap();
+        FileStore::new(&fresh).unwrap().device_key().unwrap();
         let synced = synced_dirs();
         assert!(
             synced.contains(&std::fs::canonicalize(&base).unwrap()),

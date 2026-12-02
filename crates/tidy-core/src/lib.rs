@@ -97,7 +97,7 @@ pub use pins::{PagePins, PinBook, PinBookError};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{ContentDigest, DecodeLimits, RawDict, RawError, RawMessage, RawReply};
 pub use session::Session;
-pub use settle::{SettleWindow, judge};
+pub use settle::{SettlePolicy, SettleWindow, judge};
 pub use text::PrivateText;
 pub use untrusted::{Shown, shown};
 pub use validate::{

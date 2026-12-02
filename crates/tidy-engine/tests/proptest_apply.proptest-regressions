@@ -8,3 +8,4 @@ cc c5a2ab80c3436060c5a35cd3aeb978d61f7c2fb2ff0e0af88ea2895439b9c937 # shrinks to
 cc 42f6eedce9d3c2d333ab7df0c2e185d57bb34ed482c2dee589362afe2bf5bc28 # shrinks to q = 0, moves = [(49, 1, 0), (6, 1, 3)]
 cc a624a356c8caa3c243d1b8eea815148af916241264f351ca44755580d8ee1db3 # shrinks to q = 0, moves = [(0, 0, 0)], script = StalledSend
 cc 99f5bbd4eadd69f9f9ed87b0374b30d6f1a65b2aa603c3436c108c9ba9da589a # shrinks to q = 0, moves = [(18, 5, 0)], script = UserEdit
+cc 8a4a29085a18228ae4e5e6ea645e387c48edc09bee0756f530f935e52982eae8 # shrinks to q = 1, moves = [(31, 1, 0)], script = UserEdit

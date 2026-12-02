@@ -34,6 +34,7 @@
 //!   is still what goes out. If not, it answers [`Event::Withheld`]: nothing left the host, and
 //!   the apply ends with the reason.
 
+use std::num::NonZeroU8;
 use std::time::Duration;
 
 use crate::compare::{Tolerance, Unproven, Unverifiable};
@@ -43,14 +44,15 @@ use crate::inventory::InventoryError;
 use crate::journal::{Ended, WriteKind};
 use crate::layout::ReadOnly;
 use crate::payload::PayloadError;
-use crate::settle::{SettleWindow, judge};
+use crate::settle::{SettlePolicy, SettleWindow, judge};
 use crate::validate::Rejection;
 
-/// Readback timing, the I/O deadline and the drift switch.
+/// Readback timing, the I/O deadline and the drift switch. Use the same config for every
+/// transition of an apply and when journaling its intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApplyConfig {
-    /// Readbacks after a send, at least 1 (P24): the settle window, read whole. Recovery reads
-    /// as often, over the same window, before it closes a journal.
+    /// Readbacks after a send (P24). Zero means one read. Persist the effective value with
+    /// [`Self::settle_policy`] so recovery uses the same window.
     pub readbacks: u8,
     /// Wait before the first readback.
     pub first_delay: Duration,
@@ -62,6 +64,16 @@ pub struct ApplyConfig {
     /// Write over edits made on the phone since the plan's read (drift). It never skips the
     /// identity check, and the draft must still be the approved one. A Restore ignores it.
     pub force: bool,
+}
+
+impl ApplyConfig {
+    /// The effective settle policy. Save it in the intent before the send.
+    pub fn settle_policy(&self) -> SettlePolicy {
+        SettlePolicy {
+            readbacks: NonZeroU8::new(self.readbacks).unwrap_or(NonZeroU8::MIN),
+            interval: self.interval,
+        }
+    }
 }
 
 impl Default for ApplyConfig {
@@ -369,7 +381,8 @@ pub enum ApplyState {
 pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, Effect) {
     use ApplyState as S;
     use Event as E;
-    let tries_max = cfg.readbacks.max(1);
+    let settle = cfg.settle_policy();
+    let tries_max = settle.readbacks.get();
     match (state, event) {
         (S::Approved, E::Start) => (S::Locking, Effect::TakeLock),
         (S::Locking, E::Lock(Lock::Taken)) => (S::Identifying, Effect::Identify),
@@ -454,7 +467,7 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
                 tries: tries + 1,
             },
             Effect::Reopen {
-                after: cfg.interval,
+                after: settle.interval,
             },
         ),
         (S::Reopening { .. }, E::Reopened(Identity::Failed(_))) => left_open(),
@@ -466,7 +479,7 @@ pub fn step(state: ApplyState, event: Event, cfg: &ApplyConfig) -> (ApplyState, 
                 (
                     S::ReadingBack { w, seen },
                     Effect::ReadBack {
-                        after: cfg.interval,
+                        after: settle.interval,
                     },
                 )
             } else {

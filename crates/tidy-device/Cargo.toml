@@ -7,6 +7,10 @@ repository.workspace = true
 publish.workspace = true
 description = "tidy device: read-only iPhone access over USB (usbmuxd) through idevice. No write path."
 
+[features]
+# Opt in to the manual read-only USB tests. The default suite uses the simulator.
+usb-read-tests = []
+
 [dependencies]
 tidy-core = { path = "../tidy-core" }
 bytes.workspace = true

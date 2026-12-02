@@ -1,5 +1,6 @@
-//! Read-only runs against a phone on USB. The phone tests are ignored by default; the scratch tests always
-//! run. `cargo test -p tidy-device --test real_phone -- --ignored --nocapture`.
+//! Read-only tests for an unlocked, trusted iPhone on USB. Enable them with
+//! `cargo test -p tidy-device --features usb-read-tests --test real_phone -- --nocapture`.
+//! The default suite runs the simulator and scratch directory tests.
 //!
 //! `probe_the_write_path_without_writing` runs the core pipeline on a real read, offline: parse, decode,
 //! metrics grid, validate, build the payload (never sent), compare the read with itself, and a second read
@@ -29,6 +30,7 @@ use tidy_core::{
     Device, DockTile, Grid, HelperList, METRICS_KEYS, PageUuid, ReadbackPolicy, Session, Source,
     Tile, Verdict, WireFlags, WriteContext, WriteFacts, build_payload, decode_inventory, validate,
 };
+#[cfg(feature = "usb-read-tests")]
 use tidy_device::{BackupStore, IdeviceDevice, read_and_backup};
 
 /// A new private scratch directory outside the checkout. Dropping it removes it, so a failed run leaves
@@ -36,6 +38,7 @@ use tidy_device::{BackupStore, IdeviceDevice, read_and_backup};
 struct Scratch(PathBuf);
 
 impl Scratch {
+    #[cfg(feature = "usb-read-tests")]
     fn new() -> Self {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let workspace = workspace.canonicalize().expect("workspace root");
@@ -114,8 +117,8 @@ fn scratch_inside_the_workspace_is_refused_and_removed() {
     assert!(!base.0.join("s").exists());
 }
 
+#[cfg(feature = "usb-read-tests")]
 #[tokio::test]
-#[ignore = "needs an unlocked, trusted iPhone on USB"]
 async fn read_and_back_up_one_phone() {
     let phone = IdeviceDevice::open(None).await.expect("one phone on USB");
     println!("phone: found");
@@ -262,8 +265,8 @@ fn kind(debug: &str) -> &str {
     debug.split(['(', '{', ' ']).next().unwrap_or("")
 }
 
+#[cfg(feature = "usb-read-tests")]
 #[tokio::test]
-#[ignore = "needs an unlocked, trusted iPhone on USB"]
 async fn probe_the_write_path_without_writing() {
     let phone = IdeviceDevice::open(None).await.expect("one phone on USB");
     println!("phone: found");

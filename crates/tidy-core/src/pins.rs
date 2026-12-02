@@ -18,8 +18,8 @@
 //!   landed (a pin-only change with an uncertain send, G13, or an apply cut short). Before a
 //!   send, every entry and every page of the target, pinned or not, is unknown. Unknown pins
 //!   are never reattached, and while the book holds an unknown entry, no layout is settled.
-//! - A book whose text does not check is [`PinBookError::Corrupt`]. The engine blocks writes
-//!   until a human repairs or deletes it: tidy cannot tell which pins are on the phone.
+//! - A corrupt book or an older format blocks writes. A human checks the phone and keeps the
+//!   old book as evidence. See [`PinBookError`].
 //!
 //! The text holds display ids (app ids), so the engine keeps it in a private file. `Debug`
 //! shows counts only.
@@ -69,6 +69,11 @@ pub enum PinBookError {
     /// The text does not check or parse. Writes stay blocked until it is repaired.
     #[error("the pin book is corrupt")]
     Corrupt,
+    /// The pin book uses an older format. The error reports only the file kind and version.
+    /// Check the phone, then move the book aside and keep it as evidence.
+    /// Plan PR 9 will add a CLI command for this procedure.
+    #[error("unsupported pin book format tidy-pins-{0}")]
+    UnsupportedVersion(u8),
     /// The book is another phone's.
     #[error("the pin book belongs to another phone")]
     OtherPhone,
@@ -89,8 +94,7 @@ fn page_pins(p: &crate::layout::Page) -> PagePins {
     out
 }
 
-/// The second format: every entry names its grid. A book of the first format does not decode
-/// ([`PinBookError::Corrupt`]): its cells name no grid.
+/// The second format: every entry names its grid. The first format has no grid.
 const MAGIC: &str = "tidy-pins-2";
 
 /// The signature and pins of every non-empty page of `l`, in order.
@@ -208,8 +212,8 @@ impl PinBook {
         format!("{body}sum {sum}\n")
     }
 
-    /// The book of `udid` from its text. Anything that does not check is
-    /// [`PinBookError::Corrupt`]; a whole book of another phone is [`PinBookError::OtherPhone`].
+    /// The book of `udid` from its text. Refuses a corrupt book, an older format, or another
+    /// phone's book.
     pub fn decode(udid: &Udid, text: &str) -> Result<Self, PinBookError> {
         let corrupt = PinBookError::Corrupt;
         let body_end = text
@@ -226,12 +230,16 @@ impl PinBook {
             return Err(corrupt);
         }
         let mut lines = body.lines();
-        let owner = lines
+        let (magic, owner) = lines
             .next()
-            .and_then(|h| h.strip_prefix(MAGIC))
-            .and_then(|h| h.strip_prefix(' '))
-            .and_then(|u| Udid::parse(u).ok())
+            .and_then(|h| h.split_once(' '))
             .ok_or(corrupt)?;
+        match magic {
+            MAGIC => {}
+            "tidy-pins-1" => return Err(PinBookError::UnsupportedVersion(1)),
+            _ => return Err(corrupt),
+        }
+        let owner = Udid::parse(owner).map_err(|_| corrupt)?;
         if !owner.same_device(udid) {
             return Err(PinBookError::OtherPhone);
         }
@@ -366,6 +374,57 @@ mod tests {
             PinBook::decode(&other, &book().encode()),
             Err(PinBookError::OtherPhone)
         );
+    }
+
+    #[test]
+    fn an_ambiguous_signature_gets_no_pins() {
+        use std::sync::Arc;
+
+        use crate::id::KeyAlloc;
+        use crate::layout::{Grid, TopForm};
+        use crate::testkit::{icon, page};
+
+        let grid = Arc::new(Grid::default());
+        let mut keys = KeyAlloc::new();
+        let first = page(&mut keys, vec![icon(1)]);
+        let second = page(&mut keys, vec![icon(1)]);
+        let sig = page_fingerprint(&grid, &first);
+        assert_eq!(page_fingerprint(&grid, &second), sig);
+        assert_ne!(first.key(), second.key());
+
+        let mut book = PinBook::new(udid());
+        book.entries.insert(
+            (grid.digest(), sig),
+            Entry {
+                pins: vec![(id(&crate::testkit::name(1)), Cell::new(3).unwrap())],
+                known: true,
+            },
+        );
+        // Decode gives repeated icons distinct anonymous IDs. Give the pin book two pages
+        // with equal signatures directly so the test exercises the uniqueness guard.
+        let read = |pages| {
+            Layout::from_decoded(
+                Arc::clone(&grid),
+                Arc::default(),
+                pages,
+                None,
+                None,
+                None,
+                TopForm::List,
+            )
+        };
+        let single = read(vec![Arc::clone(&first)]);
+        assert_eq!(book.reattach(&single).len(), 1);
+        assert_eq!(book.reattach(&read(vec![first, second])), vec![]);
+    }
+
+    #[test]
+    fn a_book_of_the_first_format_fails_closed() {
+        let body = format!("tidy-pins-1 {}\n", udid().as_str());
+        let sum = hex(&Sha256::digest(body.as_bytes()).into());
+        let error = PinBook::decode(&udid(), &format!("{body}sum {sum}\n")).unwrap_err();
+        assert_eq!(error, PinBookError::UnsupportedVersion(1));
+        assert_eq!(error.to_string(), "unsupported pin book format tidy-pins-1");
     }
 
     #[test]

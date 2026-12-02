@@ -45,9 +45,9 @@ use tidy_core::{
     DecodeError, Device, DeviceError, Effect, Ended, Event, FailKind, Grid, HelperList, Identity,
     Inventory, ItemId, Layout, Lock, Looked, Looks, Mark, Mismatch, Observed, Op, Outcome,
     PageUuid, PhoneRead, PinBook, PinChange, PinMark, PinStatus, Plan, RawReply, Readback,
-    ReadbackPolicy, Record, Recovery, Seen, Sent, Session, SettleWindow, Source, Storage, Udid,
-    Unverifiable, Verdict, Warning, WireFlags, WirePayload, Write, WriteContext, WriteFacts,
-    WriteKind, build_payload, canon, decode_inventory, error_envelope, fingerprint, judge, pending,
+    ReadbackPolicy, Record, Recovery, Seen, Sent, Session, SettlePolicy, SettleWindow, Source,
+    Storage, Udid, Unverifiable, Verdict, Warning, WireFlags, WirePayload, Write, WriteContext,
+    WriteFacts, WriteKind, build_payload, canon, decode_inventory, error_envelope, judge, pending,
     reconcile, step, validate,
 };
 
@@ -57,17 +57,31 @@ use crate::store::{ApplyId, Journals, Locks, PinLedger, StoreError, WriteLock};
 /// How often the look reads the phone again when its reply was not the phone's last answer.
 const LOOK_TRIES: usize = 3;
 
-/// The stores one apply uses.
+/// The stores used by apply, recovery, and Restore.
 pub struct Stores<'a, B> {
-    pub backups: &'a B,
-    pub locks: &'a dyn Locks,
-    pub journals: &'a dyn Journals,
-    pub pins: &'a dyn PinLedger,
+    backups: &'a B,
+    locks: &'a dyn Locks,
+    journals: &'a dyn Journals,
+    pins: &'a dyn PinLedger,
+}
+
+impl<'a, B> Stores<'a, B> {
+    /// Bind the lock, journals, and pin book to one store. For disk storage, open the
+    /// [`FileStore`](crate::FileStore) once and handle its error before constructing this value.
+    pub fn new(backups: &'a B, store: &'a (impl Locks + Journals + PinLedger)) -> Self {
+        Self {
+            backups,
+            locks: store,
+            journals: store,
+            pins: store,
+        }
+    }
 }
 
 /// One approved write.
 pub struct ApplyRequest<'a> {
-    /// The apply's journal name. Used once: a journal of this id refuses the write.
+    /// The approval's journal name. Reuse it for retries of that approval. A journal of this
+    /// id refuses another send.
     pub id: ApplyId,
     /// The phone the plan was made for. Never optional (P28).
     pub udid: Udid,
@@ -179,6 +193,8 @@ pub struct Host<'a> {
 /// The editor reads them through [`Report::conflicts`] and [`Report::difference`].
 pub struct Report {
     pub outcome: Outcome,
+    /// A store failure the caller can diagnose alongside the outcome.
+    pub store_error: Option<StoreError>,
     /// The backup saved before the send, if the apply got that far.
     pub backup: Option<BackupId>,
     /// The validation warnings of the write (gaps may close, hidden pages show, ...).
@@ -225,6 +241,7 @@ impl fmt::Debug for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Report")
             .field("outcome", &self.outcome)
+            .field("store_error", &self.store_error)
             .field("backup", &self.backup)
             .field("warnings", &self.warnings)
             .field("cells_not_claimed", &self.cells_not_claimed)
@@ -332,6 +349,7 @@ async fn drive<'r, D: WriteDevice, B: Backups>(
         conflicts: Vec::new(),
         difference: Vec::new(),
         warnings: Vec::new(),
+        store_error: None,
     };
     let mut state = ApplyState::Approved;
     let mut event = Event::Start;
@@ -427,6 +445,7 @@ struct Run<'a, 'r, D, B> {
     /// The mismatches of the newest fresh readback, if it was a mismatch.
     difference: Vec<Mismatch>,
     warnings: Vec<Warning>,
+    store_error: Option<StoreError>,
 }
 
 /// Every judgment of a reply, as the step sees it.
@@ -520,6 +539,11 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         bounded(self.dev.looks(), self.p.cfg.deadline, op, call).await
     }
 
+    fn store_failure<T>(&mut self, error: StoreError, fallback: T) -> T {
+        self.store_error = Some(error);
+        fallback
+    }
+
     async fn perform(&mut self, effect: Effect, state: &ApplyState) -> Event {
         match effect {
             Effect::TakeLock => Event::Lock(match self.stores.locks.try_lock(self.udid()) {
@@ -528,7 +552,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                     Lock::Taken
                 }
                 Ok(None) => Lock::Busy,
-                Err(_) => Lock::Failed,
+                Err(error) => self.store_failure(error, Lock::Failed),
             }),
             Effect::Identify => {
                 let got = self.call(Op::Identify, self.dev.identify()).await;
@@ -565,11 +589,12 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
     /// Read the grid, the inventory and the icon state (last, so it is the last look), then
     /// judge and plan. See [`Looked`].
     async fn look(&mut self) -> Looked {
-        if self.unresolved() {
-            return refuse(AbortReason::Unresolved);
+        if let Err(reason) = self.check_journals() {
+            return refuse(reason);
         }
-        let Ok(book) = self.stores.pins.load(self.udid()) else {
-            return refuse(AbortReason::PinLedger);
+        let book = match self.stores.pins.load(self.udid()) {
+            Ok(book) => book,
+            Err(error) => return refuse(self.store_failure(error, AbortReason::PinLedger)),
         };
         let grid = match self.call(Op::Metrics, self.dev.read_grid()).await {
             Ok(g) => Arc::new(g),
@@ -679,8 +704,8 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         Err(AbortReason::Unreadable(why))
     }
 
-    /// The user's session takes the read, keeping its edits. Drift is a changed base; conflicts
-    /// or a changed draft are a changed plan, and the conflicts go to the report.
+    /// The user's session takes the read and keeps its edits. Drift means the content of
+    /// the approved base changed. Conflicts or a changed draft invalidate the plan.
     fn look_apply(
         &mut self,
         reply: &RawReply,
@@ -689,12 +714,12 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         let Job::Apply { session, approved } = &mut self.job else {
             return (false, Err(AbortReason::PlanChanged));
         };
-        let old = fingerprint(&canon(session.base()));
+        let old = session.base_reply().content_digest();
         let conflicts = match session.reread_keeping_edits(reply, grid.clone()) {
             Ok((_, c)) => c,
             Err(e) => return (false, Err(AbortReason::Unreadable(e))),
         };
-        let drift = fingerprint(&canon(session.base())) != old;
+        let drift = reply.content_digest() != old;
         let changed = !conflicts.is_empty() || intent(session.layout()) != intent(approved);
         self.before_canon = Some(canon(session.base()));
         self.conflicts.extend(conflicts);
@@ -776,16 +801,23 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         Ok(Plan { pins, kind, limits })
     }
 
-    /// An earlier apply of this phone has a journal that is not closed, or cannot be read.
-    fn unresolved(&self) -> bool {
+    /// Refuse a write while an earlier journal is open or cannot be read.
+    fn check_journals(&mut self) -> Result<(), AbortReason> {
         let j = self.stores.journals;
-        let Ok(applies) = j.applies(self.udid()) else {
-            return true;
-        };
-        applies.iter().any(|a| match j.records(self.udid(), a) {
-            Ok(r) => pending(&r).is_some(),
-            Err(_) => true,
-        })
+        let applies = j
+            .applies(self.udid())
+            .map_err(|error| self.store_failure(error, AbortReason::Unresolved))?;
+        let mut unresolved = false;
+        for apply in applies {
+            let records = j
+                .records(self.udid(), &apply)
+                .map_err(|error| self.store_failure(error, AbortReason::Unresolved))?;
+            unresolved |= pending(&records).is_some();
+        }
+        if unresolved {
+            return Err(AbortReason::Unresolved);
+        }
+        Ok(())
     }
 
     fn save_backup(&mut self) -> Result<(), Storage> {
@@ -821,12 +853,27 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                     grid: grid.digest(),
                     pins_only: self.pins_only,
                     limits: self.limits.clone(),
+                    settle: self.p.cfg.settle_policy(),
                 };
                 self.stores.journals.begin(udid, id, &record)
             }
+            // A store whose root changed or whose format is too old needs a human check.
+            // Keep the intent open even if the original root is accessible again by now.
+            Mark::End(_)
+                if matches!(
+                    self.store_error,
+                    Some(
+                        StoreError::RootChanged
+                            | StoreError::Journal(tidy_core::JournalError::UnsupportedVersion(_))
+                            | StoreError::Pins(tidy_core::PinBookError::UnsupportedVersion(_))
+                    )
+                ) =>
+            {
+                return Err(Storage("journal"));
+            }
             Mark::End(e) => self.stores.journals.append(udid, id, &Record::End(e)),
         }
-        .map_err(storage::<StoreError>("journal"))
+        .map_err(|error| self.store_failure(error, Storage("journal")))
     }
 
     fn mark_pins(&mut self, mark: PinMark) -> Result<(), Storage> {
@@ -838,7 +885,10 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             PinMark::Known => book.settle(target, true),
             PinMark::Unknown => book.settle(target, false),
         }
-        self.stores.pins.save(book).map_err(storage("pins"))
+        self.stores
+            .pins
+            .save(book)
+            .map_err(|error| self.store_failure(error, Storage("pins")))
     }
 
     /// The look, checked again right before the send: `None` when the send may go out. The
@@ -916,7 +966,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         };
 
         let observed = seen(&verdict);
-        let len = self.p.cfg.readbacks.max(1);
+        let len = self.p.cfg.settle_policy().readbacks.get();
         if prior.len() + 1 == usize::from(len)
             && let Some(held) = verdict.held()
         {
@@ -1011,6 +1061,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         };
         Report {
             outcome,
+            store_error: self.store_error,
             backup: self.backup,
             warnings: self.warnings,
             cells_not_claimed,
@@ -1040,6 +1091,8 @@ fn give_pins(s: &mut Session, book: Option<&PinBook>) {
 pub struct Recovered {
     pub apply: ApplyId,
     pub outcome: Outcome,
+    /// Why the store could not read or close this journal, if a store call failed.
+    pub store_error: Option<StoreError>,
     /// The journal now ends. `false`: it stays open (the phone did not answer, another phone
     /// did, or the journal is corrupt), and writes stay blocked.
     pub closed: bool,
@@ -1061,10 +1114,11 @@ pub enum RecoverError {
 /// write: a phone in neither state is a [`FailKind::RecoveryRequired`] for a human, and an apply
 /// cut short is not sent again (G11).
 ///
-/// Recovery reads the whole window in `cfg`. A successful window has the state before followed
-/// by only the target's exact content, or only the target throughout. A window with only the
-/// state before closes as `NotApplied`. A failed read keeps the journal open. Every device call
-/// has `cfg`'s deadline. Recovery checks the phone's identity before and after the window.
+/// The intent sets the read count and the wait before each read. A successful window has the
+/// state before followed by only the target's exact content, or only the target throughout.
+/// A window with only the state before closes as `NotApplied`. A failed read keeps the journal
+/// open. Every device call uses `cfg`'s deadline. Recovery checks the phone's identity before
+/// and after the window.
 /// The store cuts a torn last line before it appends the journal end.
 pub async fn recover<D: Device, B: Backups>(
     dev: &D,
@@ -1075,25 +1129,37 @@ pub async fn recover<D: Device, B: Backups>(
     let _lock = stores.locks.try_lock(udid)?.ok_or(RecoverError::LockBusy)?;
     let mut out = Vec::new();
     for apply in stores.journals.applies(udid)? {
-        let Ok(records) = stores.journals.records(udid, &apply) else {
-            out.push(Recovered {
-                apply,
-                outcome: Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
-                closed: false,
-                offer: None,
-            });
-            continue;
+        let records = match stores.journals.records(udid, &apply) {
+            Ok(records) => records,
+            Err(error @ StoreError::RootChanged) => return Err(error.into()),
+            Err(error) => {
+                out.push(Recovered {
+                    apply,
+                    outcome: Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)),
+                    store_error: Some(error),
+                    closed: false,
+                    offer: None,
+                });
+                continue;
+            }
         };
         let Some(p) = pending(&records) else {
             continue;
         };
-        let seen = observe(dev, udid, cfg).await;
-        let (outcome, close) = reconcile(&p, &seen, cfg);
-        let closed = close
-            && stores
+        let seen = observe(dev, udid, p.settle, cfg.deadline).await;
+        let (outcome, close) = reconcile(&p, &seen);
+        let store_error = if close {
+            match stores
                 .journals
                 .append(udid, &apply, &Record::End(Ended::of(&outcome)))
-                .is_ok();
+            {
+                Err(error @ StoreError::RootChanged) => return Err(error.into()),
+                result => result.err(),
+            }
+        } else {
+            None
+        };
+        let closed = close && store_error.is_none();
         let offer = match (&outcome, &seen, p.kind) {
             (
                 Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)),
@@ -1114,6 +1180,7 @@ pub async fn recover<D: Device, B: Backups>(
         out.push(Recovered {
             apply,
             outcome,
+            store_error,
             closed,
             offer,
         });
@@ -1123,21 +1190,22 @@ pub async fn recover<D: Device, B: Backups>(
 
 /// The phone's content and grid over the whole settle window. A failed or superseded read
 /// counts as unreadable. The next read still runs.
-async fn observe<D: Device>(dev: &D, udid: &Udid, cfg: &ApplyConfig) -> Observed {
-    if let Some(refusal) = recovery_identity_failure(dev, udid, cfg).await {
+async fn observe<D: Device>(
+    dev: &D,
+    udid: &Udid,
+    settle: SettlePolicy,
+    deadline: Duration,
+) -> Observed {
+    if let Some(refusal) = recovery_identity_failure(dev, udid, deadline).await {
         return refusal;
     }
-    let mut reads = Vec::with_capacity(usize::from(cfg.readbacks.max(1)));
-    for i in 0..cfg.readbacks.max(1) {
-        tokio::time::sleep(if i == 0 {
-            cfg.first_delay
-        } else {
-            cfg.interval
-        })
-        .await;
-        reads.push(observe_read(dev, cfg).await);
+    let count = settle.readbacks.get();
+    let mut reads = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        tokio::time::sleep(settle.interval).await;
+        reads.push(observe_read(dev, deadline).await);
     }
-    recovery_identity_failure(dev, udid, cfg)
+    recovery_identity_failure(dev, udid, deadline)
         .await
         .unwrap_or(Observed::Phone(reads))
 }
@@ -1145,9 +1213,9 @@ async fn observe<D: Device>(dev: &D, udid: &Udid, cfg: &ApplyConfig) -> Observed
 async fn recovery_identity_failure<D: Device>(
     dev: &D,
     udid: &Udid,
-    cfg: &ApplyConfig,
+    deadline: Duration,
 ) -> Option<Observed> {
-    match bounded(dev.looks(), cfg.deadline, Op::Identify, dev.identify()).await {
+    match bounded(dev.looks(), deadline, Op::Identify, dev.identify()).await {
         Ok(u) if u.same_device(udid) && dev.info().udid.same_device(udid) => None,
         Ok(_) => Some(Observed::OtherDevice),
         Err(_) => Some(Observed::Unreadable),
@@ -1155,12 +1223,12 @@ async fn recovery_identity_failure<D: Device>(
 }
 
 /// Read the grid first so the icon state is the last look.
-async fn observe_read<D: Device>(dev: &D, cfg: &ApplyConfig) -> Readback {
+async fn observe_read<D: Device>(dev: &D, deadline: Duration) -> Readback {
     let looks = dev.looks();
-    let Ok(grid) = bounded(looks, cfg.deadline, Op::Metrics, dev.read_grid()).await else {
+    let Ok(grid) = bounded(looks, deadline, Op::Metrics, dev.read_grid()).await else {
         return Readback::Unreadable;
     };
-    match bounded(looks, cfg.deadline, Op::IconState, dev.read_icon_state()).await {
+    match bounded(looks, deadline, Op::IconState, dev.read_icon_state()).await {
         Ok(reply) if error_envelope(&reply).is_none() && looks.look_of(&reply).is_some() => {
             Readback::Read(PhoneRead {
                 content: reply.content_digest(),

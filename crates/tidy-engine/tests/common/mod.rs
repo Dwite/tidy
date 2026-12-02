@@ -603,21 +603,11 @@ impl Bench {
 
     /// These stores with `backups` in place of the bench's own.
     pub fn stores_with<'a, B>(&'a self, backups: &'a B) -> Stores<'a, B> {
-        Stores {
-            backups,
-            locks: &self.store,
-            journals: &self.store,
-            pins: &self.store,
-        }
+        Stores::new(backups, &self.store)
     }
 
     pub fn stores(&self) -> Stores<'_, MemBackups> {
-        Stores {
-            backups: &self.backups,
-            locks: &self.store,
-            journals: &self.store,
-            pins: &self.store,
-        }
+        self.stores_with(&self.backups)
     }
 
     /// Apply the session's draft as approved, with `cfg`, stopping after `stop_after` effects.
@@ -726,7 +716,7 @@ impl Bench {
             .expect("no stop was asked")
     }
 
-    /// Recovery with the default readback window.
+    /// Recovery with the default I/O deadline.
     pub async fn recover(&self, p: &SimPhone) -> Vec<Recovered> {
         tidy_engine::recover(p, &self.stores(), &p.udid(), &config())
             .await

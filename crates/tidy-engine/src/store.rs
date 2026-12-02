@@ -46,7 +46,7 @@ impl fmt::Display for ApplyId {
 
 /// A store call failed. `Display` and `Debug` print fixed text and the I/O error kind: no path,
 /// no UDID.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
     #[error("store I/O failed: {0:?}")]
@@ -71,6 +71,9 @@ pub enum StoreError {
     /// anew and hide its journals and its lock, so the store refuses: a human looks.
     #[error("the store's device key is missing")]
     MissingKey,
+    /// The configured root no longer resolves to the directory this store opened.
+    #[error("the store root changed after it was opened")]
+    RootChanged,
 }
 
 impl From<std::io::Error> for StoreError {
