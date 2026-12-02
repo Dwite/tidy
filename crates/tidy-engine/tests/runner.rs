@@ -2633,3 +2633,41 @@ async fn p16r3_an_approval_binds_its_grid() {
     assert!(matches!(r.outcome, Outcome::Aborted(_)), "{:?}", r.outcome);
     assert_eq!(p.send_calls(), 0);
 }
+
+/// Review r3 of PR 16, P2-3: the report names how each read of the window was judged, so the
+/// app can describe the read history behind `Changed`.
+#[tokio::test(start_paused = true)]
+async fn p16r3_the_report_names_each_read_of_the_window() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let r = side_effect_report(&p, &b).await;
+    assert_eq!(r.reads().len(), 2, "{:?}", r.reads());
+    assert!(
+        r.reads().iter().all(|s| *s == tidy_core::Seen::Mismatch),
+        "{:?}",
+        r.reads()
+    );
+    let last = r.last_read().expect("the window's last read");
+    assert_eq!(last, r.restore_offer().unwrap().seen());
+
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    let r = Bench::new().run(&p, &mut s).await;
+    assert!(
+        matches!(r.outcome, Outcome::Verified { .. }),
+        "{:?}",
+        r.outcome
+    );
+    assert!(
+        r.reads()
+            .iter()
+            .all(|s| matches!(s, tidy_core::Seen::Match { .. })),
+        "{:?}",
+        r.reads()
+    );
+    assert_eq!(
+        r.last_read(),
+        Some(s.observed()),
+        "the session took the last read"
+    );
+}

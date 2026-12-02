@@ -321,6 +321,7 @@ pub struct Report {
     difference: Vec<Mismatch>,
     restore: Option<RestoreOffer>,
     last_read: Option<PhoneRead>,
+    reads: Vec<Seen>,
 }
 
 impl Report {
@@ -330,6 +331,12 @@ impl Report {
     /// makes the outcome history. `None` when no such read was made.
     pub fn last_read(&self) -> Option<PhoneRead> {
         self.last_read
+    }
+
+    /// How each read of the settle window was judged, in order: the read history behind the
+    /// outcome. Empty when no read was made after a send.
+    pub fn reads(&self) -> &[Seen] {
+        &self.reads
     }
 
     /// Edits the session could not keep when it took the phone's state: at the look before the
@@ -372,6 +379,7 @@ impl fmt::Debug for Report {
             .field("difference", &self.difference.len())
             .field("restore", &self.restore)
             .field("last_read", &self.last_read)
+            .field("reads", &self.reads.len())
             .finish()
     }
 }
@@ -472,6 +480,7 @@ async fn drive<'r, D: WriteDevice, B: Backups>(
         book_before: None,
         newest: None,
         matched: false,
+        reads: Vec::new(),
         conflicts: Vec::new(),
         difference: Vec::new(),
         warnings: Vec::new(),
@@ -574,6 +583,8 @@ struct Run<'a, 'r, D, B> {
     newest: Option<(RawReply, Arc<Grid>)>,
     /// A readback matched and the session took it.
     matched: bool,
+    /// How each read of the settle window was judged, in order.
+    reads: Vec<Seen>,
     conflicts: Vec<Conflict>,
     /// The mismatches of the newest fresh readback, if it was a mismatch.
     difference: Vec<Mismatch>,
@@ -716,7 +727,11 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
                 let ApplyState::ReadingBack { w, seen } = state else {
                     unreachable!("only the readback state asks for a readback");
                 };
-                Event::ReadBack(self.read_back(w, seen).await)
+                let read = self.read_back(w, seen).await;
+                // A window starts again from its first read.
+                self.reads.truncate(seen.len());
+                self.reads.push(read.clone());
+                Event::ReadBack(read)
             }
             Effect::ReleaseLock => {
                 if let ApplyState::Releasing(o) = state {
@@ -1297,6 +1312,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             difference: self.difference,
             restore,
             last_read,
+            reads: self.reads,
         }
     }
 }
