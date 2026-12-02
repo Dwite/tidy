@@ -17,9 +17,9 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use rune::Waker;
 use tidy_core::{
-    ApplyConfig, BackupId, Backups, BundleId, Conflict, Device, DeviceError, DeviceInfo,
-    HelperList, Inventory, Looks, Outcome, PageUuid, PhoneRead, PngBytes, PrivateText,
-    RawInventory, RawMetrics, RawReply, ReadbackPolicy, Session, Udid, WireFlags, decode_inventory,
+    ApplyConfig, BackupId, Backups, BundleId, Device, DeviceError, DeviceInfo, HelperList,
+    Inventory, Looks, Outcome, PageUuid, PhoneRead, PngBytes, PrivateText, RawInventory,
+    RawMetrics, RawReply, ReadbackPolicy, Rebased, Session, Udid, WireFlags, decode_inventory,
     unended,
 };
 use tidy_engine::{
@@ -118,8 +118,8 @@ pub struct Restored {
 
 pub struct Refreshed {
     pub session: Session,
-    /// The read, with the edits the draft could not keep over it.
-    pub loaded: Result<Vec<Conflict>, LoadError>,
+    /// The read, with the edits and the undo steps the draft could not keep over it.
+    pub loaded: Result<Rebased, LoadError>,
 }
 
 /// What one recovery left: the writes it closed, whether one stays open, and every Restore
@@ -151,9 +151,9 @@ pub struct Closed {
 pub struct Checked {
     pub session: Session,
     pub reconciled: Reconciled,
-    /// The read after recovery, with the edits it could not keep. On success the session's
-    /// base is this read: the latest one.
-    pub loaded: Result<Vec<Conflict>, LoadError>,
+    /// The read after recovery, with the edits and the undo steps it could not keep. On
+    /// success the session's base is this read: the latest one.
+    pub loaded: Result<Rebased, LoadError>,
 }
 
 /// Why "Keep What's on the Phone" was not recorded. Fixed words.
@@ -745,7 +745,6 @@ async fn check_one<D: WriteDevice>(
         let reply = dev.read_icon_state().await.map_err(|_| LoadError::Device)?;
         session
             .reread_keeping_edits(&reply, Arc::new(grid))
-            .map(|(_, conflicts)| conflicts)
             .map_err(|_| LoadError::Decode)
     }
     .await;
@@ -764,7 +763,6 @@ async fn refresh_one<D: WriteDevice>(dev: &Watched<D>, mut session: Session) -> 
         let reply = dev.read_icon_state().await.map_err(|_| LoadError::Device)?;
         session
             .reread_keeping_edits(&reply, Arc::new(grid))
-            .map(|(_, conflicts)| conflicts)
             .map_err(|_| LoadError::Decode)
     }
     .await;

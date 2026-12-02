@@ -1831,9 +1831,10 @@ proptest! {
         // The same through a session: the phone sends the bytes it sent before. Two pages
         // with the same raw items and no tiles would get new keys from a decode, so the session
         // takes the reply as the base.
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&reply_of(&a_value), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         prop_assert_eq!(&conflicts, &vec![]);
         prop_assert_eq!(s.base(), &a);
         prop_assert_eq!(brief(s.layout()), brief(&b));
@@ -1858,9 +1859,10 @@ proptest! {
         }
         run(&mut s, &mut library_icons(), &ops);
         let b = s.layout().clone();
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&phone(&a_value, &dates), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         prop_assert_eq!(&conflicts, &vec![]);
         prop_assert_eq!(versions(s.base()), versions(&a));
         prop_assert_eq!(brief(s.layout()), brief(&b));
@@ -1935,9 +1937,10 @@ proptest! {
         run(&mut s, &mut library_icons(), &ours);
         let b = s.layout().clone();
 
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&phone(&a_value, &theirs), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         let c = s.base().clone();
         let Some(r) = replayed(&a, &b, &c)? else {
             prop_assert_eq!(s.layout(), &c);

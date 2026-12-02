@@ -484,3 +484,76 @@ fn a_refusal_names_the_app_and_keeps_the_code_secondary() {
     assert!(ui.has("problem-0-code"));
     assert!(ui.has("more-below"), "the footer holds the scroll cue");
 }
+
+/// Every text and label the sheet draws, in lower case.
+fn drawn_words(ui: &Ui) -> String {
+    ui.rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.text.or(e.label))
+        .collect::<Vec<_>>()
+        .join(" | ")
+        .to_lowercase()
+}
+
+/// The words of a result that may claim a state: title, detail and the result fact.
+fn claim_words(ui: &Ui) -> String {
+    match ui.rt.state.sheet() {
+        Sheet::Done(f) => format!(
+            "{} {} {}",
+            f.title,
+            f.detail,
+            f.result.clone().unwrap_or_default()
+        )
+        .to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// P1-2 (r6): a web clip appears on page 3 after the send and before both reads. The reads
+/// tolerate it (P25), but the result never says the phone matches the approved layout: it
+/// names the clip and where it is.
+#[test]
+fn an_apply_that_tolerated_a_web_clip_names_it() {
+    let mut ui = Ui::on(exact_phone(), false);
+    ui.edit(|t| common::move_many(t, 1));
+    ui.phone
+        .interfere_after_send(common::add_web_clip_on_page_3);
+    ui.click("review");
+    ui.click("apply");
+    done(&mut ui, "the apply ends");
+    assert_eq!(ui.phone.sends(), 1);
+    ui.settle();
+    let claim = claim_words(&ui);
+    assert!(!claim.contains("match"), "{claim}");
+    assert!(!claim.contains("showed your new layout"), "{claim}");
+    let words = drawn_words(&ui);
+    assert!(
+        words.contains(
+            "also on the phone: a web clip on page 3 that was not in the approved layout."
+        ),
+        "{words}"
+    );
+}
+
+/// P1-2 (r6), Restore: the same web clip after a Restore's send is named, and the result never
+/// says the phone matches the backup.
+#[test]
+fn a_restore_that_tolerated_a_web_clip_names_it() {
+    let mut ui = needs_attention();
+    ui.phone
+        .interfere_after_send(common::add_web_clip_on_page_3);
+    ui.click("restore");
+    done(&mut ui, "the restore ends");
+    assert_eq!(ui.phone.sends(), 2);
+    ui.settle();
+    let claim = claim_words(&ui);
+    assert!(!claim.contains("match"), "{claim}");
+    assert!(!claim.contains("showed the backup"), "{claim}");
+    let words = drawn_words(&ui);
+    assert!(
+        words.contains("also on the phone: a web clip on page 3 that was not in the backup."),
+        "{words}"
+    );
+}

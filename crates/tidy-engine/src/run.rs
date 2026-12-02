@@ -321,6 +321,7 @@ pub struct Report {
     /// Effects performed.
     pub effects: usize,
     conflicts: Vec<Conflict>,
+    folded: usize,
     difference: Vec<Mismatch>,
     restore: Option<RestoreOffer>,
     last_read: Option<PhoneRead>,
@@ -346,6 +347,12 @@ impl Report {
     /// write, and at the end.
     pub fn conflicts(&self) -> &[Conflict] {
         &self.conflicts
+    }
+
+    /// Undo steps of the draft that could not stay apart when the session took the phone's
+    /// state ([`Rebased::folded`](tidy_core::Rebased::folded)).
+    pub fn folded(&self) -> usize {
+        self.folded
     }
 
     /// How the newest fresh readback differs from the target when the write ends in
@@ -379,6 +386,7 @@ impl fmt::Debug for Report {
             .field("cells_not_claimed", &self.cells_not_claimed)
             .field("effects", &self.effects)
             .field("conflicts", &self.conflicts.len())
+            .field("folded", &self.folded)
             .field("difference", &self.difference.len())
             .field("restore", &self.restore)
             .field("last_read", &self.last_read)
@@ -485,6 +493,7 @@ async fn drive<'r, D: WriteDevice, B: Backups>(
         matched: false,
         reads: Vec::new(),
         conflicts: Vec::new(),
+        folded: 0,
         difference: Vec::new(),
         warnings: Vec::new(),
         store_error: None,
@@ -589,6 +598,7 @@ struct Run<'a, 'r, D, B> {
     /// How each read of the settle window was judged, in order.
     reads: Vec<Seen>,
     conflicts: Vec<Conflict>,
+    folded: usize,
     /// The mismatches of the newest fresh readback, if it was a mismatch.
     difference: Vec<Mismatch>,
     warnings: Vec<Warning>,
@@ -884,7 +894,10 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             return (false, Err(AbortReason::PlanChanged));
         };
         let conflicts = match session.reread_keeping_edits(reply, grid.clone()) {
-            Ok((_, c)) => c,
+            Ok(r) => {
+                self.folded += r.folded;
+                r.conflicts
+            }
             Err(e) => return (false, Err(AbortReason::Unreadable(e))),
         };
         let drift = PhoneRead::of(reply, grid) != approved.base;
@@ -1266,9 +1279,10 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
         if let Job::Apply { session, .. } = &mut self.job
             && !self.matched
             && let Some((reply, grid)) = &self.newest
-            && let Ok((_, c)) = session.reread_keeping_edits(reply, grid.clone())
+            && let Ok(r) = session.reread_keeping_edits(reply, grid.clone())
         {
-            self.conflicts.extend(c);
+            self.conflicts.extend(r.conflicts);
+            self.folded += r.folded;
         }
         let changed = outcome == Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed));
         // Only what the journals hold open now (read back under the lock): the apply's own
@@ -1315,6 +1329,7 @@ impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
             cells_not_claimed,
             effects,
             conflicts: self.conflicts,
+            folded: self.folded,
             difference: self.difference,
             restore,
             last_read,

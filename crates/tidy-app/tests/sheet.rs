@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Ui, on_screen, reverse_first_page, swap_first_two, verdict};
+use common::{Ui, on_screen, press, reverse_first_page, swap_first_two, verdict};
 use tidy_app::demo::DemoPhone;
 use tidy_app::sheet::{Sheet, Verdict};
 use tidy_sim::Quirks;
@@ -245,6 +245,7 @@ fn apply_twice_sends_once() {
     let mut ui = Ui::new();
     ui.edit(tidy_app::scenes::edited);
     ui.click("review");
+    ui.until_armed();
     let [x, y] = ui.center("apply");
     ui.rt.pointer_down(x, y);
     ui.rt.frame(0.0);
@@ -527,4 +528,152 @@ fn restore_is_never_the_most_prominent_control() {
         fill(&ui, "cancel"),
         "Apply stays the primary button"
     );
+}
+
+/// P1-1 (r6): a send counts only once its sheet has shown the button and what the send also
+/// does. In the smallest window, with a hidden page and 23 changes, Return right after Review
+/// Changes, before any frame draws the sheet, sends nothing; nor do Return and a click on Apply
+/// while the sheet fades in. Once Apply and its lines show whole, Return sends once.
+#[test]
+fn apply_waits_until_the_review_has_shown() {
+    let phone = DemoPhone::new();
+    phone.edit(|d| d.state_mut().pages[1].hidden = true);
+    let mut ui = Ui::sized(
+        phone,
+        false,
+        1.0,
+        common::instant(),
+        tidy_app::view::MIN_WINDOW,
+    );
+    common::long_draft(&mut ui, 23);
+    press(&mut ui, "review");
+    common::press_return(&mut ui);
+    ui.rt.frame(1.0 / 60.0);
+    assert!(matches!(ui.rt.state.sheet(), Sheet::Review(_)));
+    let mut while_fading = 0;
+    for _ in 0..6 {
+        if ui.element("apply").is_some_and(|e| e.opacity < 0.99) {
+            while_fading += 1;
+        }
+        common::press_return(&mut ui);
+        ui.rt.frame(1.0 / 60.0);
+        if ui.has("apply") {
+            press(&mut ui, "apply");
+        }
+        ui.rt.frame(1.0 / 60.0);
+    }
+    assert!(while_fading > 0, "the presses ran while Apply faded in");
+    ui.frames(3);
+    assert!(
+        matches!(ui.rt.state.sheet(), Sheet::Review(_)),
+        "no send starts before the sheet has shown"
+    );
+    assert_eq!(ui.phone.sends(), 0);
+
+    ui.settle();
+    assert!(ui.fully_visible("apply") && ui.fully_visible("unchecked-0"));
+    common::press_return(&mut ui);
+    ui.frames(3);
+    ui.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(ui.phone.sends(), 1);
+}
+
+/// P1-1 (r6), Restore: the offer's Restore counts only once the offer has shown, in the frame
+/// it first draws or while it fades in.
+#[test]
+fn restore_waits_until_the_offer_has_shown() {
+    let mut ui = Ui::new();
+    ui.edit(tidy_app::scenes::edited);
+    ui.phone.interfere_after_send(reverse_first_page);
+    ui.click("review");
+    ui.click("apply");
+    let t0 = std::time::Instant::now();
+    while !matches!(ui.rt.state.sheet(), Sheet::Done(_)) {
+        assert!(t0.elapsed().as_secs() < 30, "timed out: the apply ends");
+        ui.rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert_eq!(verdict(&ui), Some(Verdict::NeedsAttention));
+    ui.rt.update(|s, _| s.restore());
+    for _ in 0..6 {
+        ui.rt.frame(1.0 / 60.0);
+        if ui.has("restore") {
+            press(&mut ui, "restore");
+        }
+    }
+    ui.frames(3);
+    assert!(
+        !matches!(ui.rt.state.sheet(), Sheet::Working(_)),
+        "no Restore starts before the offer has shown"
+    );
+    assert_eq!(ui.phone.sends(), 1);
+
+    ui.click("restore");
+    ui.wait("the restore ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(ui.phone.sends(), 2);
+}
+
+/// P1-3 (r6): a Restore the engine refuses keeps each edit made since the offer as its own undo
+/// step. Not Now on the offer, two dock icons moved to page 3 one at a time, the phone's page 1
+/// changes, Restore (refused, nothing sent): the first Undo takes back the second move only.
+#[test]
+fn a_refused_restore_keeps_each_undo_step() {
+    let mut ui = needs_attention();
+    ui.click("not-now");
+    let before = ui.rt.state.draft().clone();
+    let mut first = None;
+    let mut second = None;
+    ui.edit(|t| first = common::dock_icon_to_page_3(t));
+    ui.edit(|t| second = common::dock_icon_to_page_3(t));
+    let (first, second) = (first.unwrap(), second.unwrap());
+    ui.click("restore-offer");
+    ui.phone.edit(swap_first_two);
+    ui.click("restore");
+    ui.wait("the restore ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(ui.phone.sends(), 1, "the engine refused: nothing was sent");
+    let lost = match ui.rt.state.sheet() {
+        Sheet::Done(f) => f.lost.clone(),
+        _ => Vec::new(),
+    };
+    assert!(lost.is_empty(), "{lost:?}");
+    ui.edit(tidy_app::state::Tidy::close_sheet);
+    undo_twice_back_to(&mut ui, &first, &second, &before);
+}
+
+/// P1-3 (r6), Check Phone: the same shared re-read keeps each undo step.
+#[test]
+fn check_phone_keeps_each_undo_step() {
+    let mut ui = Ui::new();
+    let before = ui.rt.state.draft().clone();
+    let mut first = None;
+    let mut second = None;
+    ui.edit(|t| first = common::dock_icon_to_page_3(t));
+    ui.edit(|t| second = common::dock_icon_to_page_3(t));
+    let (first, second) = (first.unwrap(), second.unwrap());
+    ui.phone.edit(swap_first_two);
+    ui.edit(tidy_app::state::Tidy::check_phone);
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    ui.edit(tidy_app::state::Tidy::close_sheet);
+    undo_twice_back_to(&mut ui, &first, &second, &before);
+}
+
+/// Undo once: only `second` is back in the dock. Undo again: both are, and the dock and page 3
+/// are as in `before`.
+fn undo_twice_back_to(
+    ui: &mut Ui,
+    first: &tidy_core::ItemId,
+    second: &tidy_core::ItemId,
+    before: &tidy_core::Layout,
+) {
+    assert!(!common::in_dock(&ui.rt.state, first) && !common::in_dock(&ui.rt.state, second));
+    ui.key('z', false);
+    assert!(
+        common::in_dock(&ui.rt.state, second) && !common::in_dock(&ui.rt.state, first),
+        "one Undo takes back the second move only"
+    );
+    ui.key('z', false);
+    assert!(common::in_dock(&ui.rt.state, first) && common::in_dock(&ui.rt.state, second));
+    let draft = ui.rt.state.draft();
+    assert_eq!(draft.dock(), before.dock());
+    assert_eq!(draft.pages()[2].tiles(), before.pages()[2].tiles());
 }

@@ -11,7 +11,7 @@ use super::glyphs::{self, glyph};
 use super::theme::{Theme, ty};
 use crate::engine::Stage;
 use crate::sheet::{Finish, Job, Review, Sheet, Verdict, Work, also_text, unread_text};
-use crate::state::Tidy;
+use crate::state::{SHEET_FADE_IN, SHEET_WAIT, Tidy};
 
 const WIDTH: f32 = 480.0;
 /// Side padding of every part of the sheet.
@@ -99,8 +99,10 @@ fn footer(t: &Theme, tidy: &Tidy, also: Option<El>, buttons: Vec<El>) -> El {
     for b in buttons {
         r = r.child(b);
     }
+    let shown = tidy.sheet_shown();
     col()
         .w_full()
+        .on_visible(move |app: &mut Tidy, on, _| app.buttons_on_screen(shown, on))
         .child(
             row().w_full().px(PAD).pb(4.0).child(
                 text(String::new())
@@ -578,33 +580,57 @@ fn fact(t: &Theme, key: &str, line: &str) -> El {
         )
 }
 
-fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
-    let (icon, tint) = verdict_style(t, f.verdict);
-    let mut body = col().key("outcome").w_full().px(PAD).py(12.0).gap(8.0);
-    for (key, line) in [("fact-result", &f.result), ("fact-latest", &f.latest)] {
-        if let Some(line) = line {
-            body = body.child(fact(t, key, line));
-        }
+/// A result's facts: what the write did, what the phone shows now, and what else the reads
+/// showed on it.
+fn facts(t: &Theme, f: &Finish) -> Vec<El> {
+    let known = [("fact-result", &f.result), ("fact-latest", &f.latest)]
+        .into_iter()
+        .filter_map(|(key, line)| line.as_ref().map(|l| fact(t, key, l)));
+    let extra = f
+        .extra
+        .iter()
+        .enumerate()
+        .map(|(i, line)| fact(t, &format!("extra-{i}"), line));
+    known.chain(extra).collect()
+}
+
+/// An offer's differences, or why it lists none.
+fn differences(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
+    if f.differences.is_empty() {
+        return text(
+            f.differences_note
+                .clone()
+                .unwrap_or_else(|| "The phone differs from both layouts.".to_owned()),
+        )
+        .font(ty::BODY_EMPHASIS)
+        .color(t.text)
+        .wrap();
     }
+    line_list(
+        t,
+        tidy,
+        "difference",
+        "To match your layout, the phone would still need:",
+        &f.differences,
+    )
+}
+
+fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
+    // A result with something extra on the phone is no plain success.
+    let (icon, tint) = if f.extra.is_empty() {
+        verdict_style(t, f.verdict)
+    } else {
+        (glyphs::INFO, t.warning)
+    };
+    let mut body = col()
+        .key("outcome")
+        .w_full()
+        .px(PAD)
+        .py(12.0)
+        .gap(8.0)
+        .children(facts(t, f));
     if f.verdict == Verdict::NeedsAttention && f.shows.is_some() {
-        body = body.child(if f.differences.is_empty() {
-            text(
-                f.differences_note
-                    .clone()
-                    .unwrap_or_else(|| "The phone differs from both layouts.".to_owned()),
-            )
-            .font(ty::BODY_EMPHASIS)
-            .color(t.text)
-            .wrap()
-        } else {
-            line_list(
-                t,
-                tidy,
-                "difference",
-                "To match your layout, the phone would still need:",
-                &f.differences,
-            )
-        });
+        body = body.child(differences(t, tidy, f));
     }
     if !f.lost.is_empty() {
         body = body.child(line_list(
@@ -659,6 +685,7 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     }
     let empty = !offer
         && f.result.is_none()
+        && f.extra.is_empty()
         && f.latest.is_none()
         && f.lost.is_empty()
         && f.backup.is_none()
@@ -779,14 +806,14 @@ pub fn approval(t: &Theme, tidy: &Tidy) -> Option<El> {
         .shrink()
         .transition(Transition::opacity())
         .transition_motion(
-            Curve::tween(0.14, Easing::EASE_OUT),
+            Curve::tween(SHEET_FADE_IN, Easing::EASE_OUT),
             Curve::tween(0.1, Easing::EASE_IN),
         );
     // A body that replaces another waits for it to leave.
     let body = if tidy.sheet_fresh() {
         body
     } else {
-        body.enter_delay(0.12)
+        body.enter_delay(SHEET_WAIT)
     };
     let card = col()
         .key("sheet")

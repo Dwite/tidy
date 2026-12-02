@@ -24,7 +24,8 @@ use crate::geo::{self, Rect};
 use crate::labels::{each_item, icon_label, item_key};
 use crate::sheet::{
     Finish, Job, Latest, Review, Sheet, Verdict, Work, finish_checked, finish_for, finish_from,
-    finish_moved_offer, needs_check, problem, unchecked, warning_text, with_latest,
+    finish_moved_offer, folded_note, needs_check, problem, unchecked, warning_text,
+    web_clips_added, with_latest, with_web_clips,
 };
 
 /// Pointer travel before a press becomes a lift.
@@ -35,6 +36,13 @@ pub const MERGE_DWELL: f64 = 0.45;
 pub const EDGE_DWELL: f64 = 0.7;
 /// How long a notice shows.
 const NOTICE_SECONDS: f64 = 3.2;
+/// How long a sheet body waits for the body it replaces to fade out (`view::approval`).
+pub const SHEET_WAIT: f32 = 0.12;
+/// How long a sheet body takes to fade in.
+pub const SHEET_FADE_IN: f32 = 0.14;
+/// Time after a sheet's body has faded in, at its slowest, before Apply or Restore takes a
+/// click or Return: as macOS ignores a click on a sheet that just appeared.
+const SEND_GUARD: f64 = 0.1;
 
 /// Where a held icon rests, so a wait can end in an action.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +135,12 @@ pub struct Tidy {
     sheet: Sheet,
     /// The sheet opened on its present body: no other body showed before it.
     sheet_fresh: bool,
+    /// Counts the bodies the sheet showed: a report that a body's buttons came on screen is for
+    /// the body it names.
+    sheet_shown: u64,
+    /// When a frame first drew the present body's buttons and what a send also does on screen.
+    /// Apply and Restore take a press only [`SEND_GUARD`] after the body faded in from then.
+    presented: Option<f64>,
     attention: Option<Attention>,
     /// A write may have landed unseen, or an earlier one is open: no review until Check Phone.
     unchecked: bool,
@@ -204,6 +218,8 @@ impl Tidy {
             more_below: rune::LiveText::new(""),
             sheet: Sheet::Closed,
             sheet_fresh: false,
+            sheet_shown: 0,
+            presented: None,
             attention: None,
             unchecked: false,
             applying: None,
@@ -314,10 +330,42 @@ impl Tidy {
 
     fn show(&mut self, sheet: Sheet) {
         self.sheet_fresh = matches!(self.sheet, Sheet::Closed);
+        // A body of the same kind stays on screen with new words: a press waits again from now.
+        // Any other comes on screen first.
+        let same = std::mem::discriminant(&self.sheet) == std::mem::discriminant(&sheet);
+        self.presented = self.presented.filter(|_| same).map(|_| self.clock);
+        self.sheet_shown += 1;
         self.sheet = sheet;
         self.expanded.clear();
         // A new body reports its own scroll; until it does, no cue from the old one shows.
         self.more_below.set("");
+    }
+
+    /// Which body the sheet shows: [`Tidy::buttons_on_screen`] takes it back.
+    #[must_use]
+    pub fn sheet_shown(&self) -> u64 {
+        self.sheet_shown
+    }
+
+    /// A frame drew the buttons of body `shown` on screen (`on`), or they left it. Only a
+    /// report for the present body counts.
+    pub fn buttons_on_screen(&mut self, shown: u64, on: bool) {
+        if shown != self.sheet_shown {
+            return;
+        }
+        self.presented = if on {
+            self.presented.or(Some(self.clock))
+        } else {
+            None
+        };
+    }
+
+    /// Whether Apply or Restore takes a press now: a frame drew the sheet's buttons and what the
+    /// send also does on screen, and the body has faded in since.
+    #[must_use]
+    pub fn send_armed(&self) -> bool {
+        let wait = f64::from(SHEET_WAIT + SHEET_FADE_IN) + SEND_GUARD;
+        self.presented.is_some_and(|at| self.clock >= at + wait)
     }
 
     /// Whether the person opened the whole of the sheet's list `key`.
@@ -830,7 +878,7 @@ impl Tidy {
 
     /// The Apply button: send the draft the person approved, through the engine.
     pub fn apply(&mut self) {
-        if !matches!(&self.sheet, Sheet::Review(r) if r.problems.is_empty()) {
+        if !self.send_armed() || !matches!(&self.sheet, Sheet::Review(r) if r.problems.is_empty()) {
             return;
         }
         let Some(session) = self.session.take() else {
@@ -868,7 +916,7 @@ impl Tidy {
     /// `seen` once more. While a write's journal is open (Check Phone) it does nothing.
     pub fn restore(&mut self) {
         let Sheet::Done(f) = &self.sheet else { return };
-        if f.verdict != Verdict::NeedsAttention || self.unchecked {
+        if f.verdict != Verdict::NeedsAttention || self.unchecked || !self.send_armed() {
             return;
         }
         let (Some(a), Some(session)) = (&self.attention, &self.session) else {
@@ -1059,10 +1107,16 @@ impl Tidy {
         } = done;
         // The session took the newest read of the window: it is the editor's latest.
         let latest = Latest::of(Some(session.observed()), report.last_read());
+        let clips = web_clip_pages(session.base(), &report.outcome);
         self.session = Some(session);
         let offer = report.take_restore_offer();
         self.unchecked |= needs_check(&report.outcome, journal_open);
-        let mut finish = finish_from(&report, backup_at.map(time_text), latest, Job::Apply);
+        let mut finish = with_web_clips(
+            finish_from(&report, backup_at.map(time_text), latest, Job::Apply),
+            &clips,
+            Job::Apply,
+        );
+        finish.notes.extend(folded_note(report.folded()));
         let approved = self.applying.take().map(|(base, approved)| {
             finish.lost = changes::lost(&base, &approved, &self.names, report.conflicts());
             approved
@@ -1096,9 +1150,12 @@ impl Tidy {
         let Refreshed { session, loaded } = done;
         let read = loaded.is_ok().then(|| session.observed());
         // `base` and `draft` still hold the layouts from before the read.
-        let lost = match &loaded {
-            Ok(conflicts) => changes::lost(&self.base, &self.draft, &self.names, conflicts),
-            Err(_) => Vec::new(),
+        let (lost, folded) = match &loaded {
+            Ok(r) => (
+                changes::lost(&self.base, &self.draft, &self.names, &r.conflicts),
+                folded_note(r.folded),
+            ),
+            Err(_) => (Vec::new(), None),
         };
         self.session = Some(session);
         self.sync();
@@ -1107,10 +1164,14 @@ impl Tidy {
             self.unchecked = true;
         }
         let mut finish = self.restored.take().map(|w| {
-            let mut f = with_latest(
-                w.finish,
-                &w.outcome,
-                Latest::of(read, w.last_read),
+            let mut f = with_web_clips(
+                with_latest(
+                    w.finish,
+                    &w.outcome,
+                    Latest::of(read, w.last_read),
+                    Job::Restore,
+                ),
+                &web_clip_pages(&self.base, &w.outcome),
                 Job::Restore,
             );
             if loaded.is_err() {
@@ -1129,6 +1190,7 @@ impl Tidy {
         }
         if let Some(mut f) = finish {
             f.lost = lost;
+            f.notes.extend(folded);
             self.show(Sheet::Done(f));
         }
     }
@@ -1153,8 +1215,9 @@ impl Tidy {
         let mut finish = finish_checked(last.map(|c| &c.outcome), latest, open);
         match &loaded {
             // `base` and `draft` still hold the layouts from before the check.
-            Ok(conflicts) => {
-                finish.lost = changes::lost(&self.base, &self.draft, &self.names, conflicts);
+            Ok(r) => {
+                finish.lost = changes::lost(&self.base, &self.draft, &self.names, &r.conflicts);
+                finish.notes.extend(folded_note(r.folded));
             }
             Err(_) => finish
                 .notes
@@ -1230,6 +1293,19 @@ fn offer_note(approved: bool, reads: &[Seen]) -> &'static str {
             "tidy did not see the reads that made this offer, and it lists no difference from the layout you approved, so it cannot call the write done."
         }
     }
+}
+
+/// For each web clip `outcome` let pass, its page in `read`, from 0.
+fn web_clip_pages(read: &Layout, outcome: &Outcome) -> Vec<Option<usize>> {
+    web_clips_added(outcome)
+        .into_iter()
+        .map(|d| {
+            let id = ItemId::Display(d);
+            read.pages()
+                .iter()
+                .position(|p| p.tiles().iter().any(|t| t.id() == id))
+        })
+        .collect()
 }
 
 /// `2:41 PM`, on the Mac's clock.

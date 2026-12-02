@@ -138,12 +138,28 @@ impl Ui {
         [e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0]
     }
 
+    /// A person's click. A person clicks a send button (Apply, Restore) once they have seen
+    /// it: the click waits until the sheet has shown it ([`Tidy::send_armed`]). Tests of a
+    /// press that comes too early press without this.
     pub fn click(&mut self, key: &str) {
+        if matches!(key, "apply" | "restore") {
+            self.until_armed();
+        }
         let [x, y] = self.center(key);
         self.rt.pointer_down(x, y);
         self.rt.frame(0.0);
         self.rt.pointer_up(x, y);
         self.frames(3);
+    }
+
+    /// Frames until Apply or Restore takes a press, or two seconds of frames.
+    pub fn until_armed(&mut self) {
+        for _ in 0..120 {
+            if self.rt.state.send_armed() {
+                return;
+            }
+            self.rt.frame(1.0 / 60.0);
+        }
     }
 
     /// Press on `from`, move to `to` in `steps` frames of 120 Hz, then wait `hold` seconds.
@@ -417,4 +433,60 @@ pub fn long_draft(ui: &mut Ui, n: usize) {
         "{}",
         ui.rt.state.lines().len()
     );
+}
+
+/// Return, as a person presses it for a sheet's default button. No frame runs.
+pub fn press_return(ui: &mut Ui) {
+    ui.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+}
+
+/// A web clip nobody approved appears at the end of page 3, as iOS may add one (P25).
+pub fn add_web_clip_on_page_3(dev: &mut tidy_sim::SimDevice) {
+    let (icon, _) = tidy_sim::fixture::web_clip(
+        "00C0FFEE0000BEEF",
+        "Stray Clip",
+        "https://stray.tidy.invalid/clip",
+    );
+    let page = &mut dev.state_mut().pages[2];
+    let cell = page.slots.iter().map(|s| s.cell + 1).max().unwrap_or(0);
+    page.slots.push(tidy_sim::model::Slot { cell, icon });
+}
+
+/// Move the first icon of the draft's dock to the front of page 3, as one edit. `None` when
+/// there is no such icon or page, or the move fails.
+pub fn dock_icon_to_page_3(tidy: &mut Tidy) -> Option<tidy_core::ItemId> {
+    let item = tidy.draft().dock().iter().find_map(|t| match t {
+        tidy_core::DockTile::Icon(i) => Some(i.id().clone()),
+        tidy_core::DockTile::Folder(_) => None,
+    })?;
+    let target = tidy.draft().pages().get(2)?.key();
+    let mut moved = false;
+    tidy.edit(|s| {
+        moved = s
+            .move_item(
+                &item,
+                tidy_core::Place {
+                    container: tidy_core::Container::Page(target),
+                    index: 0,
+                },
+            )
+            .is_ok();
+    });
+    moved.then_some(item)
+}
+
+/// Presses on the element `key` with the pointer, with no frame after the release.
+pub fn press(ui: &mut Ui, key: &str) {
+    let [x, y] = ui.center(key);
+    ui.rt.pointer_down(x, y);
+    ui.rt.frame(0.0);
+    ui.rt.pointer_up(x, y);
+}
+
+/// Whether the draft's dock holds `item`.
+pub fn in_dock(tidy: &Tidy, item: &tidy_core::ItemId) -> bool {
+    tidy.draft().dock().iter().any(|t| &t.id() == item)
 }

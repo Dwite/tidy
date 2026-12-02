@@ -165,6 +165,7 @@ const COVERED: &[&str] = &[
     "RawReply",
     "RawReply legacy",
     "Readback",
+    "Rebased",
     "Record",
     "Refusal",
     "Rejection",
@@ -1008,6 +1009,13 @@ fn change_list(shown: &mut Shown, w: &World) -> (ChangeSet, Names) {
         "the phone changed the draft's page"
     );
     shown.add("replay conflicts", &merged);
+    let (mut again, _) = Session::read(&edited, w.grid.clone(), &Looks::new()).expect("decodes");
+    shown.add(
+        "Rebased",
+        &again
+            .reread_keeping_edits(&w.source, w.grid.clone())
+            .expect("rebases"),
+    );
     for c in &merged.conflicts {
         shown.add("Conflict", c);
         shown.add("Lost", &c.lost);

@@ -4,8 +4,11 @@
 //! moved between cells, an edit, Apply (with or without a change right after the send, a change
 //! after a later read of its window, a failed read after the send), Restore (the same options),
 //! Keep, Check Phone (with or without a failed read, a change after one of its reads, or the
-//! newest verified journal cut back to `ending verified` and the phone changed first), and
-//! closing the sheet. A hidden page and a cell are parts a read does not show.
+//! newest verified journal cut back to `ending verified` and the phone changed first), closing
+//! the sheet, a press on Apply or Restore before its sheet has shown (review r6: Return in the
+//! frame the sheet opens, Return and clicks while it fades in), and two edits made one at a time
+//! before a re-read (a Restore the engine refuses, or Check Phone). A hidden page and a cell are
+//! parts a read does not show.
 //!
 //! The phone changes between steps, or by a change scripted inside a step after its send or
 //! after one of its reads. A scripted change or failure belongs to its step: what did not run is
@@ -27,12 +30,14 @@
 //!    the window next to the button; a claim names every part a read does not show, on lines
 //!    the sheet draws.
 //! 6. a check that ends a journal `verified`, `restored` or `not-applied` shows that result.
+//! 7. two edits made one at a time stay two undo steps over a re-read that names no lost edit:
+//!    one Undo takes back the second only, a second Undo the first.
 //!
-//! Each sequence starts with one of four fixed prefixes (review r4), then random steps: a grid
+//! Each sequence starts with one of five fixed prefixes (review r4, r6), then random steps: a grid
 //! change between recovery's last read and the check's own read; a Restore over an open offer
 //! with a change before its first readback and a failed second one; a hidden page and a moved
 //! stack before a Restore; a verified apply stopped at `ending verified`, a change, then Check
-//! Phone.
+//! Phone; an offer, a press before the review shows, then two edits and a refused Restore.
 //!
 //! Every sequence runs in the smallest window the app allows. Odd seeds run on the iOS 27.2
 //! profile (it adjusts a write, so a check by exact content never verifies it); even seeds on a
@@ -107,6 +112,12 @@ enum Step {
         ending: bool,
     },
     Close,
+    /// Open the review (or the offer when no review may open) and press its send before the
+    /// sheet has shown: Return in the frame it opens, Return and a click while it fades in.
+    Early,
+    /// Two dock icons to page 3, one edit each; the phone's page 1 changes; then a Restore the
+    /// engine refuses (an offer is open) or Check Phone.
+    Steps,
 }
 
 impl Step {
@@ -123,6 +134,8 @@ impl Step {
             Self::Keep => "keep",
             Self::Check { .. } => "check",
             Self::Close => "close",
+            Self::Early => "early press",
+            Self::Steps => "steps",
         }
     }
 }
@@ -132,7 +145,7 @@ fn step(r: &mut Rng) -> Step {
     let some = |r: &mut Rng, odds: u64| {
         (r.below(odds) == 0).then(|| 1 + usize::try_from(r.below(3)).unwrap())
     };
-    match r.below(25) {
+    match r.below(27) {
         0..=2 => Step::Grid,
         3..=4 => Step::Swap,
         5 => Step::Hide,
@@ -155,6 +168,8 @@ fn step(r: &mut Rng) -> Step {
             later: some(r, 2).map(|k| (k, r.below(2) == 0)),
             ending: r.below(4) == 0,
         },
+        25 => Step::Early,
+        26 => Step::Steps,
         _ => Step::Close,
     }
 }
@@ -171,7 +186,7 @@ const HURT: Step = Step::Apply {
 };
 
 /// The fixed starts of a sequence (review r4), each a case the random part found rarely.
-const PREFIXES: [&[Step]; 4] = [
+const PREFIXES: [&[Step]; 5] = [
     // A write left open by a failed read; Check Phone's recovery reads, then the grid changes
     // before the check's own read.
     &[
@@ -217,6 +232,8 @@ const PREFIXES: [&[Step]; 4] = [
             ending: true,
         },
     ],
+    // An open offer, Not Now; a press before the review shows; two edits and a refused Restore.
+    &[HURT, Step::Close, Step::Early, Step::Steps],
 ];
 
 /// What the oracle tracks across steps.
@@ -541,7 +558,109 @@ fn run(ui: &mut Ui, o: &mut Oracle, s: Step) -> Shown {
             close(ui);
             None
         }
+        Step::Early => {
+            early_press(ui, o);
+            None
+        }
+        Step::Steps => {
+            undo_steps(ui, o);
+            None
+        }
     }
+}
+
+/// Open the review, or the offer when no review may open, and press its send at once: Return
+/// before any frame draws the sheet, then Return and a click on the send in each frame of its
+/// fade-in. Oracle 1 holds that nothing goes out: this step is neither Apply nor Restore.
+fn early_press(ui: &mut Ui, o: &mut Oracle) {
+    close(ui);
+    let send = if ui.rt.state.can_review() {
+        if ui.rt.state.lines().is_empty() {
+            ui.edit(|t| common::move_many(t, 1));
+        }
+        ui.rt.update(|s, _| s.review());
+        "apply"
+    } else if ui.rt.state.can_restore() {
+        ui.rt.update(|s, _| s.show_restore());
+        "restore"
+    } else {
+        return;
+    };
+    common::press_return(ui);
+    ui.rt.frame(1.0 / 60.0);
+    for _ in 0..6 {
+        common::press_return(ui);
+        ui.rt.frame(1.0 / 60.0);
+        if ui.has(send) {
+            common::press(ui, send);
+        }
+    }
+    ui.frames(3);
+    o.count("early press");
+    finish(ui, "an early send ends");
+}
+
+/// Oracle 7: two dock icons go to page 3, one edit each; the phone's page 1 changes; a Restore
+/// the engine refuses, or Check Phone, re-reads the phone. Unless the sheet names a lost edit,
+/// one Undo takes back the second move only and a second Undo the first. Redo puts both back.
+fn undo_steps(ui: &mut Ui, o: &mut Oracle) {
+    close(ui);
+    let page_1_edited = ui
+        .rt
+        .state
+        .draft()
+        .pages()
+        .first()
+        .is_some_and(|p| ui.rt.state.page_changed(p.key()));
+    if !matches!(ui.rt.state.sheet(), Sheet::Closed) || any_open(ui) || page_1_edited {
+        return;
+    }
+    let mut moved = (None, None);
+    ui.edit(|t| moved.0 = common::dock_icon_to_page_3(t));
+    ui.edit(|t| moved.1 = common::dock_icon_to_page_3(t));
+    let (Some(first), Some(second)) = moved else {
+        return;
+    };
+    ui.phone.edit(swap_first_two);
+    if ui.rt.state.can_restore() {
+        ui.edit(tidy_app::state::Tidy::show_restore);
+        ui.until_armed();
+        ui.edit(tidy_app::state::Tidy::restore);
+        if finish(ui, "the refused restore ends") {
+            o.count("restore refused over two steps");
+        }
+    } else {
+        ui.edit(tidy_app::state::Tidy::check_phone);
+        finish(ui, "the check over two steps ends");
+    }
+    if lost_named(ui) {
+        o.count("steps lost, named");
+        return;
+    }
+    close(ui);
+    let state = |ui: &Ui| {
+        (
+            common::in_dock(&ui.rt.state, &first),
+            common::in_dock(&ui.rt.state, &second),
+        )
+    };
+    assert_eq!(state(ui), (false, false), "both edits survive the re-read");
+    ui.key('z', false);
+    assert_eq!(
+        state(ui),
+        (false, true),
+        "one Undo takes back the second move only"
+    );
+    ui.key('z', false);
+    assert_eq!(
+        state(ui),
+        (true, true),
+        "a second Undo takes back the first"
+    );
+    ui.key('z', true);
+    ui.key('z', true);
+    assert_eq!(state(ui), (false, false), "Redo puts both back");
+    o.count("undo steps kept");
 }
 
 /// The grid digest of the Demo's grid at `cols` columns.
@@ -697,7 +816,7 @@ fn case(seed: u64, o: &mut Oracle) {
     let mut ui = Ui::sized(phone, false, 1.0, common::instant(), MIN_WINDOW);
     o.edit = None;
     let mut trail = Vec::new();
-    let prefix = PREFIXES[usize::try_from(seed / 2 % 4).unwrap()];
+    let prefix = PREFIXES[usize::try_from(seed / 2 % 5).unwrap()];
     let random: Vec<Step> = (0..8).map(|_| step(&mut r)).collect();
     for &s in prefix.iter().chain(&random) {
         trail.push(s);
@@ -822,6 +941,9 @@ fn every_send_and_every_claim_is_bound_to_what_the_person_saw() {
         "unread HiddenPages written, named",
         "unread Cells written, named",
         "long draft",
+        "early press",
+        "undo steps kept",
+        "restore refused over two steps",
     ] {
         assert!(o.counts.contains_key(want), "never {want}: {:?}", o.counts);
     }

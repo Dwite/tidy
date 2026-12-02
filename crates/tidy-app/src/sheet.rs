@@ -17,7 +17,8 @@
 //! show (icons, order, grid): a send that reads as before still wrote the rest.
 
 use tidy_core::{
-    AbortReason, FailKind, ItemId, Outcome, PhoneRead, Recovery, Seen, Violation, Warning, Written,
+    AbortReason, DisplayId, FailKind, ItemId, Outcome, PhoneRead, Recovery, Seen, Tolerance,
+    Violation, Warning, Written,
 };
 use tidy_engine::Report;
 
@@ -122,6 +123,9 @@ pub struct Finish {
     /// The parts no read shows: on a Restore offer, what the Restore may change unchecked; on a
     /// result, what its reads did not check.
     pub unchecked: Vec<Written>,
+    /// What the reads showed on the phone besides the state the result stands for, one line
+    /// each: a web clip iOS added (P25). The comparator lets it pass; the sheet names it.
+    pub extra: Vec<String>,
 }
 
 /// What the editor's latest read says of a result's state.
@@ -335,6 +339,7 @@ fn finish(verdict: Verdict, title: &str, detail: &str) -> Finish {
         backup: None,
         shows: None,
         unchecked: Vec::new(),
+        extra: Vec::new(),
     }
 }
 
@@ -474,6 +479,96 @@ pub fn needs_check(outcome: &Outcome, journal_open: bool) -> bool {
         )
 }
 
+/// The tolerances a result counts as the phone adjusting itself: all but the web clips it
+/// added, which [`with_web_clips`] names one by one.
+fn adjusted(tolerated: &[Tolerance]) -> usize {
+    tolerated
+        .iter()
+        .filter(|t| !matches!(t, Tolerance::WebClipsAdded(_)))
+        .count()
+}
+
+/// The web clips a verified write or Restore let pass because iOS may add them (P25): on the
+/// phone, and in neither the target nor the state before the send.
+#[must_use]
+pub fn web_clips_added(outcome: &Outcome) -> Vec<DisplayId> {
+    let (Outcome::Verified { tolerated, .. } | Outcome::Restored { tolerated, .. }) = outcome
+    else {
+        return Vec::new();
+    };
+    tolerated
+        .iter()
+        .filter_map(|t| match t {
+            Tolerance::WebClipsAdded(ids) => Some(ids.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// A result whose reads also showed web clips nobody approved. `pages` holds, for each clip,
+/// its page in the latest read, from 0 (`None`: not found there). The result no longer claims
+/// the state it stands for: it names each clip, and the title and the detail say the phone
+/// shows more, unless a later read already made the result history.
+#[must_use]
+pub fn with_web_clips(mut f: Finish, pages: &[Option<usize>], job: Job) -> Finish {
+    if pages.is_empty() {
+        return f;
+    }
+    let (word, target, approved) = if job == Job::Restore {
+        ("Restore", "the backup", "the backup")
+    } else {
+        ("Write", "your new layout", "the approved layout")
+    };
+    let n = pages.len();
+    f.extra = pages
+        .iter()
+        .map(|p| {
+            let at = p.map_or_else(String::new, |p| format!(" on page {}", p + 1));
+            format!("Also on the phone: a web clip{at} that was not in {approved}.")
+        })
+        .collect();
+    f.result = Some(format!(
+        "{word} result: Sent. The reads after the send also showed {}, which {target} does not have.",
+        if n == 1 { "a web clip" } else { "web clips" }
+    ));
+    if matches!(f.verdict, Verdict::Verified | Verdict::Restored) {
+        f.title = format!(
+            "{}, and the phone shows {} extra web clip{}",
+            if job == Job::Restore {
+                "Backup restored"
+            } else {
+                "Applied"
+            },
+            if n == 1 {
+                "an".to_owned()
+            } else {
+                n.to_string()
+            },
+            plural(n)
+        );
+        f.detail = format!(
+            "tidy read the phone back. Besides {target}, it shows what is listed below. tidy did not put it there."
+        );
+    }
+    f
+}
+
+/// The undo steps a re-read could not keep apart, in words: `None` when it kept each.
+#[must_use]
+pub fn folded_note(folded: usize) -> Option<String> {
+    match folded {
+        0 => None,
+        1 => Some(
+            "One undo step joined the step after it: tidy could not keep it apart over the phone’s latest read."
+                .to_owned(),
+        ),
+        n => Some(format!(
+            "{n} undo steps joined the steps after them: tidy could not keep them apart over the phone’s latest read."
+        )),
+    }
+}
+
 /// The sheet of a Restore offer whose `seen` state the editor does not hold: the phone changed
 /// since the offer was made, and a Restore would refuse it. tidy never takes a later read as the
 /// offer's state.
@@ -497,11 +592,11 @@ pub fn finish_for(outcome: &Outcome) -> Finish {
                 "tidy read the phone back: its icons, their order and the grid match your new layout.",
             );
             f.unchecked = unchecked();
-            if !tolerated.is_empty() {
+            let n = adjusted(tolerated);
+            if n > 0 {
                 f.notes.push(format!(
-                    "The phone adjusted {} thing{} on its own. tidy allowed it.",
-                    tolerated.len(),
-                    plural(tolerated.len())
+                    "The phone adjusted {n} thing{} on its own. tidy allowed it.",
+                    plural(n)
                 ));
             }
             f
@@ -513,7 +608,7 @@ pub fn finish_for(outcome: &Outcome) -> Finish {
                 "tidy read the phone back: its icons, their order and the grid match the backup.",
             );
             f.unchecked = unchecked();
-            if !tolerated.is_empty() {
+            if adjusted(tolerated) > 0 {
                 f.notes
                     .push("The phone adjusted a few things on its own.".to_owned());
             }
