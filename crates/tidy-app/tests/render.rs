@@ -1,0 +1,121 @@
+//! Renders the screens the app is judged by to PNG, on the headless GPU, into `artifacts/` (or
+//! the folder `TIDY_SHOTS` names). The element-tree tests in `ui.rs` are the checks; these
+//! pictures are the secondary evidence, and CI uploads them. Nothing here is committed.
+
+mod common;
+
+use std::path::PathBuf;
+
+use common::Ui;
+use rune::render::{Gpu, Offscreen, Renderer, write_png};
+use tidy_app::demo::DemoPhone;
+use tidy_app::sheet::Sheet;
+use tidy_app::view::WINDOW;
+
+const SCALE: f32 = 2.0;
+
+fn out_dir() -> PathBuf {
+    let dir = std::env::var_os("TIDY_SHOTS").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts"),
+        PathBuf::from,
+    );
+    std::fs::create_dir_all(&dir).expect("create the shots folder");
+    dir.canonicalize().expect("the shots folder path")
+}
+
+struct Camera {
+    gpu: Gpu,
+    renderer: Renderer,
+    target: Offscreen,
+    dir: PathBuf,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "window sizes are small positive point counts"
+)]
+fn pixels(points: f32) -> u32 {
+    (points * SCALE).round() as u32
+}
+
+impl Camera {
+    fn new() -> Self {
+        let gpu = Gpu::headless();
+        let renderer = Renderer::new(&gpu.device, rune::render::OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, pixels(WINDOW.0), pixels(WINDOW.1));
+        Self {
+            gpu,
+            renderer,
+            target,
+            dir: out_dir(),
+        }
+    }
+
+    fn shoot(&mut self, ui: &mut Ui, name: &str) {
+        ui.rt.frame(0.0);
+        self.renderer.render_runtime_to_offscreen(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &self.target,
+            &mut ui.rt,
+        );
+        let rgba = self.target.read(&self.gpu.device);
+        let (w, h) = (pixels(WINDOW.0), pixels(WINDOW.1));
+        assert_eq!(rgba.len(), usize::try_from(w * h * 4).expect("pixel count"));
+        assert!(
+            rgba.chunks(4).any(|p| p[..3] != rgba[..3]),
+            "{name} is not one flat colour"
+        );
+        write_png(&self.dir.join(format!("{name}.png")), w, h, &rgba).expect("write the png");
+    }
+}
+
+#[test]
+fn the_screens_render() {
+    let mut cam = Camera::new();
+
+    let mut light = Ui::scaled(DemoPhone::new(), false, SCALE);
+    cam.shoot(&mut light, "editor-light");
+    let mut dark = Ui::scaled(DemoPhone::new(), true, SCALE);
+    cam.shoot(&mut dark, "editor-dark");
+
+    let mut drag = Ui::scaled(DemoPhone::new(), false, SCALE);
+    let from = drag.center_of("Notes 2");
+    let to = drag.center_of("Photo Roll");
+    let to = [to[0] + 70.0, to[1] + 6.0];
+    drag.drag_to(from, to, 30, 0.0);
+    drag.frames(40);
+    cam.shoot(&mut drag, "mid-drag-light");
+    drag.drop_at(to);
+
+    let mut changes = Ui::scaled(DemoPhone::new(), false, SCALE);
+    changes.edit(tidy_app::scenes::edited);
+    changes.settle();
+    cam.shoot(&mut changes, "change-list-light");
+    changes.click("review");
+    changes.settle();
+    cam.shoot(&mut changes, "approval-sheet-light");
+    changes.click("apply");
+    changes.frames(4);
+    cam.shoot(&mut changes, "applying-light");
+    changes.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    changes.settle();
+    cam.shoot(&mut changes, "apply-result-light");
+
+    let mut hurt = Ui::scaled(DemoPhone::new(), true, SCALE);
+    hurt.edit(tidy_app::scenes::edited);
+    hurt.phone.interfere_after_send(|dev| {
+        if let Some(page) = dev.state_mut().pages.get_mut(0) {
+            page.slots.reverse();
+            for (i, slot) in page.slots.iter_mut().enumerate() {
+                slot.cell = u8::try_from(i).unwrap_or(0);
+            }
+        }
+    });
+    hurt.click("review");
+    hurt.click("apply");
+    hurt.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    hurt.settle();
+    cam.shoot(&mut hurt, "recovery-required-dark");
+}

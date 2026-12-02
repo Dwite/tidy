@@ -25,3 +25,4 @@ pub mod labels;
 pub mod scenes;
 pub mod sheet;
 pub mod state;
+pub mod view;
