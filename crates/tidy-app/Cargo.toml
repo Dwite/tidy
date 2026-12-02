@@ -17,6 +17,7 @@ tidy-core = { path = "../tidy-core" }
 tidy-engine = { path = "../tidy-engine" }
 tidy-sim = { path = "../tidy-sim" }
 bytes.workspace = true
+getrandom = "0.4"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 

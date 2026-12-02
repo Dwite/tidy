@@ -3,7 +3,7 @@
 //! The words come from `tidy-core` (`Change::describe`). This module adds what the list needs to
 //! draw: a kind for the glyph, and the item a line is about.
 
-use tidy_core::{Change, ItemId, Layout, Names, diff};
+use tidy_core::{Change, Conflict, ItemId, Layout, Names, diff};
 
 use crate::engine::AppNames;
 use crate::labels::each_item;
@@ -67,19 +67,44 @@ impl std::fmt::Debug for ChangeLine {
     }
 }
 
-/// The lines for `base` to `draft`, in the order `diff` gives.
+/// Page numbers, folder names and app labels of `base` and `draft`, for `describe`.
 #[must_use]
-pub fn lines(base: &Layout, draft: &Layout, names: &AppNames) -> Vec<ChangeLine> {
-    let set = diff(base, draft);
-    if set.is_empty() {
-        return Vec::new();
-    }
+pub fn names(base: &Layout, draft: &Layout, names: &AppNames) -> Names {
     let mut n = Names::for_layouts(base, draft);
     for layout in [base, draft] {
         each_item(layout, names, |id, label| {
             n = std::mem::take(&mut n).with_label(id, label);
         });
     }
+    n
+}
+
+/// Edits a reread could not keep, one line each, without the `Not applied: ` lead.
+#[must_use]
+pub fn lost(base: &Layout, draft: &Layout, app_names: &AppNames, lost: &[Conflict]) -> Vec<String> {
+    if lost.is_empty() {
+        return Vec::new();
+    }
+    let n = names(base, draft, app_names);
+    lost.iter()
+        .map(|c| {
+            let line = c.describe(&n);
+            match line.strip_prefix("Not applied: ") {
+                Some(rest) => rest.to_owned(),
+                None => line,
+            }
+        })
+        .collect()
+}
+
+/// The lines for `base` to `draft`, in the order `diff` gives.
+#[must_use]
+pub fn lines(base: &Layout, draft: &Layout, app_names: &AppNames) -> Vec<ChangeLine> {
+    let set = diff(base, draft);
+    if set.is_empty() {
+        return Vec::new();
+    }
+    let n = names(base, draft, app_names);
     set.iter()
         .map(|c| {
             let (kind, item) = kind_of(c);

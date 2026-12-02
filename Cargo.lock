@@ -3976,6 +3976,7 @@ name = "tidy-app"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "getrandom 0.4.3",
  "rune",
  "serde_json",
  "thiserror 2.0.21",

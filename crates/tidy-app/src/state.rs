@@ -17,12 +17,15 @@ use crate::art::IconCache;
 use crate::changes::{self, ChangeLine};
 use crate::demo::{DEMO_NAME, DemoPhone};
 use crate::engine::{
-    AppNames, Applied, ApplyJob, Backend, EngineHandle, Event, LoadError, Refreshed, RestoreJob,
-    Restored, Stage, demo_config, load_blocking,
+    AppNames, Applied, ApplyJob, Backend, Checked, EngineHandle, Event, LoadError, Refreshed,
+    RestoreJob, Restored, Stage, demo_config, load_blocking,
 };
 use crate::geo::{self, Rect};
 use crate::labels::{each_item, icon_label, item_key};
-use crate::sheet::{Finish, Review, Sheet, Verdict, Work, finish_from, warning_text};
+use crate::sheet::{
+    Finish, Job, Review, Sheet, Verdict, Work, finish_checked, finish_from, needs_check,
+    warning_text,
+};
 
 /// Pointer travel before a press becomes a lift.
 const LIFT_DISTANCE: f32 = 4.0;
@@ -102,6 +105,10 @@ pub struct Tidy {
     offset: Live<[f32; 2]>,
     sheet: Sheet,
     attention: Option<Attention>,
+    /// A write may have landed unseen, or an earlier one is open: no review until Check Phone.
+    unchecked: bool,
+    /// The base and the draft of the write in flight, for the sheet's differences.
+    applying: Option<(Layout, Layout)>,
     /// The outcome of a Restore, waiting for the phone to be read again.
     restored: Option<Finish>,
     notice: Option<Notice>,
@@ -146,6 +153,8 @@ impl Tidy {
             offset: Live::new([0.0, 0.0]),
             sheet: Sheet::Closed,
             attention: None,
+            unchecked: false,
+            applying: None,
             restored: None,
             notice: None,
             load_error: None,
@@ -237,6 +246,12 @@ impl Tidy {
     #[must_use]
     pub fn sheet(&self) -> &Sheet {
         &self.sheet
+    }
+
+    /// Whether tidy must read the phone (Check Phone) before the next review.
+    #[must_use]
+    pub fn needs_check(&self) -> bool {
+        self.unchecked
     }
 
     /// Whether a Restore offer waits for the person.
@@ -531,7 +546,11 @@ impl Tidy {
 
     /// Open the sheet on the change list, with what a check of the draft finds.
     pub fn review(&mut self) {
-        if self.carry.is_some() || self.lines.is_empty() || !matches!(self.sheet, Sheet::Closed) {
+        if self.carry.is_some()
+            || self.unchecked
+            || self.lines.is_empty()
+            || !matches!(self.sheet, Sheet::Closed)
+        {
             return;
         }
         let Some(session) = &self.session else { return };
@@ -600,9 +619,26 @@ impl Tidy {
             return;
         };
         let approved = session.layout().clone();
+        self.applying = Some((session.base().clone(), approved.clone()));
         self.engine.apply(ApplyJob { session, approved });
         self.sheet = Sheet::Working(Work {
-            restoring: false,
+            job: Job::Apply,
+            stage: Stage::Checking,
+        });
+    }
+
+    /// Check Phone: close a write left open by reading the phone, then read it again. It never
+    /// writes.
+    pub fn check_phone(&mut self) {
+        if self.carry.is_some() || !matches!(self.sheet, Sheet::Closed | Sheet::Done(_)) {
+            return;
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        self.engine.check(session);
+        self.sheet = Sheet::Working(Work {
+            job: Job::Check,
             stage: Stage::Checking,
         });
     }
@@ -618,7 +654,7 @@ impl Tidy {
         };
         self.engine.restore(RestoreJob { offer });
         self.sheet = Sheet::Working(Work {
-            restoring: true,
+            job: Job::Restore,
             stage: Stage::Checking,
         });
     }
@@ -694,7 +730,17 @@ impl Tidy {
                 } = *done;
                 self.session = Some(session);
                 self.forget_moot_offer();
-                let finish = finish_from(&report, backup_at.map(time_text));
+                self.unchecked |= needs_check(&report.outcome);
+                let mut finish = finish_from(&report, backup_at.map(time_text));
+                if let (Some((base, approved)), Some(s)) = (self.applying.take(), &self.session) {
+                    if finish.verdict == Verdict::NeedsAttention {
+                        finish.differences = changes::lines(s.base(), &approved, &self.names)
+                            .into_iter()
+                            .map(|l| l.text)
+                            .collect();
+                    }
+                    finish.lost = changes::lost(&base, &approved, &self.names, report.conflicts());
+                }
                 self.offered(report.take_restore_offer(), &finish);
                 self.sheet = Sheet::Done(finish);
                 self.sync();
@@ -705,6 +751,7 @@ impl Tidy {
                     mut report,
                     backup_at,
                 } = *done;
+                self.unchecked |= needs_check(&report.outcome);
                 let finish = finish_from(&report, backup_at.map(time_text));
                 self.offered(report.take_restore_offer(), &finish);
                 self.restored = Some(finish);
@@ -730,11 +777,46 @@ impl Tidy {
                 }
                 true
             }
+            Event::Checked(done) => {
+                self.checked(*done);
+                true
+            }
         }
     }
 }
 
 impl Tidy {
+    fn checked(&mut self, done: Checked) {
+        let Checked {
+            session,
+            recovered,
+            loaded,
+        } = done;
+        self.session = Some(session);
+        // `None`: recovery could not run, so a write may still be open.
+        let open = recovered
+            .as_ref()
+            .is_none_or(|all| all.iter().any(|r| !r.closed));
+        let mut recovered = recovered.unwrap_or_default();
+        let outcome = recovered.last().map(|r| r.outcome.clone());
+        let offer = recovered.iter_mut().find_map(|r| r.offer.take());
+        let mut finish = finish_checked(outcome.as_ref(), open);
+        match &loaded {
+            // `base` and `draft` still hold the layouts from before the check.
+            Ok(conflicts) => {
+                finish.lost = changes::lost(&self.base, &self.draft, &self.names, conflicts);
+                self.forget_moot_offer();
+            }
+            Err(_) => finish
+                .notes
+                .push("tidy could not read the Home Screen after the check.".to_owned()),
+        }
+        self.unchecked = open || loaded.is_err();
+        self.offered(offer, &finish);
+        self.sheet = Sheet::Done(finish);
+        self.sync();
+    }
+
     fn offered(&mut self, offer: Option<RestoreOffer>, finish: &Finish) {
         if let Some(offer) = offer {
             self.attention = Some(Attention {

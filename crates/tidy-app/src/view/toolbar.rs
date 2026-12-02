@@ -51,6 +51,19 @@ pub fn toolbar(t: &Theme, tidy: &Tidy) -> El {
             |app: &mut Tidy, _| app.redo(),
         ))
         .child(el().w(10.0));
+    if tidy.needs_check() {
+        right = right.child(
+            button(
+                t,
+                "toolbar-check-phone",
+                "Check Phone",
+                Look::Plain,
+                true,
+                |app: &mut Tidy, _| app.check_phone(),
+            )
+            .mr(6.0),
+        );
+    }
     if tidy.can_restore() {
         right = right.child(
             button(
@@ -72,7 +85,7 @@ pub fn toolbar(t: &Theme, tidy: &Tidy) -> El {
         "review",
         &review_label,
         Look::Primary,
-        count > 0,
+        count > 0 && !tidy.needs_check(),
         |app: &mut Tidy, _| app.review(),
     ));
     row()

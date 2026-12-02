@@ -31,10 +31,20 @@ pub struct Review {
     pub problems: Vec<String>,
 }
 
-/// Progress of the apply or Restore in flight.
+/// What the engine is doing for the sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    Apply,
+    /// A Restore the person approved.
+    Restore,
+    /// Check Phone: reads only.
+    Check,
+}
+
+/// Progress of the apply, Restore or check in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Work {
-    pub restoring: bool,
+    pub job: Job,
     pub stage: Stage,
 }
 
@@ -65,8 +75,11 @@ pub struct Finish {
     pub detail: String,
     /// Things to know: what the read cannot check, what the phone may change by itself.
     pub notes: Vec<String>,
-    /// How many places the phone differs from the target, for `NeedsAttention`.
-    pub differences: usize,
+    /// For `NeedsAttention`: what would make the phone match the layout the person approved, one
+    /// line per change.
+    pub differences: Vec<String>,
+    /// Edits the draft could not keep when the editor took the phone's state after the write.
+    pub lost: Vec<String>,
     /// When the backup taken before the write was saved, as a person reads a time.
     pub backup: Option<String>,
 }
@@ -117,8 +130,8 @@ fn abort_text(reason: &AbortReason) -> (&'static str, &'static str) {
             "tidy sends nothing to a phone it did not plan for.",
         ),
         AbortReason::Unresolved => (
-            "An earlier apply is not closed",
-            "tidy has to look at the phone first.",
+            "An earlier write is not closed",
+            "Nothing was sent. Click Check Phone: tidy reads the phone to close the earlier write, then you can apply.",
         ),
         AbortReason::PinLedger => (
             "The pin record is damaged",
@@ -153,16 +166,40 @@ fn finish(verdict: Verdict, title: &str, detail: &str) -> Finish {
         title: title.to_owned(),
         detail: detail.to_owned(),
         notes: Vec::new(),
-        differences: 0,
+        differences: Vec::new(),
+        lost: Vec::new(),
         backup: None,
     }
 }
 
 /// The sheet's words for an ended write. The warnings of the write are not repeated: the review
-/// showed them before Apply.
+/// showed them before Apply. The caller fills in the differences and the lost edits.
 #[must_use]
 pub fn finish_from(report: &Report, backup_at: Option<String>) -> Finish {
-    let mut out = match &report.outcome {
+    let mut out = finish_for(&report.outcome);
+    out.backup = backup_at.filter(|_| report.backup.is_some());
+    out
+}
+
+/// Whether tidy must read the phone before it plans another write: a write may have landed
+/// unseen, or an earlier one is still open.
+#[must_use]
+pub fn needs_check(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::Failed(
+            FailKind::RecoveryRequired(Recovery::Unreadable)
+                | FailKind::DeviceChanged
+                | FailKind::Inconclusive(_)
+                | FailKind::PinsUnknown
+        ) | Outcome::Aborted(AbortReason::Unresolved)
+    )
+}
+
+/// The sheet's words for `outcome`.
+#[must_use]
+pub fn finish_for(outcome: &Outcome) -> Finish {
+    match outcome {
         Outcome::Verified {
             tolerated,
             unverified,
@@ -212,35 +249,63 @@ pub fn finish_from(report: &Report, backup_at: Option<String>) -> Finish {
             "Not applied",
             "The phone kept its old Home Screen. Nothing changed. Your edits are still here.",
         ),
-        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)) => {
-            let mut f = finish(
-                Verdict::NeedsAttention,
-                "The phone needs your attention",
-                "The phone shows neither the old Home Screen nor your new one. tidy does not undo it by itself. The backup from before the write is saved.",
-            );
-            f.differences = report.difference().len();
-            f
-        }
+        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed)) => finish(
+            Verdict::NeedsAttention,
+            "The phone needs your attention",
+            "The phone shows neither the old Home Screen nor your new one. tidy does not undo it by itself. The backup from before the write is saved.",
+        ),
         Outcome::Failed(FailKind::RecoveryRequired(Recovery::Unreadable)) => finish(
             Verdict::Unconfirmed,
             "tidy could not read the phone",
-            "The write was sent, then the phone stopped answering. Reconnect it. tidy will look again before it writes anything else.",
+            "The write was sent, then the phone stopped answering. Reconnect it, then click Check Phone. tidy writes nothing else until it has read the phone.",
         ),
         Outcome::Failed(FailKind::DeviceChanged) => finish(
             Verdict::Unconfirmed,
             "A different iPhone answered",
-            "The write may be on the first phone. tidy sends nothing more until you reconnect it.",
+            "The write may be on the first phone. Reconnect that phone, then click Check Phone. tidy writes nothing else until it has read it.",
         ),
         Outcome::Failed(FailKind::Inconclusive(_) | FailKind::PinsUnknown) => finish(
             Verdict::Unconfirmed,
             "tidy could not confirm the write",
-            "What the phone shows cannot prove your layout landed. Look at the phone, then read it again.",
+            "What the phone shows cannot prove your layout landed. Look at the phone, then click Check Phone to read it again.",
         ),
         Outcome::Aborted(reason) => {
             let (title, detail) = abort_text(reason);
             finish(Verdict::Stopped, title, detail)
         }
-    };
-    out.backup = backup_at.filter(|_| report.backup.is_some());
-    out
+    }
+}
+
+/// The sheet's words after Check Phone. `outcome` is how the open write ended, if one was open;
+/// `open` is whether one stays open because the phone did not answer.
+#[must_use]
+pub fn finish_checked(outcome: Option<&Outcome>, open: bool) -> Finish {
+    if open {
+        return finish(
+            Verdict::Unconfirmed,
+            "tidy still could not read the phone",
+            "The earlier write stays open. Reconnect the phone, then click Check Phone again. tidy writes nothing until it has read it.",
+        );
+    }
+    match outcome {
+        Some(o @ Outcome::Verified { .. }) => Finish {
+            notes: finish_for(o).notes,
+            ..finish(
+                Verdict::Verified,
+                "The write landed",
+                "tidy read the phone: it shows the Home Screen you approved.",
+            )
+        },
+        Some(Outcome::NotApplied) => finish(
+            Verdict::NotApplied,
+            "The write did not land",
+            "tidy read the phone: it kept its old Home Screen. Your edits are still here.",
+        ),
+        Some(o) => finish_for(o),
+        None => finish(
+            Verdict::AlreadyApplied,
+            "Phone checked",
+            "No write was left open. The editor shows what the phone holds now.",
+        ),
+    }
 }

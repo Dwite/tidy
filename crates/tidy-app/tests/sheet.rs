@@ -4,7 +4,9 @@
 mod common;
 
 use common::Ui;
+use tidy_app::demo::DemoPhone;
 use tidy_app::sheet::{Sheet, Verdict};
+use tidy_sim::Quirks;
 
 fn verdict(ui: &Ui) -> Option<Verdict> {
     match ui.rt.state.sheet() {
@@ -180,4 +182,118 @@ fn review_lists_the_warnings_before_apply_and_the_outcome_does_not_repeat_them()
             "the outcome does not bring back a warning the review showed: {w}"
         );
     }
+}
+
+#[test]
+fn the_outcome_names_where_the_phone_differs_and_the_edits_it_could_not_keep() {
+    let mut ui = Ui::new();
+    ui.edit(tidy_app::scenes::edited);
+    let approved = ui.change_texts();
+    drop(ui);
+    let ui = needs_attention();
+    let first = ui
+        .element("difference-0")
+        .expect("the sheet lists the places that differ");
+    let text = first.label.unwrap_or_default();
+    assert!(text.to_lowercase().contains("page"), "{text}");
+    assert_ne!(
+        ui.change_texts(),
+        approved,
+        "the phone changed page 1 too, so its edits leave the draft"
+    );
+    assert!(
+        ui.has("lost-0"),
+        "edits the reread could not keep are named, not dropped in silence"
+    );
+}
+
+/// A Demo phone that keeps a write exactly as sent, so a check by exact content can prove it.
+fn exact_phone() -> DemoPhone {
+    DemoPhone::with_state(tidy_app::demo::seed(), Quirks::ideal())
+}
+
+/// An apply whose write lands, and then the phone stops answering: the sheet ends on
+/// `Unconfirmed`, and the journal of the write stays open.
+fn unconfirmed(phone: DemoPhone) -> Ui {
+    let mut ui = Ui::on(phone, false);
+    ui.edit(tidy_app::scenes::edited);
+    ui.phone.go_silent_after_send();
+    ui.click("review");
+    ui.click("apply");
+    ui.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::Unconfirmed));
+    assert_eq!(ui.phone.sends(), 1);
+    ui
+}
+
+#[test]
+fn check_phone_closes_a_write_tidy_could_not_confirm() {
+    let mut ui = unconfirmed(exact_phone());
+    ui.phone.speak_again();
+    ui.click("check-phone");
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(
+        verdict(&ui),
+        Some(Verdict::Verified),
+        "the write had landed"
+    );
+    assert!(ui.rt.state.lines().is_empty(), "the phone shows the draft");
+    assert_eq!(ui.phone.sends(), 1, "a check never writes");
+}
+
+#[test]
+fn a_check_of_a_silent_phone_keeps_the_write_open() {
+    let mut ui = unconfirmed(DemoPhone::new());
+    ui.click("check-phone");
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::Unconfirmed));
+    assert!(ui.has("check-phone"), "the person can look again");
+    assert_eq!(ui.phone.sends(), 1);
+}
+
+#[test]
+fn after_an_unconfirmed_write_the_next_write_waits_for_a_check() {
+    let mut ui = unconfirmed(exact_phone());
+    ui.phone.speak_again();
+    ui.click("done");
+    assert!(
+        ui.has("toolbar-check-phone"),
+        "the toolbar offers the check"
+    );
+    ui.rt.update(|s, _| s.review());
+    ui.frames(3);
+    assert!(
+        !matches!(ui.rt.state.sheet(), Sheet::Review(_)),
+        "no review of a new write while the last one is open"
+    );
+    ui.click("toolbar-check-phone");
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::Verified));
+    ui.click("done");
+    assert!(!ui.has("toolbar-check-phone"));
+
+    let icon = first_icon(&ui);
+    let dot = ui.center("dot-2");
+    ui.drag_to(icon, dot, 30, 0.0);
+    ui.drop_at(dot);
+    ui.click("review");
+    ui.click("apply");
+    ui.wait("the apply ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::Verified));
+    assert_eq!(ui.phone.sends(), 2);
+}
+
+#[test]
+fn a_check_that_finds_neither_layout_offers_restore_and_writes_nothing() {
+    // The iOS 27.2 profile adjusts a write on its own. Live, tidy tolerates that; a check after
+    // the fact judges by exact content, so it cannot tell the adjustment from another edit.
+    let mut ui = unconfirmed(DemoPhone::new());
+    ui.phone.speak_again();
+    ui.click("check-phone");
+    ui.wait("the check ends", |s| matches!(s.sheet(), Sheet::Done(_)));
+    assert_eq!(verdict(&ui), Some(Verdict::NeedsAttention));
+    assert!(ui.has("restore"), "the person decides");
+    assert!(!ui.rt.state.needs_check(), "the write is closed");
+    ui.frames(60);
+    assert_eq!(ui.phone.sends(), 1, "a check never writes");
 }

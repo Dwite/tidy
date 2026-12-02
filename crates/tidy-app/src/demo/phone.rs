@@ -30,6 +30,10 @@ struct Script {
     after_send: Option<Interference>,
     /// The next send never lands: the phone keeps its state and the link reports an unknown outcome.
     lose_next_send: bool,
+    /// The next send lands, then the Home Screen stops answering until [`DemoPhone::speak_again`].
+    silent_after_send: bool,
+    /// Reads of the Home Screen fail.
+    silent: bool,
 }
 
 /// The Demo phone. No file, no network, no real phone.
@@ -92,6 +96,17 @@ impl DemoPhone {
         self.script().lose_next_send = true;
     }
 
+    /// The next send lands, then every read of the Home Screen fails until
+    /// [`DemoPhone::speak_again`]: a phone unplugged right after a write.
+    pub fn go_silent_after_send(&self) {
+        self.script().silent_after_send = true;
+    }
+
+    /// The Home Screen answers reads again.
+    pub fn speak_again(&self) {
+        self.script().silent = false;
+    }
+
     /// `setIconState` commands that reached the phone.
     #[must_use]
     pub fn sends(&self) -> usize {
@@ -141,6 +156,10 @@ impl Device for DemoPhone {
     }
 
     async fn read_icon_state(&self) -> Result<RawReply, DeviceError> {
+        if self.script().silent {
+            self.looks.saw_other();
+            return Err(DeviceError::Gone);
+        }
         let got = self.read(SimSession::get_icon_state).and_then(|b| {
             RawReply::parse(Bytes::from(b)).map_err(|_| DeviceError::Protocol("not a plist"))
         });
@@ -184,6 +203,7 @@ impl WriteDevice for DemoPhone {
     ) -> Result<Option<Bytes>, SendError> {
         let (lose, after) = {
             let mut script = self.script();
+            script.silent = std::mem::take(&mut script.silent_after_send);
             (
                 std::mem::take(&mut script.lose_next_send),
                 script.after_send.take(),

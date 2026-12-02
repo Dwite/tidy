@@ -8,6 +8,7 @@
 //! [`Backend`] is the seam for real phones: today only the Demo phone exists.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,13 +17,13 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use rune::Waker;
 use tidy_core::{
-    ApplyConfig, BackupId, Backups, BundleId, Device, DeviceError, DeviceInfo, HelperList,
-    Inventory, Layout, Looks, PageUuid, PngBytes, PrivateText, RawInventory, RawMetrics, RawReply,
-    ReadbackPolicy, Session, Udid, WireFlags, decode_inventory,
+    ApplyConfig, BackupId, Backups, BundleId, Conflict, Device, DeviceError, DeviceInfo,
+    HelperList, Inventory, Layout, Looks, PageUuid, PngBytes, PrivateText, RawInventory,
+    RawMetrics, RawReply, ReadbackPolicy, Session, Udid, WireFlags, decode_inventory,
 };
 use tidy_engine::{
-    ApplyId, ApplyRequest, Host, MemBackups, MemStore, Report, RestoreOffer, RestoreRequest,
-    SendError, Stores, WriteDevice,
+    ApplyId, ApplyRequest, Host, MemBackups, MemStore, Recovered, Report, RestoreOffer,
+    RestoreRequest, SendError, Stores, WriteDevice,
 };
 
 use crate::demo::DemoPhone;
@@ -110,17 +111,29 @@ pub struct Refreshed {
     pub loaded: Result<(), LoadError>,
 }
 
+/// Check Phone: the open writes closed by reading the phone, then the phone read again.
+pub struct Checked {
+    pub session: Session,
+    /// How each open write ended. `None` when recovery could not run (another writer holds the
+    /// phone, or the store failed).
+    pub recovered: Option<Vec<Recovered>>,
+    /// The read after recovery, with the edits it could not keep.
+    pub loaded: Result<Vec<Conflict>, LoadError>,
+}
+
 pub enum Event {
     Stage(Stage),
     Applied(Box<Applied>),
     Restored(Box<Restored>),
     Refreshed(Box<Refreshed>),
+    Checked(Box<Checked>),
 }
 
 enum Command {
     Apply(ApplyJob),
     Restore(RestoreJob),
     Refresh(Session),
+    Check(Session),
 }
 
 /// How the Demo apply paces itself: enough delay for a person to see each step, not the 3 s of a
@@ -313,12 +326,32 @@ fn next_apply_id() -> ApplyId {
     .expect("a counter is a valid apply id")
 }
 
-/// Page ids for new pages. Demo ids only: a real phone needs random UUIDs from the OS.
+static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
+
+/// Page ids for new pages: random version 4 UUIDs, so no two writes reuse one. Should the OS
+/// give no random bytes, a counter that never restarts in this process stands in.
 fn page_ids() -> impl FnMut() -> PageUuid + Send {
-    let mut n = 0u64;
-    move || {
-        n += 1;
-        PageUuid::parse(&format!("00000DE0-0000-4000-8000-{n:012X}")).expect("a valid UUID")
+    || {
+        let mut b = [0u8; 16];
+        if getrandom::fill(&mut b).is_err() {
+            b[..8].copy_from_slice(&NEXT_PAGE.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+            b[8..].copy_from_slice(b"tidy-app");
+        }
+        b[6] = (b[6] & 0x0F) | 0x40;
+        b[8] = (b[8] & 0x3F) | 0x80;
+        let hex = b.iter().fold(String::with_capacity(32), |mut out, x| {
+            let _ = write!(out, "{x:02X}");
+            out
+        });
+        PageUuid::parse(&format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        ))
+        .expect("a valid UUID")
     }
 }
 
@@ -374,6 +407,12 @@ impl EngineHandle {
         let _ = self.commands.send(Command::Refresh(session));
     }
 
+    /// Close any write left open by reading the phone (never a write), then read it again into
+    /// `session`, keeping the edits.
+    pub fn check(&self, session: Session) {
+        let _ = self.commands.send(Command::Check(session));
+    }
+
     /// The next event, if one is ready.
     pub fn try_event(&self) -> Option<Event> {
         self.events.try_recv().ok()
@@ -412,6 +451,10 @@ fn run(phone: &Arc<DemoPhone>, config: &ApplyConfig, notify: &Notifier, rx: &Rec
             Command::Refresh(session) => {
                 let refreshed = rt.block_on(refresh_one(&watched, session));
                 notify.send(Event::Refreshed(Box::new(refreshed)));
+            }
+            Command::Check(session) => {
+                let checked = rt.block_on(check_one(&watched, &stores, config, session));
+                notify.send(Event::Checked(Box::new(checked)));
             }
         }
     }
@@ -493,6 +536,30 @@ async fn restore_one<D: WriteDevice>(
     Restored { report, backup_at }
 }
 
+async fn check_one<D: WriteDevice>(
+    dev: &Watched<D>,
+    stores: &Stores<'_, WatchedBackups>,
+    config: &ApplyConfig,
+    mut session: Session,
+) -> Checked {
+    let udid = dev.info().udid.clone();
+    let recovered = tidy_engine::recover(dev, stores, &udid, config).await.ok();
+    let loaded = async {
+        let grid = dev.read_grid().await.map_err(|_| LoadError::Device)?;
+        let reply = dev.read_icon_state().await.map_err(|_| LoadError::Device)?;
+        session
+            .reread_keeping_edits(&reply, Arc::new(grid))
+            .map(|(_, conflicts)| conflicts)
+            .map_err(|_| LoadError::Decode)
+    }
+    .await;
+    Checked {
+        session,
+        recovered,
+        loaded,
+    }
+}
+
 async fn refresh_one<D: WriteDevice>(dev: &Watched<D>, mut session: Session) -> Refreshed {
     let loaded = async {
         let grid = dev.read_grid().await.map_err(|_| LoadError::Device)?;
@@ -504,4 +571,23 @@ async fn refresh_one<D: WriteDevice>(dev: &Watched<D>, mut session: Session) -> 
     }
     .await;
     Refreshed { session, loaded }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::page_ids;
+
+    #[test]
+    fn page_ids_of_two_applies_never_repeat() {
+        let mut seen = HashSet::new();
+        for _ in 0..2 {
+            let mut next = page_ids();
+            for _ in 0..3 {
+                let id = next();
+                assert!(seen.insert(id.as_str().to_owned()), "a page id came twice");
+            }
+        }
+    }
 }
