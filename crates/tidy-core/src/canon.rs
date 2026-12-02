@@ -152,6 +152,11 @@ impl Fingerprint {
         &self.0
     }
 
+    /// The value of 64 hex digits, as [`Fingerprint::to_hex`] writes it.
+    pub fn from_hex(s: &str) -> Option<Self> {
+        crate::journal::hex32(s).map(Self)
+    }
+
     /// 64 lowercase hex digits.
     pub fn to_hex(&self) -> String {
         use fmt::Write;
@@ -200,6 +205,19 @@ pub fn canon(l: &Layout) -> Canon {
             })
             .collect(),
     }
+}
+
+/// The fingerprint of one page alone: its canonical keys, as [`canon`] lists them, hashed as
+/// a layout with no dock and this one page. A read of the page and a draft of it (pins or not)
+/// give the same value when [`canon`] keys them the same.
+pub(crate) fn page_fingerprint(grid: &Grid, p: &Page) -> Fingerprint {
+    let mut keys: Vec<CanonKey> = screen_order(grid, p).into_iter().map(tile_key).collect();
+    keys.extend(p.exact.as_ref().map(|e| CanonKey::Exact(e.hash)));
+    fingerprint(&Canon {
+        top: None,
+        dock: Vec::new(),
+        pages: vec![keys],
+    })
 }
 
 /// The pages that count: the ones that are not empty (P17).

@@ -29,7 +29,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::change::{Conflict, ConflictReason, refused, replay};
-use crate::compare::{Mismatch, ReadbackPolicy, Site, TargetHeld, Verdict, WriteFacts, compare};
+use crate::compare::{
+    Mismatch, ReadbackPolicy, Site, TargetHeld, Unverifiable, Verdict, WriteFacts, compare,
+};
 use crate::decode::{DecodeError, DecodeNote, Prev, decode, error_envelope};
 use crate::edit::{EditError, Place};
 use crate::history::History;
@@ -37,7 +39,8 @@ use crate::id::{Cell, FolderKey, ItemId, KeyAlloc};
 use crate::item::Icon;
 use crate::layout::{Grid, Layout};
 use crate::looks::{Looks, digest};
-use crate::raw::RawReply;
+use crate::raw::{ContentDigest, RawReply, content_digest};
+use crate::target::target_tree;
 
 /// The reply and grid a base was decoded from, and the notes of that decode. A write sends
 /// locked pages back out of the reply (G3), so it is only ever set with the base.
@@ -227,6 +230,22 @@ impl Session {
         }
         let held = TargetHeld::new(bytes, grid, self.id, self.revision, look);
         Ok(compare(reply, self.layout(), before, used, *p, &held))
+    }
+
+    /// The [`ContentDigest`] of the tree a write of the draft must leave on the phone: a reply
+    /// with this digest is an exact [`Verdict::Match`] of [`Session::compare_readback`] with
+    /// these `used` facts, no tolerance. The apply journal keeps it, so recovery after a crash
+    /// can tell the target from a phone that only shares its canonical form. It keeps the
+    /// draft's grid beside it ([`Grid::digest`]): a reply on another grid is no match.
+    pub fn expected_content(&self, used: &WriteFacts) -> ContentDigest {
+        content_digest(&target_tree(self.layout(), used))
+    }
+
+    /// What no read can check about the draft as a write target (spec §8.4): the list a
+    /// [`Verdict::Match`] of it carries. A plan and its journal intent keep it, so a success
+    /// lists it whether the readback or crash recovery found it.
+    pub fn target_limits(&self) -> Vec<Unverifiable> {
+        crate::compare::unverified(self.layout())
     }
 
     /// Take the read that [`Session::compare_readback`] matched against the current draft.

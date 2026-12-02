@@ -429,6 +429,12 @@ Rules:
 
 ## 7. Apply state machine
 
+> **Decision 2026-12-01 (user, binding): no automatic rollback in v1.** The `RollingBack` state and the rollback rows of the table below are superseded. When a write leaves the phone in neither the state before nor the target, the apply ends in `Failed { kind: RecoveryRequired }`, the app shows the difference, and it offers a Restore. A Restore is a separate apply of the backup that a human approves. It runs the whole machine with its own fresh precheck (lock, identity, inventory, a new read), and it refuses when the phone changed since the human saw the difference. Nothing is sent automatically after a write, for any mismatch or pitfall hint: tidy cannot tell its own SpringBoard side effect from a user edit made during the write. Recovery after a crash judges by raw content: the journal keeps the content digest of the state before and of the exact target, `Verified` and `Restored` need the target's content exactly, and `NotApplied` needs the state before over a whole settle window. Grafts G10 and G11 in [core.md](core.md) state the rule.
+>
+> **Review round 2 (PR 14).** `NotApplied` needs a complete settle window in which every read is the state before, both after a send and in recovery: a mismatch anywhere in the window is `RecoveryRequired(Changed)`, a failed read anywhere leaves the journal open, and a recovery window shorter than `readbacks` keeps the apply pending. The journal intent (`tidy-journal-3`) also keeps the digest of the approved grid (`GridDigest`, equal exactly when the grids are `==`); recovery certifies nothing (`Verified`, `Restored`, `NotApplied`, `PinsUnknown`) from a read on another grid. Another phone after the send is `Failed(DeviceChanged)` with no end line: the first phone's intent stays open. A journal is published whole with its intent (temp file, sync, link), and a journal without a whole, valid intent is corrupt, never empty.
+>
+> **Review round 3 (PR 14).** One rule decides a settle window, live and in recovery: `tidy_core::judge` (module `settle`). Live, the runner turns each read into a `Seen` with the session (tolerances, G9); in recovery each read becomes a `Seen` by exact content on the approved grid. Then, in order: a mismatch anywhere, or any read on another grid, is `RecoveryRequired(Changed)`; a short window or a failed read anywhere is `RecoveryRequired(Unreadable)`; an `Inconclusive` read is `Failed(Inconclusive)`; a pin-only change in recovery is `PinsUnknown`; every read the state before is `NotApplied`; the state before and then only the target, at least once, is `Verified` (`Restored`); anything else (the target, then the state before) is `Changed`. The journal closes only when the window is complete and every read of it succeeded, also after a mismatch. The live readback reads the whole window after a match too. A success lists the target's limits (`Unverifiable`): the plan carries them (`Session::target_limits`) and the intent keeps them. The pin book keys every entry by grid digest and page signature (`tidy-pins-2`): before a send every target page, pinned or not, is unknown, and a layout is settled only when every entry is known, on its grid, and one of its pages with exactly those pins. On Unix every `begin`, pin book `save` and new key syncs each directory up to the file system's root.
+
 Pure `step` in `tidy-core::apply`, async runner in `tidy-engine`. Same pattern as `rune::machine`: each state carries only what is valid in it, `step` returns effects instead of doing them.
 
 ```rust
@@ -476,27 +482,37 @@ Transitions (happy path first):
 | Sending | `Sent(Ok(r))` | Written | `Reopen` |
 | Sending | `Sent(Err)` | Written (unknown) | `Reopen`. A send error does not prove the write failed |
 | Written | `Reopened(Ok(u))`, `u == udid` | ReadingBack{1} | `ReadAfter(cfg.first_delay)` |
-| Written | `Reopened(Ok(other))` | Failed(DeviceChanged) | no rollback to an unknown phone (P23, P28) |
-| ReadingBack{n} | `ReadBack(Ok(l))` Match | Verified | `Journal`, `ReleaseLock` |
-| ReadingBack{n<N} | Unchanged / Mismatch / Err | ReadingBack{n+1} | `ReadAfter(cfg.interval)` (P24, default 6 x 3 s) |
-| ReadingBack{N} | last = Unchanged | NotApplied | |
-| ReadingBack{N} | last = Mismatch or Err | RollingBack | build payload from backup with FRESH inventory, `Send` |
-| RollingBack | readback == backup canon | Restored{verified: true} | rollback never recurses |
-| RollingBack | exhausted | Failed(RollbackMismatch / RollbackUnreadable) | report the backup id |
+| Written | `Reopened(Ok(other))` | Failed(DeviceChanged) | no send to an unknown phone (P23, P28); no end line, the first phone's intent stays open |
+| ReadingBack{n<N} | any read, a Match too | ReadingBack{n+1} | `ReadAfter(cfg.interval)` (P24, default 6 x 3 s): the whole window is read |
+| ReadingBack{N} | any read of the window = Mismatch (a grid mismatch too) | Failed(RecoveryRequired(Changed)) | journal end only if no read failed; show the difference, offer a Restore. No send (decision 2026-12-01) |
+| ReadingBack{N} | else any read = Err | Failed(RecoveryRequired(Unreadable)) | no end line: the journal stays pending, recovery reads the phone |
+| ReadingBack{N} | else any read = Inconclusive | Failed(Inconclusive) | journal end (G9) |
+| ReadingBack{N} | every read of the window = Unchanged | NotApplied | journal end |
+| ReadingBack{N} | Unchanged reads, then only Match, at least one | Verified{tolerated, unverified = target's limits} | pin book, journal end, `ReleaseLock` |
+| ReadingBack{N} | else (a Match, then Unchanged) | Failed(RecoveryRequired(Changed)) | journal end |
+| Restore (own apply, human-approved) | readback == backup | Restored{tolerated, unverified} | fresh lock, identity, inventory and read first; refused if the phone changed since the human saw it |
 
 Crash and retry (idempotency):
 
-- Journal: `devices/<udid>/journal/<apply-id>.log`, one appended, fsync'd record per transition. Write-to-temp + rename for backups.
-- Lock: OS advisory lock (`fd-lock`) on `devices/<udid>/write.lock`, held for the whole run. The OS releases it when the process dies, so staleness is never a guess (P27).
+- Journal: `<root>/<phone>/journal/<apply-id>.log`, where `<phone>` is a keyed hash of the UDID (`<root>/device-key`, made only for a root with no phone directory; a missing or damaged key fails closed). The intent is written to a temp file, synced, and linked to the journal's name, so a published journal always starts with a whole intent; later records are appended and fsync'd. On Unix every `begin`, pin book `save` and new key syncs each directory up to the file system's root (by the canonical path), on every call. Write-to-temp + rename for backups.
+- Lock: `File::try_lock` holds the advisory lock on `<root>/<phone>/write.lock` for the whole run. The OS releases it when the process dies (P27). The file store resolves its configured root when it opens and uses that canonical path for the lock, journals, and pin book. A store operation fails if the configured root changes. On Unix, the check compares the device and inode with the open directory. On Windows, the check uses the canonical path and cannot detect a directory replaced at the same path.
 - On start, the engine scans for journals without a terminal record and reconciles by reading the phone, never by trusting the journal:
   - last record before `Sending`: nothing left the host. Mark `Aborted(Interrupted)`.
-  - `Sending` or later: read the phone. `== target`: `Verified`. `== before`: `NotApplied`. Else: show "interrupted write; phone matches neither". Offer Restore through the normal approval path. No silent automatic write after a crash.
+  - `Sending` or later: read the phone over the settle window in the intent (`tidy-journal-5`). Wait the recorded interval before each recovery read, including the first. Use the recorded read count, raw content digests, approved grid digest, and target's limits to decide with the same `judge` as the live readback. A complete window, every read on that grid, `== before` and then only `== target` exactly: `Verified` (a Restore: `Restored`), listing the target's limits. Every read of a complete window `== before`, on that grid: `NotApplied`. A read on another grid or of a third content anywhere: "interrupted write; phone matches neither" (`Changed`). A read fails, the window is short, or another phone answers: the journal stays pending, whatever the outcome. Offer Restore through the normal approval path. No silent automatic write after a crash.
 - Re-running an approved plan whose target is already on the phone ends in `AlreadyApplied` with no write.
 - Each `setIconState` uses a connection that is closed after the reply wait (P21, P22). Every read opens a new connection.
 
 Identity gate (P28, P29): `ApplyRequest.plan.udid` is a `Udid`, not `Option`. `Identify` reads lockdown `UniqueDeviceID` on a fresh connection. Mismatch or unknown fails closed. `force` exists only for drift (overwrite on-phone edits since the read). It never skips identity. Backups without a UDID cannot be restored (type: `Backup.udid: Udid`).
 
 Wi-Fi reconnect (P23, P30-P32): `Reopen` on `IdeviceDevice` drops the tunnel, races a direct connect to the last address against an mDNS browse, runs pair-verify only, rebuilds the RSD adapter with the process-wide handshake UUID, and reads `UniqueDeviceID`. On USB, `Reopen` only re-identifies.
+
+### Older journals and pin books
+
+An older journal or pin book format blocks writes. The error gives the file kind and format
+version, such as `tidy-journal-4` or `tidy-pins-1`, with no path or phone data. Check the
+phone's layout before you move the file out of the store. Keep the file as evidence. If the
+layout needs a Restore, approve it through the normal Restore path. Plan PR 9 will add a CLI
+command for this procedure.
 
 ---
 

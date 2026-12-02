@@ -14,7 +14,7 @@ use plist::Value;
 use crate::id::{Cell, FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, Folder, FolderPage, Tile};
 use crate::place::{PlaceError, place_page};
-use crate::raw::{RawDict, ValueDebug, Volatile, entries_hash, same_repr};
+use crate::raw::{RawDict, ValueDebug, Volatile, entries_hash, repr_digest, same_repr};
 
 /// The raw content of a container that holds something decode does not fully model (a bare
 /// string, a widget-like entry in a folder or the dock, an empty or malformed folder page).
@@ -191,6 +191,65 @@ impl Grid {
     /// say more, and the phone drops the pages after the 15th.
     pub fn page_cap(&self) -> u8 {
         self.max_pages.min(DEVICE_MAX_PAGES)
+    }
+
+    /// The SHA-256 of the grid under its `==`. See [`GridDigest`].
+    pub fn digest(&self) -> GridDigest {
+        use sha2::Digest;
+        // Every field, so a new one cannot be left out.
+        let Self {
+            cols,
+            rows,
+            dock_slots,
+            folder_page_slots,
+            folder_max_pages,
+            max_pages,
+            source,
+        } = self;
+        let mut h = sha2::Sha256::new();
+        h.update(b"tidy-grid-1\0");
+        h.update([*cols, *rows, *dock_slots, *folder_page_slots, *max_pages]);
+        h.update(folder_max_pages.to_be_bytes());
+        match source {
+            GridSource::Defaults => h.update([0]),
+            GridSource::Metrics(m) => {
+                h.update([1]);
+                h.update(repr_digest(m));
+            }
+        }
+        GridDigest(h.finalize().into())
+    }
+}
+
+/// The SHA-256 of a [`Grid`] under its `==`: every number and the metrics reply it came from,
+/// key order included. Two grids a readback calls equal have one digest; two it does not have
+/// two (barring a SHA-256 collision).
+///
+/// The apply journal keeps the digest of the grid the draft was laid out on. A readback on any
+/// other grid is a mismatch ([`Session::compare_readback`](crate::Session::compare_readback)),
+/// so recovery after a crash needs this grid too before it says a write landed or did not.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GridDigest(pub(crate) [u8; 32]);
+
+impl GridDigest {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// 64 lowercase hex digits.
+    pub fn to_hex(&self) -> String {
+        crate::journal::hex(&self.0)
+    }
+
+    /// The value of 64 lowercase hex digits, as [`GridDigest::to_hex`] writes it.
+    pub fn from_hex(s: &str) -> Option<Self> {
+        crate::journal::hex32(s).map(Self)
+    }
+}
+
+impl std::fmt::Debug for GridDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GridDigest({})", &self.to_hex()[..16])
     }
 }
 
@@ -623,6 +682,47 @@ mod tests {
 
     fn new(dock: Vec<DockTile>, pages: Vec<Arc<Page>>) -> Result<Layout, LayoutError> {
         Layout::new(Arc::new(Grid::default()), Arc::new(dock), pages)
+    }
+
+    /// Review round 2 (PR 14), finding 2: the journal's grid evidence. Two grids have one digest
+    /// exactly when they are `==`, the test a readback makes (`Mismatch` at `Site::Grid`):
+    /// every number, the source, and the metrics reply with its key order and values.
+    #[test]
+    fn the_grid_digest_follows_grid_equality() {
+        let metrics = |pairs: &[(&str, i64)]| {
+            let d: plist::Dictionary = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), Value::from(*v)))
+                .collect();
+            GridSource::Metrics(RawDict::new(d))
+        };
+        let base = Grid::default();
+        let with = |f: &dyn Fn(&mut Grid)| {
+            let mut g = base.clone();
+            f(&mut g);
+            g
+        };
+        let grids = [
+            base.clone(),
+            with(&|g| g.cols = 5),
+            with(&|g| g.rows = 7),
+            with(&|g| g.dock_slots = 5),
+            with(&|g| g.folder_page_slots = 16),
+            with(&|g| g.folder_max_pages = 3),
+            with(&|g| g.max_pages = 14),
+            with(&|g| g.source = metrics(&[("a", 1), ("b", 2)])),
+            with(&|g| g.source = metrics(&[("b", 2), ("a", 1)])),
+            with(&|g| g.source = metrics(&[("a", 1), ("b", 3)])),
+        ];
+        for (i, a) in grids.iter().enumerate() {
+            for (j, b) in grids.iter().enumerate() {
+                assert_eq!(a == b, a.digest() == b.digest(), "{i} {j}");
+            }
+            assert_eq!(a.digest(), a.clone().digest());
+        }
+        let d = base.digest();
+        assert_eq!(GridDigest::from_hex(&d.to_hex()), Some(d));
+        assert_eq!(format!("{d:?}").len(), "GridDigest()".len() + 16);
     }
 
     #[test]

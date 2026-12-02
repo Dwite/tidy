@@ -4012,6 +4012,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidy-engine"
+version = "0.0.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "plist",
+ "sha2",
+ "thiserror 2.0.21",
+ "tidy-core",
+]
+
+[[package]]
 name = "tidy-sim"
 version = "0.0.1"
 dependencies = [

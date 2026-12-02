@@ -39,6 +39,11 @@ use bytes::Bytes;
 use plist::{Date, Dictionary, Value};
 use sim_kit::{Read, inventory, metrics_grid, plan, uuids};
 use tidy_core::{
+    AbortReason, ApplyConfig, ApplyState, BackupId, Cell, Event, Identity, Lock, Looked, Observed,
+    Outcome, PhoneRead, PinBook, PinChange, Plan, Readback, Record, Seen, Sent, Storage, WriteKind,
+    decode_journal, pending, reconcile, step,
+};
+use tidy_core::{
     CanonKey, ChangeSet, Container, DecodeError, DecodeNote, Detail, DeviceError, DeviceInfo,
     DisplayId, DockTile, ElemKey, Folder, FolderName, Grid, HelperList, Icon, IconKind, ItemId,
     Layout, Looks, Names, Place, PngBytes, RawError, RawInventory, RawMessage, RawMetrics,
@@ -71,6 +76,9 @@ const NON_CANONICAL_SECS: f64 = 1e-12;
 
 /// Every entry of the table, by name. Each must be there, and nothing else.
 const COVERED: &[&str] = &[
+    "AbortReason",
+    "ApplyState",
+    "BadBackupId",
     "BundleId",
     "Canon",
     "CanonKey",
@@ -90,7 +98,10 @@ const COVERED: &[&str] = &[
     "DisplayId",
     "DockTile",
     "EditError",
+    "Effect",
     "ElemKey",
+    "Event",
+    "FailKind",
     "Fingerprint",
     "Folder",
     "FolderName default",
@@ -100,21 +111,31 @@ const COVERED: &[&str] = &[
     "HelperList",
     "Icon to the library",
     "IconKind",
+    "Identity",
     "InstalledApp",
     "Inventory",
     "InventoryError",
     "ItemId",
+    "JournalError",
     "Layout",
     "Layout draft",
     "Layout legacy",
+    "Looked",
     "Looks",
     "Lost",
     "MetricsError",
     "Mismatch",
     "Names",
     "NoteKey",
+    "Observed",
     "Opaque",
+    "Outcome",
     "Page",
+    "PagePins reattach",
+    "Pending",
+    "PhoneRead",
+    "PinBook",
+    "PinBookError",
     "PngBytes",
     "PrivateText",
     "RawDict",
@@ -135,11 +156,16 @@ const COVERED: &[&str] = &[
     "RawMetrics",
     "RawReply",
     "RawReply legacy",
+    "Readback",
+    "Record",
     "Rejection",
     "ReplayRefused",
     "Replayed",
+    "Seen",
+    "SettlePolicy",
     "Session",
     "Source",
+    "Storage",
     "Tile",
     "Udid",
     "Validated",
@@ -172,6 +198,38 @@ const PRIVATE: &[&str] = &[
 /// Public types of core that no row formats, and why none can print text of the phone. A type
 /// that holds a private type counts on that type's own rows.
 const SAFE: &[(&str, &str)] = &[
+    ("ApplyConfig", "numbers, durations and a flag"),
+    (
+        "BackupId",
+        "a file name tidy makes from a clock and a counter; no read gives one",
+    ),
+    ("ContentDigest", "Debug prints 16 hex digits of a SHA-256"),
+    ("Ended", "fixed words"),
+    ("GridDigest", "Debug prints 16 hex digits of a SHA-256"),
+    ("Mark", "fixed words"),
+    (
+        "PagePins",
+        "an alias of a Vec of DisplayId (row DisplayId) and cells; the row 'PagePins reattach' formats one",
+    ),
+    ("PinChange", "fixed words"),
+    ("PinMark", "fixed words"),
+    ("PinStatus", "fixed words"),
+    (
+        "Plan",
+        "a PinChange, a WriteKind and Unverifiable values: fixed words",
+    ),
+    ("Recovery", "fixed words"),
+    (
+        "SettleWindow",
+        "fixed words, a number, and a slice of Unverifiable: fixed words",
+    ),
+    ("Lock", "fixed words"),
+    ("Sent", "fixed words"),
+    (
+        "Write",
+        "a PinChange, a Sent, a WriteKind and Unverifiable values: fixed words",
+    ),
+    ("WriteKind", "fixed words"),
     ("AddedApps", "fixed words"),
     ("AnonId", "a content hash and a count"),
     ("AppType", "a fixed type name from tidy and a flag"),
@@ -1135,6 +1193,193 @@ fn error_paths(shown: &mut Shown, w: &mut World) -> DecodeError {
     said
 }
 
+/// Hex of the bytes of `s`, as the pin book writes an id.
+fn hex_of(s: &str) -> String {
+    s.bytes().fold(String::new(), |mut out, b| {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+/// The apply step on canary errors, the journal of a write of the canary reply, and a pin book
+/// of the canary phone with a pin on a canary app. The texts that go to disk (a journal line, a
+/// pin book) hold real values: they are checked for them, not for the mark.
+#[allow(clippy::too_many_lines)] // one walk through the apply's values
+fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
+    let cfg = ApplyConfig::default();
+    let said = || DeviceError::Transport(Detail::new("qzkApplyTransportSaid"));
+    let udid = Udid::parse(UDID).expect("a UDID");
+    let mut run = |state: ApplyState, events: Vec<Event>| {
+        let mut state = state;
+        for event in events {
+            shown.add("Event", &event);
+            if let Event::Looked(l) = &event {
+                shown.add("Looked", l);
+                if let Err(r) = &l.plan {
+                    shown.add("AbortReason", r);
+                }
+            }
+            if let Event::Identity(i) | Event::Reopened(i) = &event {
+                shown.add("Identity", i);
+            }
+            if let Event::ReadBack(seen) = &event {
+                shown.add("Seen", seen);
+            }
+            let (next, effect) = step(state, event, &cfg);
+            shown.add("ApplyState", &next);
+            shown.add("Effect", &effect);
+            state = next;
+        }
+        let ApplyState::Done(o) = state else {
+            panic!("the run did not end: {state:?}")
+        };
+        shown.add("Outcome", &o);
+        o
+    };
+    let refused = run(
+        ApplyState::Locking,
+        vec![
+            Event::Lock(Lock::Taken),
+            Event::Identity(Identity::Same),
+            Event::Looked(Looked {
+                already: false,
+                drift: false,
+                plan: Err(AbortReason::Rejected(rejection)),
+            }),
+            Event::Released,
+            Event::Start,
+        ],
+    );
+    assert!(matches!(
+        refused,
+        Outcome::Aborted(AbortReason::Rejected(_))
+    ));
+    let unknown = run(
+        ApplyState::Approved,
+        vec![
+            Event::Start,
+            Event::Lock(Lock::Taken),
+            Event::Identity(Identity::Failed(said())),
+            Event::Released,
+            Event::Start,
+        ],
+    );
+    assert!(matches!(unknown, Outcome::Aborted(AbortReason::Device(_))));
+    let plan = Plan {
+        pins: PinChange::WithLayout,
+        kind: WriteKind::Apply,
+        limits: vec![tidy_core::Unverifiable::HiddenPages],
+    };
+    let changed = run(
+        ApplyState::Looking,
+        vec![
+            Event::Looked(Looked {
+                already: false,
+                drift: false,
+                plan: Ok(plan),
+            }),
+            Event::BackupSaved(Ok(())),
+            Event::Journaled(Ok(())),
+            Event::PinsSaved(Ok(())),
+            Event::Sent(Sent::Uncertain),
+            Event::Reopened(Identity::Failed(said())),
+            Event::Reopened(Identity::Same),
+            Event::ReadBack(Seen::Unreadable),
+            Event::ReadBack(Seen::Mismatch),
+            Event::ReadBack(Seen::Unchanged),
+            Event::ReadBack(Seen::Unchanged),
+            Event::ReadBack(Seen::Unchanged),
+            Event::ReadBack(Seen::Unchanged),
+            // A failed read in the window: the journal stays open, no end line.
+            Event::Released,
+            Event::Start,
+        ],
+    );
+    let Outcome::Failed(kind) = &changed else {
+        panic!("{changed:?}")
+    };
+    shown.add("FailKind", kind);
+    shown.add_display("Storage", &Storage("journal"));
+
+    // The journal of a write of the canary reply: ids and hashes only.
+    let before = w.source.content_digest();
+    let target = reply(&source_value(Form::Written)).content_digest();
+    let intent = Record::Intent {
+        kind: WriteKind::Apply,
+        backup: BackupId::parse("icon-state-000000000001000.plist").expect("a backup id"),
+        payload: [7; 32],
+        before,
+        target,
+        grid: w.grid.digest(),
+        pins_only: false,
+        limits: vec![tidy_core::Unverifiable::HiddenPages],
+        settle: cfg.settle_policy(),
+    };
+    shown.add("Record", &intent);
+    let line = intent.encode();
+    assert!(line.contains(&before.to_hex()) && line.contains(&target.to_hex()));
+    assert_eq!(decode_journal(line.as_bytes()), Ok(vec![intent.clone()]));
+    shown.add_display(
+        "JournalError",
+        &decode_journal(b"qzk not a journal\n").expect_err("not a journal"),
+    );
+    shown.add_display(
+        "JournalError",
+        &tidy_core::JournalError::UnsupportedVersion(4),
+    );
+    shown.add_display(
+        "BadBackupId",
+        &BackupId::parse("qzk/phone").expect_err("not a file name"),
+    );
+    let open = pending(&[intent]).expect("an open intent");
+    shown.add("Pending", &open);
+    shown.add("SettlePolicy", &open.settle);
+    let read = PhoneRead {
+        content: target,
+        grid: w.grid.digest(),
+    };
+    shown.add("PhoneRead", &read);
+    let window = vec![Readback::Read(read); usize::from(cfg.readbacks)];
+    shown.add("Readback", &window[0]);
+    shown.add("Readback", &Readback::Unreadable);
+    let seen = Observed::Phone(window);
+    shown.add("Observed", &seen);
+    let (closed, _) = reconcile(&open, &seen);
+    assert!(matches!(closed, Outcome::Verified { .. }), "{closed:?}");
+    shown.add("Outcome", &closed);
+
+    // A pin book of the canary phone with a pin on a canary app.
+    let pinned = [APP_ONE, APP_THREE, APP_FOUR, APP_FIVE]
+        .iter()
+        .find_map(|a| w.base.pin(&id(a), Cell::new(9).expect("a cell")).ok())
+        .expect("an app on a page");
+    let mut book = PinBook::new(udid.clone());
+    book.settle(&pinned, true);
+    assert!(book.settled(&pinned));
+    shown.add_hiding("PinBook", &book, &udid_secrets());
+    let text = book.encode();
+    assert!(text.contains(UDID), "the pin book names its phone");
+    assert!(
+        [APP_ONE, APP_THREE, APP_FOUR, APP_FIVE]
+            .iter()
+            .any(|a| text.contains(&hex_of(a))),
+        "the pin book holds the real id"
+    );
+    assert_eq!(PinBook::decode(&udid, &text), Ok(book.clone()));
+    let back = book.reattach(&pinned);
+    assert!(!back.is_empty(), "the pinned page gets its pins back");
+    shown.add_hiding("PagePins reattach", &back, &udid_secrets());
+    shown.add_display(
+        "PinBookError",
+        &PinBook::decode(&udid, "qzk not a pin book\n").expect_err("corrupt"),
+    );
+    shown.add_display(
+        "PinBookError",
+        &tidy_core::PinBookError::UnsupportedVersion(1),
+    );
+}
+
 #[test]
 fn no_debug_or_display_text_of_core_shows_text_of_the_phone() {
     let mut shown = Shown::default();
@@ -1143,6 +1388,7 @@ fn no_debug_or_display_text_of_core_shows_text_of_the_phone() {
     let rejection = write_path(&mut shown, &w);
     let verdict = readback(&mut shown, &mut w);
     let said = error_paths(&mut shown, &mut w);
+    apply_path(&mut shown, &w, rejection.clone());
 
     shown.assert_clean();
     shown.assert_every_type_checked(&core_api());
