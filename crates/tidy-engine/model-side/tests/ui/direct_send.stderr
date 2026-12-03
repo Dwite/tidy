@@ -1,0 +1,36 @@
+error[E0405]: cannot find trait `WriteDevice` in crate `tidy_engine`
+ --> tests/ui/direct_send.rs:4:31
+  |
+4 | async fn send<D: tidy_engine::WriteDevice>(dev: &D) -> Result<(), tidy_engine::SendError> {
+  |                               ^^^^^^^^^^^ not found in `tidy_engine`
+  |
+note: found an item that was configured out
+ --> $WORKSPACE/crates/tidy-engine/src/lib.rs
+  |
+  | #[cfg(feature = "human-gate")]
+  |       ---------------------- the item is gated behind the `human-gate` feature
+  | pub use port::{SendError, WriteDevice};
+  |                           ^^^^^^^^^^^
+
+error[E0425]: cannot find type `SendError` in crate `tidy_engine`
+ --> tests/ui/direct_send.rs:4:80
+  |
+4 | async fn send<D: tidy_engine::WriteDevice>(dev: &D) -> Result<(), tidy_engine::SendError> {
+  |                                                                                ^^^^^^^^^ not found in `tidy_engine`
+  |
+note: found an item that was configured out
+ --> $WORKSPACE/crates/tidy-engine/src/lib.rs
+  |
+  | #[cfg(feature = "human-gate")]
+  |       ---------------------- the item is gated behind the `human-gate` feature
+  | pub use port::{SendError, WriteDevice};
+  |                ^^^^^^^^^
+help: consider importing this struct
+  |
+3 + use std::sync::mpsc::SendError;
+  |
+help: if you import `SendError`, refer to it directly
+  |
+4 - async fn send<D: tidy_engine::WriteDevice>(dev: &D) -> Result<(), tidy_engine::SendError> {
+4 + async fn send<D: tidy_engine::WriteDevice>(dev: &D) -> Result<(), SendError> {
+  |

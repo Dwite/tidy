@@ -1,11 +1,11 @@
-//! The runner (O§7): drives [`tidy_core::step`] over a [`WriteDevice`] and the stores.
+//! The runner (O§7): drives [`tidy_core::step`] over a `WriteDevice` and the stores.
 //!
 //! Each effect of the step is done here and answered with one event. The runner owns the I/O and
 //! the judging; the step owns every decision. What the runner holds to that:
 //!
 //! - No automatic rollback (user decision 2026-12-01). A write that leaves the phone in neither
 //!   state ends `RecoveryRequired`; the [`Report`] carries the difference and a
-//!   [`RestoreOffer`]. Only [`restore`], called with that offer after a human approved it, sends
+//!   [`RestoreOffer`]. Only `restore`, called with that offer after a human approved it, sends
 //!   the backup, as an apply of its own with a fresh look: it refuses when the phone changed since
 //!   the human saw it.
 //! - Every phone reply goes through an editing [`Session`]: the look before the write and every
@@ -36,7 +36,7 @@
 //!   writes the lines it returns, and decides nothing about an offer on its own. An offer is
 //!   shown only once the journal holds it (`changed <seen>`), read back under the lock: never
 //!   from a pending journal. It stays open until a decision line: a Restore of it that lands
-//!   (live, or found by recovery), [`keep_current`], or a later apply on the phone that verifies.
+//!   (live, or found by recovery), `keep_current`, or a later apply on the phone that verifies.
 //!   Such a decision line is written only after the end that causes it is fixed in its own
 //!   journal (`ending <word>`), and before that journal's end line (issue 19). Its `seen` never
 //!   changes: a Restore sends only over the phone state the human was shown with the offer.
@@ -46,6 +46,12 @@
 //!   after the session took the new read: only a fresh approval sends.
 //!
 //! Waits use `tokio::time`, so tests run on tokio's paused clock with no real sleep.
+//!
+//! The entry points that send (`apply`, `restore`), `keep_current`, `Approval::of`, the
+//! `WriteDevice` port and the runner's send loop exist only with the feature `human-gate`
+//! (O§9). Without it nothing in this crate can send, and the runner's other parts are dead.
+
+#![cfg_attr(not(feature = "human-gate"), allow(dead_code, unused_imports))]
 
 use std::fmt;
 use std::future::Future;
@@ -68,6 +74,7 @@ use tidy_core::{
     error_envelope, judge, pending, reconcile, step, validate,
 };
 
+#[cfg(feature = "human-gate")]
 use crate::port::{SendError, WriteDevice};
 use crate::store::{ApplyId, Journals, Locks, PinLedger, StoreError, WriteLock};
 
@@ -150,7 +157,9 @@ pub struct Approval {
 }
 
 impl Approval {
-    /// The approval of `session`'s draft for the phone `udid`, on the session's base.
+    /// The approval of `session`'s draft for the phone `udid`, on the session's base. Only with
+    /// the feature `human-gate`: a model surface cannot mint one.
+    #[cfg(feature = "human-gate")]
     pub fn of(udid: &Udid, session: &Session) -> Self {
         Self {
             udid: udid.clone(),
@@ -184,10 +193,10 @@ impl fmt::Debug for Approval {
 /// binds. Fed through `Hash`, so it is stable within one process, which is all an approval
 /// needs.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DraftDigest([u8; 32]);
+pub(crate) struct DraftDigest([u8; 32]);
 
 impl DraftDigest {
-    fn of(l: &Layout) -> Self {
+    pub(crate) fn of(l: &Layout) -> Self {
         struct Sha(Sha256);
         impl Hasher for Sha {
             fn write(&mut self, bytes: &[u8]) {
@@ -215,7 +224,7 @@ impl fmt::Debug for DraftDigest {
 
 /// What a human approves when they approve a Restore: the phone, the backup to send and its
 /// content, the phone state they were shown, and the pins of the backup's pages that tidy knew
-/// before the failed write. A Restore or [`keep_current`] consumes it. The offer stays open in
+/// before the failed write. A Restore or `keep_current` consumes it. The offer stays open in
 /// the journal of the apply that failed ([`RestoreOffer::source`]) until a Restore of it lands,
 /// the human keeps the phone as it is, or a later apply on the phone verifies, so [`recover`]
 /// offers it again. Its `seen` is the state the apply saw last, recorded in the journal: it
@@ -344,7 +353,7 @@ impl Report {
         self.restore.as_ref()
     }
 
-    /// Take the offer to pass to [`restore`] after the human approves it.
+    /// Take the offer to pass to `restore` after the human approves it.
     pub fn take_restore_offer(&mut self) -> Option<RestoreOffer> {
         self.restore.take()
     }
@@ -373,6 +382,7 @@ pub struct Stopped {
 }
 
 /// Run one approved write to its end. See the module docs.
+#[cfg(feature = "human-gate")]
 pub async fn apply<'r, D: WriteDevice, B: Backups>(
     dev: &D,
     stores: &Stores<'_, B>,
@@ -404,6 +414,7 @@ pub async fn apply<'r, D: WriteDevice, B: Backups>(
 /// than the offer's ([`AbortReason::PlanChanged`]), or when the phone's read is view-only
 /// ([`AbortReason::ViewOnly`], G3). The pin book is marked unknown before the send; the backup's
 /// pages get the pins the offer knew.
+#[cfg(feature = "human-gate")]
 pub async fn restore<D: WriteDevice, B: Backups>(
     dev: &D,
     stores: &Stores<'_, B>,
@@ -429,6 +440,7 @@ pub async fn restore<D: WriteDevice, B: Backups>(
     drive(dev, stores, p, job, host).await
 }
 
+#[cfg(feature = "human-gate")]
 async fn drive<'r, D: WriteDevice, B: Backups>(
     dev: &D,
     stores: &Stores<'_, B>,
@@ -644,6 +656,7 @@ fn refuse(r: AbortReason) -> Looked {
     }
 }
 
+#[cfg(feature = "human-gate")]
 impl<D: WriteDevice, B: Backups> Run<'_, '_, D, B> {
     fn udid(&self) -> &Udid {
         &self.p.udid
@@ -1321,7 +1334,7 @@ pub struct Recovered {
     /// blocked.
     pub closed: bool,
     /// The Restore a human may approve: the journal holds it open (`changed <seen>`, no decision
-    /// yet). Again on every recovery until a decision closes it ([`restore`], [`keep_current`],
+    /// yet). Again on every recovery until a decision closes it (`restore`, `keep_current`,
     /// or a later apply that verifies). Its pins are not known (the book before the write died
     /// with the process). Its `seen` is the state the apply saw last, as the journal holds it:
     /// recovery never reads the phone for an offer, and never refreshes it.
@@ -1432,6 +1445,7 @@ impl RestoreOffer {
 /// The human keeps the phone as it is: record the decision on the offer's journal, under the
 /// phone's write lock. Nothing is read or sent, and the pin book is not touched. Recovery offers
 /// it no more. [`RecoverError::OfferClosed`] when the offer is not open any more.
+#[cfg(feature = "human-gate")]
 pub fn keep_current<B>(stores: &Stores<'_, B>, offer: RestoreOffer) -> Result<(), RecoverError> {
     let RestoreOffer {
         udid, source, key, ..

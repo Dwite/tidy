@@ -1,17 +1,26 @@
 //! The write half of a device, and a backup store in memory.
 //!
-//! [`WriteDevice`] lives here, not in the core device port: `tidy-device` stays read-only until
+//! `WriteDevice` lives here, not in the core device port: `tidy-device` stays read-only until
 //! the first real write (plan PR 10) is approved. Only the sim-backed test devices implement it.
+//! It and [`SendError`] exist only with the feature `human-gate` (O§9): a model surface cannot
+//! name the send, so it cannot call it on any device that has one.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "human-gate")]
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+#[cfg(feature = "human-gate")]
+use std::time::Duration;
+use std::time::SystemTime;
 
+#[cfg(feature = "human-gate")]
 use bytes::Bytes;
-use tidy_core::{BackupId, Backups, Device, DeviceError, RawReply, Udid};
+use tidy_core::{BackupId, Backups, RawReply, Udid};
+#[cfg(feature = "human-gate")]
+use tidy_core::{Device, DeviceError};
 
 /// What became of a send that failed.
+#[cfg(feature = "human-gate")]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SendError {
     /// The connection never opened. Nothing left the host.
@@ -22,6 +31,7 @@ pub enum SendError {
     Uncertain(DeviceError),
 }
 
+#[cfg(feature = "human-gate")]
 /// A device that can write the icon state. Each send uses its own connection and closes it
 /// (P21, P22).
 pub trait WriteDevice: Device {

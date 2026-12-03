@@ -68,6 +68,26 @@ pub trait Locks: Send + Sync {
     fn try_lock(&self, udid: &Udid) -> Result<Option<WriteLock>, StoreError>;
 }
 
+/// Reads the journals: what [`ModelTools`](crate::ModelTools) holds to list backups. Every
+/// [`Journals`] store is one; nothing here writes.
+pub trait JournalReader: Send + Sync {
+    /// Every whole record of one journal, in order. A journal that does not exist has none.
+    fn records(&self, udid: &Udid, apply: &ApplyId) -> Result<Vec<Record>, StoreError>;
+
+    /// Every apply of `udid` that has a journal, sorted.
+    fn applies(&self, udid: &Udid) -> Result<Vec<ApplyId>, StoreError>;
+}
+
+impl<J: Journals + ?Sized> JournalReader for J {
+    fn records(&self, udid: &Udid, apply: &ApplyId) -> Result<Vec<Record>, StoreError> {
+        Journals::records(self, udid, apply)
+    }
+
+    fn applies(&self, udid: &Udid) -> Result<Vec<ApplyId>, StoreError> {
+        Journals::applies(self, udid)
+    }
+}
+
 /// The journals of every apply, per phone. The caller holds the phone's write lock.
 pub trait Journals: Send + Sync {
     /// Start the journal of `apply` with its first record, the intent, and make it durable

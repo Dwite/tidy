@@ -796,3 +796,10 @@ pub fn uuids() -> impl FnMut() -> PageUuid + Send {
 pub fn now() -> SystemTime {
     UNIX_EPOCH
 }
+
+/// The Demo phone exactly as the app's Demo mode runs it: `tidy_sim::fixture::demo_device`'s
+/// state and profile, behind the engine's ports.
+pub fn demo_phone() -> SimPhone {
+    let d = tidy_sim::fixture::demo_device();
+    SimPhone::new(d.state().clone(), d.quirks().clone())
+}
