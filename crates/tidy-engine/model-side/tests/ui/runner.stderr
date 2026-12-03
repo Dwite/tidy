@@ -1,0 +1,41 @@
+error[E0425]: cannot find value `apply` in crate `tidy_engine`
+ --> tests/ui/runner.rs:3:26
+  |
+3 |     let _ = tidy_engine::apply;
+  |                          ^^^^^ not found in `tidy_engine`
+  |
+note: found an item that was configured out
+ --> $WORKSPACE/crates/tidy-engine/src/lib.rs
+  |
+  | #[cfg(feature = "human-gate")]
+  |       ---------------------- the item is gated behind the `human-gate` feature
+  | pub use run::{apply, keep_current, restore};
+  |               ^^^^^
+
+error[E0425]: cannot find value `restore` in crate `tidy_engine`
+ --> tests/ui/runner.rs:4:26
+  |
+4 |     let _ = tidy_engine::restore;
+  |                          ^^^^^^^ not found in `tidy_engine`
+  |
+note: found an item that was configured out
+ --> $WORKSPACE/crates/tidy-engine/src/lib.rs
+  |
+  | #[cfg(feature = "human-gate")]
+  |       ---------------------- the item is gated behind the `human-gate` feature
+  | pub use run::{apply, keep_current, restore};
+  |                                    ^^^^^^^
+
+error[E0425]: cannot find value `keep_current` in crate `tidy_engine`
+ --> tests/ui/runner.rs:5:26
+  |
+5 |     let _ = tidy_engine::keep_current;
+  |                          ^^^^^^^^^^^^ not found in `tidy_engine`
+  |
+note: found an item that was configured out
+ --> $WORKSPACE/crates/tidy-engine/src/lib.rs
+  |
+  | #[cfg(feature = "human-gate")]
+  |       ---------------------- the item is gated behind the `human-gate` feature
+  | pub use run::{apply, keep_current, restore};
+  |                      ^^^^^^^^^^^^

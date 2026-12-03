@@ -1,0 +1,42 @@
+[package]
+name = "tidy-chat"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "tidy chat: ChatGPT sign-in, Responses API streaming and the tool-call loop over ModelTools. A model surface: it cannot approve or send."
+
+# tidy-engine WITHOUT `human-gate` (O§9): this crate holds `ModelTools` only, so nothing here can
+# mint an approval or reach the runner. Do not add the feature, here or in a dev-dependency:
+# `tests/gate.rs` and CI read `cargo tree -e features -p tidy-chat` and fail when it appears.
+[dependencies]
+tidy-core = { path = "../tidy-core" }
+tidy-engine = { path = "../tidy-engine" }
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.4"
+# rustls with `ring` and the platform's certificate verifier: no OpenSSL, and no aws-lc (a C and
+# assembly build the Windows CI would need a toolchain for). `rustls-no-provider` leaves the crypto
+# provider to us (`http::install_crypto_provider`).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "form", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", default-features = false }
+
+# The Keychain is macOS only. Windows CI builds the rest of the crate.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[dev-dependencies]
+bytes.workspace = true
+tidy-sim = { path = "../tidy-sim" }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time", "test-util"] }
+wiremock = "0.6"
+
+[lints]
+workspace = true
