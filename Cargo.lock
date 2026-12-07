@@ -4585,6 +4585,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidy-cli"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tidy-core",
+ "tidy-device",
+ "tidy-engine",
+ "tidy-sim",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "tidy-core"
 version = "0.0.1"
 dependencies = [
