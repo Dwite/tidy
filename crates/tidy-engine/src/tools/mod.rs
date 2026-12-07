@@ -43,9 +43,10 @@ pub use error::ToolError;
 pub use human::{ApplyError, Grant, HumanTools, WriteSettings};
 pub use queue::{ApprovalQueue, DEFAULT_TTL, MAX_REQUESTS};
 pub use view::{
-    AnnotationContext, ApprovalVia, BackupList, BackupView, EditOp, GridView, ItemView, LayoutView,
-    MAX_OPS, MarkView, NOTICE, NoArgs, PageView, ProposalArgs, ProposalId, ProposalView,
-    ProposeArgs, RequestArgs, RequestId, RequestState, RequestView, Target,
+    AnnotationContext, ApprovalVia, BackupList, BackupView, EditOp, EndView, GridView, ItemView,
+    LayoutView, MAX_OPS, MarkView, NOTICE, NoArgs, OrphanView, PageView, PointView, ProposalArgs,
+    ProposalId, ProposalView, ProposeArgs, RectView, RequestArgs, RequestId, RequestState,
+    RequestView, Target,
 };
 
 use crate::store::JournalReader;
@@ -92,8 +93,9 @@ pub struct NoAnnotations;
 impl AnnotationSource for NoAnnotations {
     fn context(&self) -> AnnotationContext {
         AnnotationContext {
-            marks: Vec::new(),
+            schema: tidy_core::annot::SCHEMA.to_owned(),
             notice: NOTICE.to_owned(),
+            ..AnnotationContext::default()
         }
     }
 }

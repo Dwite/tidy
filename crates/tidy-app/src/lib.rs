@@ -22,6 +22,7 @@ pub mod demo;
 pub mod engine;
 pub mod geo;
 pub mod labels;
+pub mod marks;
 pub mod scenes;
 pub mod sheet;
 pub mod state;

@@ -324,7 +324,7 @@ fn screen(t: &Theme, tidy: &Tidy, w: &World) -> El {
             s = s.child(tile_el(t, slot, tidy.offset()));
         }
     }
-    s
+    s.child(super::marks::overlay(t, tidy))
 }
 
 /// One page dot inside the screen, with the hit area a drag aims at.

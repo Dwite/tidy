@@ -22,6 +22,7 @@ use crate::engine::{
 };
 use crate::geo::{self, Rect};
 use crate::labels::{each_item, icon_label, item_key};
+use crate::marks::{Canvas, Marks};
 use crate::sheet::{
     Finish, Job, Latest, Review, Sheet, Verdict, Work, finish_checked, finish_for, finish_from,
     finish_moved_offer, folded_note, needs_check, problem, unchecked, warning_text,
@@ -157,6 +158,8 @@ pub struct Tidy {
     aims: u64,
     /// The window is the key window: the sidebar draws its selection in the accent.
     window_active: bool,
+    /// The marks the person and the assistant draw on the canvas: notes beside the layout (O§10).
+    marks: Marks,
 }
 
 impl Default for Tidy {
@@ -227,6 +230,7 @@ impl Tidy {
             clock: 0.0,
             aims: 0,
             window_active: true,
+            marks: Marks::default(),
         };
         match loaded {
             Ok(loaded) => {
@@ -461,6 +465,27 @@ impl Tidy {
         self.art.peek(id)
     }
 
+    /// The marks on the canvas.
+    #[must_use]
+    pub fn marks(&self) -> &Marks {
+        &self.marks
+    }
+
+    /// Run `f` on the marks with the screen's scene. The scene borrows the draft, so the marks
+    /// cannot reach the session: a mark is never an edit.
+    pub(crate) fn with_marks<R>(&mut self, f: impl FnOnce(&mut Marks, &Canvas<'_>) -> R) -> R {
+        let open = self
+            .open_folder
+            .and_then(|k| find_folder(&self.draft, k))
+            .map(|f| (f.key(), geo::panel_rect(f.icons().count())));
+        let canvas = Canvas {
+            layout: &self.draft,
+            page: self.page,
+            open,
+        };
+        f(&mut self.marks, &canvas)
+    }
+
     /// Whether the page of `key` differs from the phone's: for the sidebar's dot.
     #[must_use]
     pub fn page_changed(&self, key: PageKey) -> bool {
@@ -490,9 +515,10 @@ impl Tidy {
     /// Take the session's layouts and rebuild what depends on them. Run after every edit.
     pub fn sync(&mut self) {
         let Some(session) = &self.session else { return };
-        self.draft = session.layout().clone();
+        let before = std::mem::replace(&mut self.draft, session.layout().clone());
         self.base = session.base().clone();
         self.lines = changes::lines(&self.base, &self.draft, &self.names);
+        self.marks.synced(&before, &self.draft, session.observed());
         let art = &mut self.art;
         each_item(&self.draft, &self.names, |id, label| {
             art.get(&id, &item_key(&id), &label);
@@ -730,7 +756,7 @@ impl Tidy {
         }
     }
 
-    fn say(&mut self, text: &'static str, now: f64) {
+    pub(crate) fn say(&mut self, text: &'static str, now: f64) {
         self.notice = Some(Notice {
             text,
             due: now + NOTICE_SECONDS,

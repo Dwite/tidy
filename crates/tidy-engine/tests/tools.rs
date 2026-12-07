@@ -612,21 +612,24 @@ async fn the_request_carries_the_proposal() {
 /// The app plugs its annotation model in after the tools exist; the model's clone sees it.
 #[tokio::test(start_paused = true)]
 async fn annotations_come_from_the_source_set_last() {
-    use tidy_engine::tools::{AnnotationContext, MarkView};
+    use tidy_engine::tools::AnnotationContext;
 
+    /// One stroke, in the form the core writes (`tidy_core::annot::AnnotationContext`).
     struct OneMark;
     impl tidy_engine::AnnotationSource for OneMark {
         fn context(&self) -> AnnotationContext {
-            AnnotationContext {
-                marks: vec![MarkView {
-                    mark: "m1".to_owned(),
-                    kind: "stroke".to_owned(),
-                    on: Some("page 2".to_owned()),
-                    covers: vec![CALC.to_owned()],
-                    note: Some("group these".to_owned()),
+            serde_json::from_value(json!({
+                "schema": tidy_core::annot::SCHEMA,
+                "notice": tidy_engine::tools::NOTICE,
+                "marks": [{
+                    "mark": "m1", "layer": "user", "kind": "stroke", "on": "page 2",
+                    "rect": {"x": 0.5, "y": 1.0, "w": 2.0, "h": 1.5}, "closed": true,
+                    "covers": [CALC], "note": "group these"
                 }],
-                notice: tidy_engine::tools::NOTICE.to_owned(),
-            }
+                "orphans": [{"mark": "m2", "layer": "user", "kind": "item", "gone": "item"}],
+                "omitted": 0
+            }))
+            .expect("the core's form")
         }
     }
 
@@ -636,8 +639,19 @@ async fn annotations_come_from_the_source_set_last() {
     assert_eq!(none["marks"], json!([]));
     h.model().set_annotations(Arc::new(OneMark));
     let one = model.call("annotations", Value::Null).await.expect("reads");
+    let mark = &one["marks"][0];
+    assert_eq!(mark["mark"], "m1");
+    assert_eq!(mark["kind"], "stroke");
+    assert_eq!(mark["on"], "page 2");
+    assert_eq!(mark["layer"], "user");
+    assert_eq!(mark["covers"], json!([CALC]));
+    assert_eq!(mark["note"], "group these");
+    assert_eq!(mark["closed"], true);
     assert_eq!(
-        one["marks"],
-        json!([{"mark": "m1", "kind": "stroke", "on": "page 2", "covers": [CALC], "note": "group these"}])
+        mark["rect"],
+        json!({"x": 0.5, "y": 1.0, "w": 2.0, "h": 1.5})
     );
+    assert_eq!(mark["tone"], Value::Null, "a field with no value is null");
+    assert_eq!(one["orphans"][0]["gone"], "item");
+    assert_eq!(one["schema"], tidy_core::annot::SCHEMA);
 }

@@ -95,8 +95,33 @@ const SAFE: &[(&str, &str)] = &[
     ),
 ];
 
+/// The marks (O§10): ids, tones, counts and fixed words. A mark's own text (a note, a text mark)
+/// never reaches a `Debug`: `Form::Text` holds a core `Note`, which shows a length.
+const MARKS_SAFE: &[(&str, &str)] = &[
+    (
+        "Canvas",
+        "holds a core Layout, a page number and a Rect: core's types print no text",
+    ),
+    (
+        "Figure",
+        "ids, a voice, a tone, a Form and a label of fixed words (kind and tone, never an app)",
+    ),
+    (
+        "Form",
+        "numbers and points; its Text variant holds a core Note, which prints a length only",
+    ),
+    ("Marks", "no Debug and no Display"),
+    ("Refused", "a fieldless enum"),
+    ("Row", "ids, a voice, a tone, counts and fixed words"),
+    ("Tool", "a fieldless enum"),
+    ("Voice", "a fieldless enum"),
+];
+
 const RAW_VARIANTS: &[(&str, &str)] = &[];
-const INTERNAL_DEBUG: &[(&str, &str)] = &[];
+const INTERNAL_DEBUG: &[(&str, &str)] = &[(
+    "Kind",
+    "what a Frame is drawn on: a fieldless variant or a Rect of numbers",
+)];
 
 fn a_folder_key() -> FolderKey {
     Tidy::demo().draft().pages()[0]
@@ -209,7 +234,7 @@ fn every_public_type_is_formatted_or_named_safe() {
             [(ty.clone(), "{:?}"), (ty, "{:#?}")]
         })
         .collect();
-    registry::check(&api, &formatted, SAFE, &[]);
+    registry::check(&api, &formatted, &[SAFE, MARKS_SAFE].concat(), &[]);
     registry::check_raw_variants(&api, RAW_VARIANTS);
     registry::check_internal_debug(&api, INTERNAL_DEBUG);
 }

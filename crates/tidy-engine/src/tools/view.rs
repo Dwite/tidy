@@ -334,25 +334,106 @@ pub struct BackupList {
     pub backups: Vec<BackupView>,
 }
 
-/// The user's and the assistant's marks on the layout, resolved to items (O§10).
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// The user's and the assistant's marks on the layout, resolved to items (O§10). The same JSON
+/// `tidy_core::annot::AnnotationContext` writes, as typed data: [`AnnotationContext::from_core`]
+/// reads it, so the tool gives a model what the editor's model made, to the last field.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AnnotationContext {
+    /// The version of the context form: `tidy.annotations/2`.
+    #[serde(default)]
+    pub schema: String,
     pub marks: Vec<MarkView>,
+    /// Marks whose target is gone. They are not live: do not act on them.
+    #[serde(default)]
+    pub orphans: Vec<OrphanView>,
+    /// How many marks the byte budget left out.
+    #[serde(default)]
+    pub omitted: u32,
     pub notice: String,
 }
 
+impl AnnotationContext {
+    /// The context of the editor's marks, as the core made it. `None` when the JSON does not
+    /// read back as this view: a version of the core that this one does not know.
+    pub fn from_core(core: &tidy_core::annot::AnnotationContext) -> Option<Self> {
+        serde_json::from_str(&core.to_json()).ok()
+    }
+}
+
 /// One mark with its meaning: `{"mark":"m3","kind":"stroke","on":"page 2","covers":[...],"note":"..."}`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MarkView {
     pub mark: String,
-    /// `item`, `region`, `stroke` or `arrow`.
+    /// `item`, `surface`, `region`, `stroke`, `arrow` or `text`.
     pub kind: String,
     /// `dock`, `page <n>` or `folder:<n>`.
-    #[serde(default)]
     pub on: Option<String>,
-    /// Ids of the items the mark covers.
-    pub covers: Vec<String>,
-    /// The user's note. Untrusted data.
+    /// Ids of the items the mark covers: those inside a region or a stroke's loop, or those a line
+    /// crosses.
     #[serde(default)]
+    pub covers: Vec<String>,
+    /// The note. Untrusted data.
     pub note: Option<String>,
+    /// `user` for a mark the person made, `assistant` for one of the assistant's own.
+    pub layer: Option<String>,
+    /// The proposal an assistant mark explains, when it explains one.
+    pub proposal: Option<String>,
+    /// What the person means: `note`, `keep`, `move` or `remove`.
+    pub tone: Option<String>,
+    /// The item an `item` mark names.
+    pub target: Option<String>,
+    /// A region, or the bounds of a stroke, in grid units.
+    pub rect: Option<RectView>,
+    /// Whether a stroke is a closed loop.
+    pub closed: Option<bool>,
+    /// `false` when the page is locked and the cover is not known.
+    pub covers_known: Option<bool>,
+    pub from: Option<EndView>,
+    pub to: Option<EndView>,
+    /// Where a `text` mark sits.
+    pub at: Option<PointView>,
+    /// A `text` mark's words. Untrusted data.
+    pub text: Option<String>,
+    /// `true` when `note` or `text` was cut short.
+    pub cut: Option<bool>,
+}
+
+/// A rectangle in grid units: `x` and `y` are the top-left corner, in columns and rows, rounded to
+/// 1/100.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RectView {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// A point in grid units.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PointView {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// One end of an arrow: an item, or a cell, or a point on a surface.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EndView {
+    pub item: Option<String>,
+    pub on: Option<String>,
+    pub cell: Option<u8>,
+    pub row: Option<u8>,
+    pub col: Option<u8>,
+    pub at: Option<PointView>,
+}
+
+/// A mark whose target is gone.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OrphanView {
+    pub mark: String,
+    pub layer: String,
+    #[serde(default)]
+    pub proposal: Option<String>,
+    pub kind: String,
+    /// What is gone: `item`, `page`, `folder`, `outside` or `ambiguous`.
+    pub gone: String,
 }

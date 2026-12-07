@@ -44,7 +44,7 @@ pub const DOCK_W: f32 = SCREEN_W - 2.0 * DOCK_X;
 pub const DOCK_H: f32 = p(92.0);
 pub const DOCK_Y: f32 = SCREEN_H - p(13.0) - DOCK_H;
 pub const DOCK_RADIUS: f32 = p(36.0);
-const DOCK_PAD: f32 = p(14.0);
+pub const DOCK_PAD: f32 = p(14.0);
 
 /// How far a drag may stray from the dock bar and still aim at it.
 #[must_use]
@@ -65,7 +65,7 @@ pub const DOT_HIT: [f32; 2] = [DOT + DOT_GAP, 22.0];
 /// An open folder: a rounded panel over the page, three icons across.
 pub const PANEL_W: f32 = 3.0 * PITCH_X + p(30.0);
 pub const PANEL_RADIUS: f32 = p(40.0);
-const PANEL_TOP: f32 = p(52.0);
+pub const PANEL_TOP: f32 = p(52.0);
 const PANEL_PAD: f32 = p(15.0);
 pub const PANEL_ROW: f32 = TILE_H + p(14.0);
 
@@ -170,7 +170,7 @@ pub const fn dock_rect() -> Rect {
     Rect::new(DOCK_X, DOCK_Y, DOCK_W, DOCK_H)
 }
 
-fn dock_pitch(slots: u8) -> f32 {
+pub fn dock_pitch(slots: u8) -> f32 {
     (DOCK_W - 2.0 * DOCK_PAD) / f32::from(slots.max(1))
 }
 

@@ -7,6 +7,7 @@ mod approval;
 mod controls;
 mod glyphs;
 mod inspector;
+mod marks;
 mod phone;
 mod sidebar;
 mod theme;
@@ -40,6 +41,7 @@ fn canvas(t: &Theme, tidy: &Tidy) -> El {
             [(0.0, t.canvas_glow), (1.0, t.canvas_glow.alpha(0.0))],
         ))
         .child(phone::stage(t, tidy))
+        .children(marks::options(t, tidy))
 }
 
 /// The whole view.
@@ -83,7 +85,9 @@ fn on_key(tidy: &mut Tidy, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('z') {
-        tidy.undo();
+        if !(tidy.marks().tool().marks() && tidy.undo_mark()) {
+            tidy.undo();
+        }
         return true;
     }
     match ev.key {
