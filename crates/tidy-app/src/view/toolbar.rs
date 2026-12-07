@@ -51,6 +51,11 @@ pub fn toolbar(t: &Theme, tidy: &Tidy) -> El {
             |app: &mut Tidy, _| app.redo(),
         ))
         .child(el().w(10.0));
+    if tidy.assistant().is_some() {
+        right = right
+            .child(super::chat::toolbar_button(t, tidy))
+            .child(el().w(6.0));
+    }
     if tidy.needs_check() {
         right = right.child(
             button(

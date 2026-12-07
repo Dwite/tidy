@@ -18,6 +18,7 @@
 pub mod aim;
 pub mod art;
 pub mod changes;
+pub mod chat;
 pub mod demo;
 pub mod engine;
 pub mod geo;

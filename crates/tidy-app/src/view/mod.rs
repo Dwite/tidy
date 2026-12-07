@@ -4,11 +4,13 @@
 //! change list on the right.
 
 mod approval;
+mod chat;
 mod controls;
 mod glyphs;
 mod inspector;
 mod marks;
 mod phone;
+mod request;
 mod sidebar;
 mod theme;
 mod toolbar;
@@ -61,7 +63,11 @@ pub fn view(tidy: &Tidy, cx: &mut Cx<Tidy>) -> El {
                 .w_full()
                 .child(canvas(&t, tidy))
                 .child(controls::rule(&t, true))
-                .child(inspector::inspector(&t, tidy)),
+                .child(if tidy.chat_open() {
+                    chat::panel(&t, tidy)
+                } else {
+                    inspector::inspector(&t, tidy)
+                }),
         );
     let mut root = row()
         .key("root")
@@ -104,6 +110,7 @@ fn on_key(tidy: &mut Tidy, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn setup(tidy: &mut Tidy, waker: rune::Waker) {
+    tidy.enable_chat(crate::chat::ChatSetup::production());
     tidy.set_waker(waker);
 }
 

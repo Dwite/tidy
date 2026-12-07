@@ -12,9 +12,12 @@ use tidy_core::{
 };
 use tidy_engine::{Approval, MemStore, RestoreOffer};
 
+mod chat_flow;
+
 use crate::aim::{self, Aim, Frame, Refusal, Scene, Spot, Target};
 use crate::art::IconCache;
 use crate::changes::{self, ChangeLine};
+use crate::chat::Assistant;
 use crate::demo::{DEMO_NAME, DemoPhone};
 use crate::engine::{
     AppNames, Applied, ApplyJob, Backend, Checked, EngineHandle, Event, KeepError, LoadError, Pace,
@@ -109,6 +112,13 @@ const SENT_KEPT: usize = 8;
 pub struct Tidy {
     backend: Backend,
     engine: EngineHandle,
+    /// The journals, lock and pin book the engine thread uses: the chat reads its backups.
+    store: MemStore,
+    /// The chat with a model, once [`Tidy::enable_chat`] gave the window one.
+    assistant: Option<Assistant>,
+    /// Where a handler writes when no assistant exists (it never shows).
+    chat_spare: rune::TextEdit,
+    waker: Option<rune::Waker>,
     readbacks: u8,
     /// `None` while the engine holds it for an apply, a Restore or a refresh.
     session: Option<Session>,
@@ -197,10 +207,14 @@ impl Tidy {
         pace: Pace,
     ) -> Self {
         let loaded = load_blocking(&backend);
-        let engine = EngineHandle::spawn(backend.clone(), store, *config, pace);
+        let engine = EngineHandle::spawn(backend.clone(), store.clone(), *config, pace);
         let mut tidy = Self {
             backend,
             engine,
+            store,
+            assistant: None,
+            chat_spare: rune::TextEdit::new(""),
+            waker: None,
             readbacks: config.readbacks.max(1),
             session: None,
             names: AppNames::new(),
@@ -245,8 +259,12 @@ impl Tidy {
     }
 
     /// The window's waker, so the engine can wake `poll`.
-    pub fn set_waker(&self, waker: rune::Waker) {
-        self.engine.set_waker(waker);
+    pub fn set_waker(&mut self, waker: rune::Waker) {
+        self.engine.set_waker(waker.clone());
+        if let Some(a) = &self.assistant {
+            a.link().set_waker(waker.clone());
+        }
+        self.waker = Some(waker);
     }
 
     // ---- reading ---------------------------------------------------------------------------
@@ -845,7 +863,10 @@ impl Tidy {
     /// Cancel, or close an ended sheet. A write in flight cannot be cancelled here. A Restore
     /// offer outlives the sheet: the toolbar reaches it again.
     pub fn close_sheet(&mut self) {
-        if matches!(self.sheet, Sheet::Review(_) | Sheet::Done(_)) {
+        if matches!(
+            self.sheet,
+            Sheet::Review(_) | Sheet::Request(_) | Sheet::Done(_)
+        ) {
             self.sheet = Sheet::Closed;
         }
     }
@@ -1004,6 +1025,7 @@ impl Tidy {
         while let Some(event) = self.engine.try_event() {
             dirty |= self.on_event(event);
         }
+        dirty |= self.poll_chat(tx);
         dirty |= self.dwell(now, tx);
         if self.notice.as_ref().is_some_and(|n| now >= n.due) {
             self.notice = None;
@@ -1105,6 +1127,14 @@ impl Tidy {
                 let Reconciled { open, offers, .. } = *done;
                 self.unchecked |= open;
                 self.take_offers(offers);
+                true
+            }
+            Event::Decided(done) => {
+                self.chat_decided(*done);
+                true
+            }
+            Event::Denied(denied) => {
+                self.chat_denied(&denied);
                 true
             }
             Event::Kept(kept) => {
