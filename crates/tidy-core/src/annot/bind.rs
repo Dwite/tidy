@@ -22,7 +22,7 @@ use crate::layout::{GridDigest, Layout};
 
 use super::disk::{self, DocMark};
 use super::resolve::{Gone, items};
-use super::{Anchor, AnnotationKind, Annotations, Body, Surface};
+use super::{Anchor, Annotation, AnnotationKind, Annotations, Body, Surface, Taken};
 
 /// A content signature of a page or a folder.
 pub(super) type Sig = [u8; 32];
@@ -267,24 +267,39 @@ fn carry(kind: &mut AnnotationKind, before: &Index, after: &Index) -> Result<(),
     Ok(())
 }
 
-pub(super) fn follow(a: &mut Annotations, before: &Layout, after: &Layout) {
-    let (was, now) = (Index::new(before), Index::new(after));
-    for layer in &mut a.layers {
-        for m in &mut layer.marks {
-            let id = m.id;
-            match &mut m.body {
-                Body::Bound(kind) => {
-                    if let Err(gone) = carry(kind, &was, &now) {
-                        let doc = disk::doc_mark(&was, id, kind);
-                        m.body = Body::Unbound(Box::new(Unbound::new(doc, gone)));
-                    }
-                }
-                Body::Unbound(u) => {
-                    if let Ok(Ok(kind)) = disk::bind_mark(u.doc(), &now) {
-                        m.body = Body::Bound(kind);
-                    }
-                }
+/// Carry one mark across a read: bound, its anon ids move or it becomes unbound; unbound, it binds
+/// again when `now` matches it exactly once.
+fn follow_mark(m: &mut Annotation, was: &Index, now: &Index) {
+    let id = m.id;
+    match &mut m.body {
+        Body::Bound(kind) => {
+            if let Err(gone) = carry(kind, was, now) {
+                let doc = disk::doc_mark(was, id, kind);
+                m.body = Body::Unbound(Box::new(Unbound::new(doc, gone)));
             }
         }
+        Body::Unbound(u) => {
+            if let Ok(Ok(kind)) = disk::bind_mark(u.doc(), now) {
+                m.body = Body::Bound(kind);
+            }
+        }
+    }
+}
+
+pub(super) fn follow(a: &mut Annotations, before: &Layout, after: &Layout) {
+    let (was, now) = (Index::new(before), Index::new(after));
+    for m in a.layers.iter_mut().flat_map(|l| l.marks.iter_mut()) {
+        follow_mark(m, &was, &now);
+    }
+}
+
+pub(super) fn follow_taken<'a>(
+    taken: impl IntoIterator<Item = &'a mut Taken>,
+    before: &Layout,
+    after: &Layout,
+) {
+    let (was, now) = (Index::new(before), Index::new(after));
+    for t in taken {
+        follow_mark(&mut t.mark, &was, &now);
     }
 }

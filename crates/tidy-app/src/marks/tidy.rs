@@ -6,7 +6,7 @@ use tidy_core::annot::{AnnotationKind, ProposalId};
 use tidy_core::{MarkId, Tone};
 
 use super::scene::Figure;
-use super::{Canvas, Refused, Tool};
+use super::{Refused, Tool};
 use crate::sheet::Sheet;
 use crate::state::Tidy;
 
@@ -46,20 +46,20 @@ impl Tidy {
 
     /// Take the last mark back. `true` when there was one.
     pub fn undo_mark(&mut self) -> bool {
-        self.can_mark() && self.with_marks(|m, scene| m.undo(scene.layout))
+        self.can_mark() && self.with_marks(super::Marks::undo)
     }
 
     /// Remove the person's marks.
     pub fn clear_marks(&mut self) {
         if self.can_mark() {
-            self.with_marks(|m, scene| m.clear(scene.layout));
+            self.with_marks(super::Marks::clear);
         }
     }
 
     /// Remove one mark.
     pub fn remove_mark(&mut self, id: MarkId) {
         if self.can_mark() {
-            self.with_marks(|m, scene| m.remove(id, scene.layout));
+            self.with_marks(|m, scene| m.remove(id, scene));
         }
     }
 
@@ -74,7 +74,7 @@ impl Tidy {
         kind: AnnotationKind,
         proposal: Option<ProposalId>,
     ) -> Result<MarkId, Refused> {
-        self.with_marks(|m, scene| m.add_assistant(kind, proposal, scene.layout))
+        self.with_marks(|m, scene| m.add_assistant(kind, proposal, scene))
     }
 
     /// The figures of every mark on the screen now, and then the gesture in flight.
@@ -82,21 +82,7 @@ impl Tidy {
     pub fn mark_figures(&self) -> Vec<Figure> {
         let scene = self.mark_canvas();
         let mut out = self.marks().figures(&scene);
-        out.extend(self.marks().draft_figure());
+        out.extend(self.marks().draft_figure(&scene));
         out
-    }
-
-    /// The scene the marks are made and drawn on.
-    #[must_use]
-    pub fn mark_canvas(&self) -> Canvas<'_> {
-        let open = self
-            .open_folder()
-            .and_then(|k| self.folder(k))
-            .map(|f| (f.key(), crate::geo::panel_rect(f.icons().count())));
-        Canvas {
-            layout: self.draft(),
-            page: self.page(),
-            open,
-        }
     }
 }

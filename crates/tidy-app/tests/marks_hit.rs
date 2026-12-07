@@ -37,10 +37,7 @@ fn on_screen(r: Rect) -> bool {
 
 fn frame_for(ui: &Ui, point: [f32; 2]) -> Option<Frame> {
     let t = &ui.rt.state;
-    let open = t
-        .open_folder()
-        .and_then(|k| t.folder(k).map(|f| (k, geo::panel_rect(f.icons().count()))));
-    frame_at(t.draft(), t.page(), open, point)
+    frame_at(t.draft(), t.page(), t.mark_canvas().open, point)
 }
 
 /// The tile `i` of the first page, as the demo packs it: cell `i`.
@@ -321,4 +318,76 @@ fn an_open_folder_takes_the_hits_and_the_page_behind_it_takes_none() {
     let t = &ui.rt.state;
     let other = t.draft().pages()[0].key();
     assert!(frame_of(t.draft(), 0, Some((key, panel)), Surface::Page(other)).is_none());
+}
+
+/// Review r2 P1-4: a Demo folder whose page is two columns wide. The panel drew three across
+/// while the hit-test used two, so a click on one app marked another. Both take the columns from
+/// one place ([`geo::folder_cols`]).
+#[test]
+fn a_two_column_folder_hits_the_icon_the_panel_draws() {
+    let mut state = tidy_app::demo::seed();
+    let g = state.grid;
+    state.grid =
+        tidy_sim::model::Grid::new(g.cols(), g.rows(), g.dock(), 2, 4).expect("a valid grid");
+    let mut ui = Ui::on(
+        tidy_app::demo::DemoPhone::with_state(state, tidy_sim::Quirks::ios27_2()),
+        false,
+    );
+    assert_eq!(geo::folder_cols(ui.rt.state.draft().grid()), 2);
+    let key = ui
+        .rt
+        .state
+        .draft()
+        .pages()
+        .iter()
+        .flat_map(|p| p.tiles())
+        .find_map(|t| match t {
+            Tile::Folder(f) if f.icons().count() > 2 => Some(f.key()),
+            _ => None,
+        })
+        .expect("a folder with more than one row");
+    ui.edit(|s| s.open_folder_at(key));
+    let w = world(&ui.rt.state);
+    let panel = w.panel.as_ref().expect("the panel").rect;
+    let inside: Vec<&Slot> = w.slots.iter().filter(|s| s.layer == Layer::Panel).collect();
+    let mut columns: Vec<i32> = inside.iter().map(|s| s.rect.x.round() as i32).collect();
+    columns.sort_unstable();
+    columns.dedup();
+    assert_eq!(columns.len(), 2, "the panel draws two across: {columns:?}");
+    for s in &inside {
+        let point = geo::icon_rect(s.rect).center();
+        assert!(panel.contains(point), "inside the panel");
+        let frame = frame_for(&ui, point).expect("the panel");
+        assert_eq!(frame.cols(), 2);
+        assert_eq!(
+            item_at(ui.rt.state.draft(), &frame, point),
+            Some(s.id.clone()),
+            "the icon drawn there"
+        );
+    }
+}
+
+/// Review r2 P1-3: a point beside the grid is pulled onto it for a drag's ends, never for a click.
+#[test]
+fn a_point_beside_the_grid_names_no_item_but_a_drag_end_there_reaches_the_edge() {
+    let ui = Ui::new();
+    let t = &ui.rt.state;
+    let first = geo::icon_rect(geo::tile_rect(0, geo::COLS)).center();
+    let beside = [1.0, first[1]];
+    let frame = frame_for(&ui, beside).expect("the page reaches the screen's edge");
+    assert_eq!(item_at(t.draft(), &frame, beside), None, "the margin");
+    assert!(frame.to_grid_within(beside).is_none());
+    assert_eq!(
+        frame.to_grid(beside).x(),
+        0.0,
+        "a drag's end is pulled onto the edge"
+    );
+
+    let pad = [
+        geo::DOCK_X + geo::DOCK_PAD / 2.0,
+        geo::DOCK_Y + geo::DOCK_H / 2.0,
+    ];
+    let dock = frame_for(&ui, pad).expect("the dock");
+    assert_eq!(dock.surface(), Surface::Dock);
+    assert_eq!(item_at(t.draft(), &dock, pad), None, "the dock's padding");
 }

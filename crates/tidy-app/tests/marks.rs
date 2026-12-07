@@ -473,10 +473,223 @@ fn a_mark_follows_its_icon_to_another_page() {
         common::dock_icon_to_page_3(t).expect("the move");
     });
     assert!(!ui.has("mark-m1"), "the icon left; page 1 shows no ring");
-    assert_eq!(marks_of(&ui)[0]["on"], "page 3");
     ui.edit(|t| t.set_page(2));
     assert!(ui.has("mark-m1"), "the ring is on page 3, with the icon");
     assert_eq!(ui.rt.state.lines().len(), 1, "only the move is a change");
+}
+
+/// Review r2 P1-5: with a move not yet applied, the context said page 3 (the draft) while
+/// `read_layout` said the dock (the phone). The context is worked out on the phone's read, the one
+/// `read_layout` shows and `propose` edits, and carries that read's `base`.
+#[test]
+fn the_context_names_the_place_read_layout_shows_while_an_edit_waits() {
+    let mut ui = Ui::new();
+    let tools = ModelTools::new(
+        ui.phone.clone(),
+        Arc::new(MemStore::new()),
+        ApprovalQueue::default(),
+    );
+    tools.set_annotations(ui.rt.state.marks().source());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    let item = common::first_dock_icon(&ui.rt.state);
+    ui.edit(|t| {
+        let _ = t.add_assistant_mark(
+            AnnotationKind::Item {
+                item: item.clone(),
+                note: None,
+                tone: Tone::Keep,
+            },
+            None,
+        );
+        common::dock_icon_to_page_3(t).expect("the move");
+    });
+    let layout = rt
+        .block_on(tools.call("read_layout", Value::Null))
+        .expect("the tool reads");
+    let ctx = rt
+        .block_on(tools.call("annotations", Value::Null))
+        .expect("the tool reads");
+    let target = ctx["marks"][0]["target"]
+        .as_str()
+        .expect("a target")
+        .to_owned();
+    let in_dock = layout["dock"]
+        .as_array()
+        .expect("a dock")
+        .iter()
+        .any(|i| i["id"] == target.as_str());
+    assert!(in_dock, "read_layout has it in the dock: {layout}");
+    assert_eq!(ctx["marks"][0]["on"], "dock", "{ctx}");
+    assert_eq!(ctx["base"], layout["base"], "both name the same read");
+    assert_eq!(ui.rt.state.lines().len(), 1, "the move still waits");
+}
+
+/// Review r2 P1-1: mark, unmark, then two undos. The first undo put the mark back under a new
+/// id, so the second (of the first click) found nothing, and the mark stayed.
+#[test]
+fn two_undos_after_a_mark_and_an_unmark_leave_no_mark() {
+    let mut ui = Ui::new();
+    tool(&mut ui, "tool-mark");
+    let at = ui.center_of("Notes 2");
+    click_at(&mut ui, at);
+    click_at(&mut ui, at);
+    assert_eq!(ui.rt.state.marks().user_count(), 0);
+    ui.key('z', false);
+    assert_eq!(ui.rt.state.marks().user_count(), 1, "the unmark is undone");
+    assert!(ui.has("mark-m1"), "with its own id");
+    ui.key('z', false);
+    assert_eq!(ui.rt.state.marks().user_count(), 0, "the mark is undone");
+    assert!(!ui.has("mark-m1"));
+    assert_eq!(marks_of(&ui).len(), 0, "the context has no mark");
+    assert!(!ui.rt.state.marks().can_undo());
+}
+
+/// Review r2 P1-1: an assistant mark removed from the list came back as the person's.
+#[test]
+fn an_undone_removal_puts_an_assistant_mark_back_in_the_assistants_layer() {
+    let mut ui = Ui::new();
+    let item = common::first_dock_icon(&ui.rt.state);
+    ui.edit(|t| {
+        t.add_assistant_mark(
+            AnnotationKind::Item {
+                item: item.clone(),
+                note: None,
+                tone: Tone::Move,
+            },
+            None,
+        )
+        .expect("a mark");
+    });
+    tool(&mut ui, "tool-mark");
+    ui.click("mark-remove-m1");
+    assert_eq!(ui.rt.state.marks().assistant_count(), 0);
+    ui.key('z', false);
+    let m = ui.rt.state.marks();
+    assert_eq!((m.assistant_count(), m.user_count()), (1, 0));
+    assert_eq!(marks_of(&ui)[0]["layer"], "assistant");
+    assert!(ui.has("badge-ai") && !ui.has("badge-you"));
+}
+
+/// Review r2 P1-2: a press on an icon, the page turned with Right Arrow, the release: the icon of
+/// the page no longer shown was marked.
+#[test]
+fn a_press_that_outlives_its_page_marks_nothing() {
+    let mut ui = Ui::new();
+    tool(&mut ui, "tool-mark");
+    let at = ui.center_of("Notes 2");
+    ui.rt.pointer_down(at[0], at[1]);
+    ui.rt.frame(0.0);
+    ui.arrow(rune::Key::Right);
+    assert_eq!(ui.rt.state.page(), 1, "the page turned");
+    ui.rt.pointer_up(at[0], at[1]);
+    ui.frames(3);
+    assert_eq!(
+        ui.rt.state.marks().user_count(),
+        0,
+        "nothing hidden is marked"
+    );
+
+    // A rectangle in flight is not drawn over the next page, nor made there.
+    ui.edit(|t| t.set_page(0));
+    let (a, b) = (ui.center_of("Notes 2"), ui.center_of("Maps Atlas"));
+    stroke_open(&mut ui, &[a, b]);
+    assert!(ui.has("mark-draft"));
+    ui.arrow(rune::Key::Right);
+    ui.frames(1);
+    assert!(!ui.has("mark-draft"), "the rectangle left with its page");
+    ui.rt.pointer_up(b[0], b[1]);
+    ui.frames(3);
+    assert_eq!(ui.rt.state.marks().user_count(), 0);
+}
+
+/// Review r2 P1-3: a click on the page's margin, or on the dock's padding, marked the first item:
+/// the point was pulled onto the grid.
+#[test]
+fn a_click_beside_the_grid_marks_nothing() {
+    let mut ui = Ui::new();
+    tool(&mut ui, "tool-mark");
+    let screen = ui.element("screen").expect("screen").rect;
+    let on_screen = |p: [f32; 2]| [screen[0] + p[0], screen[1] + p[1]];
+    let first = geo::icon_rect(geo::tile_rect(0, geo::COLS)).center();
+    let margin = (geo::SCREEN_W - f32::from(geo::COLS) * geo::PITCH_X) / 2.0;
+    assert!(margin > 2.0, "the page has a margin: {margin}");
+    click_at(&mut ui, on_screen([margin / 2.0, first[1]]));
+    assert_eq!(ui.rt.state.marks().user_count(), 0, "the page's margin");
+    let dock_y = geo::DOCK_Y + geo::DOCK_H / 2.0;
+    click_at(
+        &mut ui,
+        on_screen([geo::DOCK_X + geo::DOCK_PAD / 2.0, dock_y]),
+    );
+    assert_eq!(ui.rt.state.marks().user_count(), 0, "the dock's padding");
+    click_at(&mut ui, on_screen(first));
+    assert_eq!(
+        ui.rt.state.marks().user_count(),
+        1,
+        "the icon itself still marks"
+    );
+}
+
+/// Review r2 P2-1: the person's badge and the assistant's sat on one another on an icon both
+/// marked, in the light look and the dark.
+#[test]
+fn the_persons_badge_and_the_assistants_do_not_overlap() {
+    for dark in [false, true] {
+        let mut ui = Ui::on(tidy_app::demo::DemoPhone::new(), dark);
+        tool(&mut ui, "tool-mark");
+        let at = ui.center_of("Notes 2");
+        click_at(&mut ui, at);
+        let item = ui
+            .rt
+            .state
+            .marks()
+            .notes()
+            .iter()
+            .find_map(|(_, m)| match m.kind() {
+                Some(AnnotationKind::Item { item, .. }) => Some(item.clone()),
+                _ => None,
+            });
+        ui.edit(|t| {
+            t.add_assistant_mark(
+                AnnotationKind::Item {
+                    item: item.expect("the person's mark"),
+                    note: None,
+                    tone: Tone::Note,
+                },
+                None,
+            )
+            .expect("a mark");
+        });
+        let you = ui.element("badge-you").expect("the person's badge").rect;
+        let ai = ui.element("badge-ai").expect("the assistant's badge").rect;
+        let apart = you[0] >= ai[0] + ai[2]
+            || ai[0] >= you[0] + you[2]
+            || you[1] >= ai[1] + ai[3]
+            || ai[1] >= you[1] + you[3];
+        assert!(apart, "dark {dark}: {you:?} and {ai:?} overlap");
+    }
+}
+
+/// Review r2 P2-2: in the Mark tool a click beside an open folder did not close it; the canvas
+/// took every press on the screen.
+#[test]
+fn a_click_beside_an_open_folder_closes_it_in_the_mark_tool() {
+    let mut ui = Ui::new();
+    let folder = ui.center_of("Work");
+    click_at(&mut ui, folder);
+    assert!(ui.rt.state.open_folder().is_some(), "the folder opened");
+    tool(&mut ui, "tool-mark");
+    let panel = ui.element("folder-panel").expect("the panel").rect;
+    let capture = ui.element("marks-capture").expect("the canvas").rect;
+    assert_eq!(capture, panel, "the canvas covers the panel only");
+    click_at(
+        &mut ui,
+        [panel[0] + panel[2] / 2.0, panel[1] + panel[3] + 40.0],
+    );
+    assert!(ui.rt.state.open_folder().is_none(), "the folder closed");
+    assert_eq!(ui.rt.state.marks().user_count(), 0);
 }
 
 #[test]

@@ -11,7 +11,7 @@
 //! agree on what a mark covers.
 
 use tidy_core::annot::{Geometry, GridPt, GridRect, Hit, Slot, folder_dims};
-use tidy_core::{FolderKey, ItemId, Layout, Shape, Surface};
+use tidy_core::{FolderKey, Grid, ItemId, Layout, Shape, Surface};
 
 use crate::geo::{self, Rect};
 
@@ -68,20 +68,21 @@ impl Frame {
         }
     }
 
-    /// The first page of the open folder `folder`, in `panel`. The panel draws three icons across.
+    /// The first page of the open folder `folder`, in `panel`, on `grid`: the core's folder page
+    /// ([`folder_dims`]), whose columns are the ones the panel draws ([`geo::folder_cols`]).
+    /// `None` when the grid's folder page has no shape the core knows.
     #[must_use]
-    pub fn panel(folder: FolderKey, panel: Rect, cols: u8, rows: u8) -> Self {
-        Self {
+    pub fn panel(folder: FolderKey, panel: Rect, grid: &Grid) -> Option<Self> {
+        let (cols, rows) = folder_dims(grid)?;
+        let first = geo::panel_tile_rect(panel, 0, cols);
+        Some(Self {
             surface: Surface::folder(folder),
-            origin: [
-                panel.x + (geo::PANEL_W - 3.0 * geo::PITCH_X) / 2.0,
-                panel.y + geo::PANEL_TOP + (geo::TILE_H - geo::PANEL_ROW) / 2.0,
-            ],
+            origin: [first.x, first.y + (geo::TILE_H - geo::PANEL_ROW) / 2.0],
             cell: [geo::PITCH_X, geo::PANEL_ROW],
             cols,
             rows,
             kind: Kind::Panel(panel),
-        }
+        })
     }
 
     #[must_use]
@@ -130,6 +131,18 @@ impl Frame {
         )
     }
 
+    /// The grid point under a screen point, when it is on the surface's grid: `None` over a
+    /// page's margin, the dock's padding or a panel's edge. A click hit-tests this point, never a
+    /// clamped one, so a press beside the grid names no icon.
+    #[must_use]
+    pub fn to_grid_within(&self, [x, y]: [f32; 2]) -> Option<GridPt> {
+        let gx = (x - self.origin[0]) / self.cell[0];
+        let gy = (y - self.origin[1]) / self.cell[1];
+        let inside = (0.0..=f32::from(self.cols)).contains(&gx)
+            && (0.0..=f32::from(self.rows)).contains(&gy);
+        inside.then(|| GridPt::new(gx, gy).ok()).flatten()
+    }
+
     /// The screen point of a grid point.
     #[must_use]
     pub fn to_screen(&self, p: GridPt) -> [f32; 2] {
@@ -161,7 +174,9 @@ impl Frame {
                 }
             }
             Kind::Dock => geo::icon_rect(geo::dock_tile_rect(usize::from(cell), self.cols)),
-            Kind::Panel(panel) => geo::icon_rect(geo::panel_tile_rect(panel, usize::from(cell))),
+            Kind::Panel(panel) => {
+                geo::icon_rect(geo::panel_tile_rect(panel, usize::from(cell), self.cols))
+            }
         }
     }
 
@@ -203,8 +218,7 @@ pub fn frame_at(
     point: [f32; 2],
 ) -> Option<Frame> {
     if let Some((key, panel)) = open_folder {
-        let (cols, rows) = folder_dims(layout.grid())?;
-        let frame = Frame::panel(key, panel, cols, rows);
+        let frame = Frame::panel(key, panel, layout.grid())?;
         return frame.holds(point).then_some(frame);
     }
     let grid = layout.grid();
@@ -232,8 +246,7 @@ pub fn frame_of(
         (Surface::Page(key), None) => (layout.pages().get(page)?.key() == key)
             .then(|| Frame::page(surface, grid.cols, grid.rows)),
         (Surface::Folder { folder, page: 0 }, Some((open, panel))) if folder == open => {
-            let (cols, rows) = folder_dims(grid)?;
-            Some(Frame::panel(folder, panel, cols, rows))
+            Frame::panel(folder, panel, grid)
         }
         _ => None,
     }
@@ -243,13 +256,15 @@ fn geometry(layout: &Layout, frame: &Frame) -> Option<Geometry> {
     Geometry::of_surface(layout, frame.surface()).ok()
 }
 
-/// The item under a screen point: a click's target. `None` over a free cell or off the surface.
+/// The item under a screen point: a click's target. `None` over a free cell or off the grid (a
+/// page's margin, the dock's padding): the point is never pulled onto the grid, as a drag's ends
+/// are.
 #[must_use]
 pub fn item_at(layout: &Layout, frame: &Frame, point: [f32; 2]) -> Option<ItemId> {
     if !frame.holds(point) {
         return None;
     }
-    match geometry(layout, frame)?.hit(frame.to_grid(point)) {
+    match geometry(layout, frame)?.hit(frame.to_grid_within(point)?) {
         Hit::Item(id) => Some(id),
         Hit::Empty(_) | Hit::Outside => None,
     }

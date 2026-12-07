@@ -77,12 +77,14 @@ fn tone_glyph(tone: Tone) -> &'static [&'static str] {
     }
 }
 
-/// A round badge on a ring: the tone's glyph for the person, a spark and "AI" for the assistant.
+/// A badge on a ring: the tone's glyph for the person, on the top-right corner, and a spark and
+/// "AI" for the assistant, on the top-left. The corners differ so that both stay readable when the
+/// person and the assistant mark one icon.
 fn badge(t: &Theme, f: &Figure, color: Color, w: f32) -> El {
     match (f.voice, f.tone) {
         (Voice::Assistant, _) => row()
             .key("badge-ai")
-            .absolute(w - 30.0, -10.0)
+            .absolute(-7.0, -10.0)
             .h(16.0)
             .px(5.0)
             .gap(2.0)
@@ -299,14 +301,26 @@ pub fn overlay(t: &Theme, tidy: &Tidy) -> El {
         layer = layer.child(figure_el(t, &f));
     }
     if tidy.marks().tool().marks() {
+        // With a folder open only its panel takes marks: a press beside it reaches the scrim,
+        // which closes the folder, as it does in Arrange.
+        let area = tidy.mark_canvas().open.map_or(
+            Rect::new(0.0, 0.0, geo::SCREEN_W, geo::SCREEN_H),
+            |(_, panel)| panel,
+        );
         layer = layer.child(
             el().key("marks-capture")
-                .absolute(0.0, 0.0)
-                .size(geo::SCREEN_W, geo::SCREEN_H)
+                .absolute(area.x, area.y)
+                .size(area.w, area.h)
                 .cursor(Cursor::Pointer)
-                .on_drag(|app: &mut Tidy, d: &mut rune::Drag, tx: &mut rune::Tx| {
-                    app.mark_drag(d, tx);
-                }),
+                .on_drag(
+                    move |app: &mut Tidy, d: &mut rune::Drag, tx: &mut rune::Tx| {
+                        // The drag is in the capture's points; the marks take the screen's.
+                        let mut on_screen = *d;
+                        on_screen.start_x += area.x;
+                        on_screen.start_y += area.y;
+                        app.mark_drag(&on_screen, tx);
+                    },
+                ),
         );
     }
     layer

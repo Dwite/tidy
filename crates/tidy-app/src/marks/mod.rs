@@ -31,9 +31,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rune::{Drag, Phase};
 use tidy_core::annot::{
-    AnnotError, AnnotationKind, Annotations, ContextLimits, GridPt, GridRect, ProposalId, Stroke,
+    AnnotError, AnnotationKind, Annotations, GridPt, GridRect, ProposalId, Stroke, Taken,
 };
-use tidy_core::{FolderKey, ItemId, Layout, MarkId, PhoneRead, Tone};
+use tidy_core::{FolderKey, ItemId, Layout, MarkId, PageKey, PhoneRead, Tone};
 use tidy_engine::tools::{AnnotationContext, AnnotationSource};
 
 use crate::geo::Rect;
@@ -72,12 +72,39 @@ impl Tool {
 }
 
 /// What the screen shows to mark: the layout, the page on screen, and the open folder with its
-/// panel.
+/// panel. `phone` and `read` are the phone's layout as last read and that read: the layout a
+/// model reads with `read_layout` (O§9), which the context of the marks names items in.
 #[derive(Clone, Copy)]
 pub struct Canvas<'a> {
     pub layout: &'a Layout,
     pub page: usize,
     pub open: Option<(FolderKey, Rect)>,
+    pub phone: &'a Layout,
+    pub read: Option<PhoneRead>,
+}
+
+impl Canvas<'_> {
+    /// The surfaces on screen: a gesture belongs to them, and ends when the screen turns away.
+    fn view(&self) -> View {
+        View {
+            page: self.layout.pages().get(self.page).map(|p| p.key()),
+            open: self.open.map(|(key, _)| key),
+        }
+    }
+}
+
+/// The page and the open folder the screen shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct View {
+    page: Option<PageKey>,
+    open: Option<FolderKey>,
+}
+
+/// A gesture in flight, and the view it began on.
+#[derive(Clone, PartialEq)]
+struct Live {
+    view: View,
+    gesture: Gesture,
 }
 
 /// A gesture in flight.
@@ -96,10 +123,13 @@ enum Gesture {
 }
 
 /// One step the person can take back.
+///
+/// A removal keeps the marks whole (id and layer), and they follow every read like the live marks
+/// do, so an undo puts each back as it was, on the item it named.
 #[derive(Clone, PartialEq)]
 enum Step {
     Added(MarkId),
-    Removed(Vec<AnnotationKind>),
+    Removed(Vec<Taken>),
 }
 
 /// Why a mark was not made. The words are shown in the notice under the phone.
@@ -135,7 +165,7 @@ pub struct Marks {
     tool: Tool,
     tone: Tone,
     show_assistant: bool,
-    gesture: Option<Gesture>,
+    gesture: Option<Live>,
     undo: Vec<Step>,
     /// The read the marks were last carried across.
     read: Option<PhoneRead>,
@@ -224,13 +254,22 @@ impl Marks {
 
     // ---- gestures --------------------------------------------------------------------------
 
-    /// One phase of a drag on the canvas, with the tool as it is.
+    /// One phase of a drag on the canvas, with the tool as it is. A gesture whose view the screen
+    /// left (another page, a folder opened or closed) is dropped: it would mark what is not shown.
     ///
     /// # Errors
     ///
     /// [`Refused`] when a mark that the gesture made does not fit the model's limits.
     pub fn drag(&mut self, scene: &Canvas<'_>, d: &Drag) -> Result<(), Refused> {
         let at = [d.start_x + d.dx, d.start_y + d.dy];
+        if d.phase != Phase::Down
+            && self
+                .gesture
+                .as_ref()
+                .is_some_and(|g| g.view != scene.view())
+        {
+            self.gesture = None;
+        }
         match d.phase {
             Phase::Down => self.press(scene, [d.start_x, d.start_y]),
             Phase::Move => self.travel(at),
@@ -242,7 +281,7 @@ impl Marks {
 
     fn press(&mut self, scene: &Canvas<'_>, at: [f32; 2]) {
         let frame = frame_at(scene.layout, scene.page, scene.open, at);
-        self.gesture = match (self.tool, frame) {
+        let gesture = match (self.tool, frame) {
             (Tool::Arrange, _) | (Tool::Pen, None) => None,
             (Tool::Pen, Some(frame)) => Some(Gesture::Pen {
                 frame,
@@ -250,52 +289,62 @@ impl Marks {
             }),
             (Tool::Mark, frame) => Some(Gesture::Press { frame, at }),
         };
+        self.gesture = gesture.map(|gesture| Live {
+            view: scene.view(),
+            gesture,
+        });
     }
 
     fn travel(&mut self, at: [f32; 2]) {
-        match self.gesture.take() {
-            Some(Gesture::Pen { frame, mut points }) => {
+        self.gesture = self.gesture.take().map(|Live { view, gesture }| Live {
+            view,
+            gesture: Self::travelled(gesture, at),
+        });
+    }
+
+    fn travelled(gesture: Gesture, at: [f32; 2]) -> Gesture {
+        match gesture {
+            Gesture::Pen { frame, mut points } => {
                 let last = points.last().copied().unwrap_or(at);
                 let room = points.len() < tidy_core::annot::MAX_RAW_POINTS;
                 if room && distance(last, at) >= PEN_STEP {
                     // A stroke that leaves the surface ends on its edge.
                     points.push(at);
                 }
-                self.gesture = Some(Gesture::Pen { frame, points });
+                Gesture::Pen { frame, points }
             }
-            Some(Gesture::Press {
+            Gesture::Press {
                 frame: Some(frame),
                 at: from,
-            }) if distance(from, at) >= MARQUEE_SLOP => {
-                self.gesture = Some(Gesture::Marquee {
-                    frame,
-                    from,
-                    to: at,
-                });
-            }
-            Some(Gesture::Marquee { frame, from, .. }) => {
-                self.gesture = Some(Gesture::Marquee {
-                    frame,
-                    from,
-                    to: at,
-                });
-            }
-            other => self.gesture = other,
+            } if distance(from, at) >= MARQUEE_SLOP => Gesture::Marquee {
+                frame,
+                from,
+                to: at,
+            },
+            Gesture::Marquee { frame, from, .. } => Gesture::Marquee {
+                frame,
+                from,
+                to: at,
+            },
+            other @ Gesture::Press { .. } => other,
         }
     }
 
     fn release(&mut self, scene: &Canvas<'_>, at: [f32; 2]) -> Result<(), Refused> {
         self.travel(at);
-        let done = match self.gesture.take() {
-            Some(Gesture::Pen { frame, points }) => self.finish_pen(&frame, &points),
-            Some(Gesture::Press {
+        let Some(Live { gesture, .. }) = self.gesture.take() else {
+            return Ok(());
+        };
+        let done = match gesture {
+            Gesture::Pen { frame, points } => self.finish_pen(&frame, &points),
+            Gesture::Press {
                 frame: Some(frame),
                 at,
-            }) => item_at(scene.layout, &frame, at).map_or(Ok(()), |item| self.toggle_item(item)),
-            Some(Gesture::Marquee { frame, from, to }) => self.finish_region(&frame, from, to),
-            Some(Gesture::Press { frame: None, .. }) | None => Ok(()),
+            } => item_at(scene.layout, &frame, at).map_or(Ok(()), |item| self.toggle_item(item)),
+            Gesture::Marquee { frame, from, to } => self.finish_region(&frame, from, to),
+            Gesture::Press { frame: None, .. } => Ok(()),
         };
-        self.publish(scene.layout);
+        self.publish(scene);
         done
     }
 
@@ -361,14 +410,18 @@ impl Marks {
 
     // ---- what the person can undo ---------------------------------------------------------
 
-    /// The gesture in flight, as a figure to draw.
+    /// The gesture in flight, as a figure to draw, while the screen shows the view it began on.
     #[must_use]
-    pub fn draft_figure(&self) -> Option<scene::Figure> {
-        scene::draft(self.gesture.as_ref()?)
+    pub fn draft_figure(&self, scene: &Canvas<'_>) -> Option<scene::Figure> {
+        let live = self.gesture.as_ref().filter(|g| g.view == scene.view())?;
+        scene::draft(&live.gesture)
     }
 
     /// Take the last mark, or removal, back. `true` when there was one.
-    pub fn undo(&mut self, layout: &Layout) -> bool {
+    ///
+    /// A removed mark goes back with its id, to its layer: the person's or the assistant's. One
+    /// whose layer is gone (a retired proposal) stays gone.
+    pub fn undo(&mut self, scene: &Canvas<'_>) -> bool {
         let Some(step) = self.undo.pop() else {
             return false;
         };
@@ -376,18 +429,18 @@ impl Marks {
             Step::Added(id) => {
                 self.notes.remove(id);
             }
-            Step::Removed(kinds) => {
-                for kind in kinds {
-                    let _ = self.notes.add_user(kind);
+            Step::Removed(taken) => {
+                for t in taken {
+                    let _ = self.notes.put_back(t);
                 }
             }
         }
-        self.publish(layout);
+        self.publish(scene);
         true
     }
 
     /// Remove the person's marks. One undo brings them back.
-    pub fn clear(&mut self, layout: &Layout) {
+    pub fn clear(&mut self, scene: &Canvas<'_>) {
         let ids: Vec<MarkId> = self
             .notes
             .layer(Annotations::USER)
@@ -399,23 +452,19 @@ impl Marks {
             })
             .unwrap_or_default();
         self.remove_marks(&ids);
-        self.publish(layout);
+        self.publish(scene);
     }
 
     /// Remove one mark, the assistant's or the person's. One undo brings it back.
-    pub fn remove(&mut self, id: MarkId, layout: &Layout) {
+    pub fn remove(&mut self, id: MarkId, scene: &Canvas<'_>) {
         self.remove_marks(&[id]);
-        self.publish(layout);
+        self.publish(scene);
     }
 
     fn remove_marks(&mut self, ids: &[MarkId]) {
-        let kinds: Vec<AnnotationKind> = ids
-            .iter()
-            .filter_map(|id| self.notes.remove(*id))
-            .filter_map(|m| m.kind().cloned())
-            .collect();
-        if !kinds.is_empty() {
-            self.undo.push(Step::Removed(kinds));
+        let taken: Vec<Taken> = ids.iter().filter_map(|id| self.notes.take(*id)).collect();
+        if !taken.is_empty() {
+            self.undo.push(Step::Removed(taken));
         }
     }
 
@@ -431,48 +480,69 @@ impl Marks {
         &mut self,
         kind: AnnotationKind,
         proposal: Option<ProposalId>,
-        layout: &Layout,
+        scene: &Canvas<'_>,
     ) -> Result<MarkId, Refused> {
         let id = self.notes.add_assistant(kind, proposal)?;
-        self.publish(layout);
+        self.publish(scene);
         Ok(id)
     }
 
     /// Remove the marks of a proposal that is no longer the draft.
-    pub fn retire_proposal(&mut self, proposal: &ProposalId, layout: &Layout) -> usize {
+    pub fn retire_proposal(&mut self, proposal: &ProposalId, scene: &Canvas<'_>) -> usize {
         let n = self.notes.retire_proposal(proposal);
-        self.publish(layout);
+        self.publish(scene);
         n
     }
 
     // ---- following the layout -------------------------------------------------------------
 
-    /// The layout changed from `before` to `after`. After a read of the phone the marks follow
-    /// their items across it ([`Annotations::follow`]); an edit of the draft keeps every id and
-    /// needs no work. The context is published again either way.
-    pub fn synced(&mut self, before: &Layout, after: &Layout, read: PhoneRead) {
-        if self.read.is_some_and(|seen| seen != read) {
+    /// The draft changed from `before` to the scene's layout. After a read of the phone the marks
+    /// follow their items across it ([`Annotations::follow`]), and so do the marks an undo can put
+    /// back; an edit of the draft keeps every id and needs no work. A gesture in flight ends when
+    /// the layout or the read changed: what it pointed at may be elsewhere. The context is
+    /// published again either way.
+    pub fn synced(&mut self, before: &Layout, scene: &Canvas<'_>) {
+        let after = scene.layout;
+        let new_read = scene.read != self.read;
+        if new_read && self.read.is_some() {
             self.notes.follow(before, after);
+            let removed = self
+                .undo
+                .iter_mut()
+                .filter_map(|s| match s {
+                    Step::Removed(taken) => Some(taken),
+                    Step::Added(_) => None,
+                })
+                .flatten();
+            Annotations::follow_taken(removed, before, after);
         }
-        self.read = Some(read);
-        self.publish(after);
+        if new_read || before != after {
+            self.gesture = None;
+        }
+        self.read = scene.read;
+        self.publish(scene);
     }
 
     // ---- the context a model reads --------------------------------------------------------
 
-    /// The marks as the tools layer gives them to a model, within the default byte budget.
+    /// The marks as the tools layer gives them to a model: worked out on the phone's layout as last
+    /// read, the one `read_layout` shows, and stamped with that read's `base`.
+    ///
+    /// An edit not yet applied moves an icon on the screen only: the context says where the
+    /// phone has it, as `read_layout` does, so a model's `propose` (which edits that read) and its
+    /// marks agree.
     #[must_use]
-    pub fn context(&self, layout: &Layout) -> AnnotationContext {
-        let core = self.notes.context(layout, &ContextLimits::default());
-        AnnotationContext::from_core(&core).unwrap_or_default()
+    pub fn context(&self, scene: &Canvas<'_>) -> AnnotationContext {
+        let base = scene.read.map(|r| r.content.to_hex());
+        AnnotationContext::of(&self.notes, scene.phone, base.as_deref())
     }
 
-    fn publish(&self, layout: &Layout) {
+    fn publish(&self, scene: &Canvas<'_>) {
         *self
             .published
             .0
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = self.context(layout);
+            .unwrap_or_else(PoisonError::into_inner) = self.context(scene);
     }
 }
 

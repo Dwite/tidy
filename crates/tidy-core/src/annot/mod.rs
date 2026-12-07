@@ -349,6 +349,29 @@ impl Annotation {
     }
 }
 
+/// A mark taken out of its layer by [`Annotations::take`]: its id, its layer and what it is, kept
+/// to put back with [`Annotations::put_back`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taken {
+    layer: LayerId,
+    mark: Annotation,
+}
+
+impl Taken {
+    pub fn id(&self) -> MarkId {
+        self.mark.id
+    }
+
+    /// The layer it came from, and goes back to.
+    pub fn layer(&self) -> LayerId {
+        self.layer
+    }
+
+    pub fn mark(&self) -> &Annotation {
+        &self.mark
+    }
+}
+
 /// The marks of one author, shown or hidden together.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
@@ -393,6 +416,10 @@ pub enum AnnotError {
     NoSuchMark,
     #[error("the mark is in the user's layer")]
     NotAssistant,
+    #[error("the mark's layer is gone")]
+    NoSuchLayer,
+    #[error("the mark's id is in use")]
+    IdInUse,
 }
 
 /// All the marks of one phone's layout.
@@ -539,6 +566,46 @@ impl Annotations {
         None
     }
 
+    /// Take a mark out of its layer, to put it back later with [`Annotations::put_back`]: an undo
+    /// of a removal. The mark keeps its id and its layer.
+    pub fn take(&mut self, id: MarkId) -> Option<Taken> {
+        self.layers.iter_mut().find_map(|l| {
+            let at = l.marks.iter().position(|m| m.id == id)?;
+            Some(Taken {
+                layer: l.id,
+                mark: l.marks.remove(at),
+            })
+        })
+    }
+
+    /// Put a taken mark back into its layer, with its id, in id order (oldest first). Carry it
+    /// across every read since it was taken ([`Annotations::follow_taken`]) first, so it names
+    /// what it named when it was taken, or is an orphan.
+    ///
+    /// # Errors
+    ///
+    /// [`AnnotError::NoSuchLayer`] when its layer is gone (a retired proposal),
+    /// [`AnnotError::LayerFull`] when the layer has no room, and [`AnnotError::IdInUse`] when a
+    /// mark with its id is in the set. The set is unchanged.
+    pub fn put_back(&mut self, taken: Taken) -> Result<MarkId, AnnotError> {
+        let Taken { layer, mark } = taken;
+        if self.find(mark.id).is_some() {
+            return Err(AnnotError::IdInUse);
+        }
+        let l = self
+            .layers
+            .iter_mut()
+            .find(|l| l.id == layer)
+            .ok_or(AnnotError::NoSuchLayer)?;
+        if l.marks.len() >= MAX_MARKS_PER_LAYER {
+            return Err(AnnotError::LayerFull);
+        }
+        let at = l.marks.partition_point(|m| m.id < mark.id);
+        let id = mark.id;
+        l.marks.insert(at, mark);
+        Ok(id)
+    }
+
     /// Remove a mark of an assistant layer. A mark of the user's layer is refused: the assistant's
     /// tools use this one.
     pub fn remove_assistant(&mut self, id: MarkId) -> Result<Annotation, AnnotError> {
@@ -595,6 +662,17 @@ impl Annotations {
     /// Edits of the draft keep every id, so they need no call.
     pub fn follow(&mut self, before: &Layout, after: &Layout) {
         bind::follow(self, before, after);
+    }
+
+    /// Carry marks taken out of the set ([`Annotations::take`]) across the same read, by the
+    /// rules of [`Annotations::follow`]: a mark that is put back later names the item it named, or
+    /// is an orphan, never a mark on another copy.
+    pub fn follow_taken<'a>(
+        taken: impl IntoIterator<Item = &'a mut Taken>,
+        before: &Layout,
+        after: &Layout,
+    ) {
+        bind::follow_taken(taken, before, after);
     }
 
     /// The marks of the visible layers as the assistant or a chat sees them, within `limits`. See

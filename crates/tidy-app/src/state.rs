@@ -471,19 +471,24 @@ impl Tidy {
         &self.marks
     }
 
-    /// Run `f` on the marks with the screen's scene. The scene borrows the draft, so the marks
+    /// Run `f` on the marks with the screen's scene. The scene borrows the layouts, so the marks
     /// cannot reach the session: a mark is never an edit.
     pub(crate) fn with_marks<R>(&mut self, f: impl FnOnce(&mut Marks, &Canvas<'_>) -> R) -> R {
-        let open = self
-            .open_folder
-            .and_then(|k| find_folder(&self.draft, k))
-            .map(|f| (f.key(), geo::panel_rect(f.icons().count())));
-        let canvas = Canvas {
-            layout: &self.draft,
-            page: self.page,
-            open,
-        };
+        let read = self.observed();
+        let canvas = canvas_of(&self.draft, &self.base, self.page, self.open_folder, read);
         f(&mut self.marks, &canvas)
+    }
+
+    /// The scene the marks are made and drawn on.
+    #[must_use]
+    pub fn mark_canvas(&self) -> Canvas<'_> {
+        canvas_of(
+            &self.draft,
+            &self.base,
+            self.page,
+            self.open_folder,
+            self.observed(),
+        )
     }
 
     /// Whether the page of `key` differs from the phone's: for the sidebar's dot.
@@ -518,7 +523,6 @@ impl Tidy {
         let before = std::mem::replace(&mut self.draft, session.layout().clone());
         self.base = session.base().clone();
         self.lines = changes::lines(&self.base, &self.draft, &self.names);
-        self.marks.synced(&before, &self.draft, session.observed());
         let art = &mut self.art;
         each_item(&self.draft, &self.names, |id, label| {
             art.get(&id, &item_key(&id), &label);
@@ -531,6 +535,7 @@ impl Tidy {
         {
             self.open_folder = None;
         }
+        self.with_marks(|m, scene| m.synced(&before, scene));
     }
 
     // ---- edits -----------------------------------------------------------------------------
@@ -1321,6 +1326,29 @@ fn empty_layout() -> Layout {
         Vec::new(),
     )
     .expect("an empty layout is valid")
+}
+
+/// The marks' scene: the draft on screen with its page and open folder, and the phone's read.
+fn canvas_of<'a>(
+    draft: &'a Layout,
+    phone: &'a Layout,
+    page: usize,
+    open_folder: Option<FolderKey>,
+    read: Option<PhoneRead>,
+) -> Canvas<'a> {
+    let open = open_folder.and_then(|k| find_folder(draft, k)).map(|f| {
+        (
+            f.key(),
+            geo::panel_rect(f.icons().count(), geo::folder_cols(draft.grid())),
+        )
+    });
+    Canvas {
+        layout: draft,
+        page,
+        open,
+        phone,
+        read,
+    }
 }
 
 fn find_folder(layout: &Layout, key: FolderKey) -> Option<&Folder> {

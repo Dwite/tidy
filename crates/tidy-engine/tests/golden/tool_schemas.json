@@ -2443,6 +2443,13 @@
       "additionalProperties": false,
       "description": "The user's and the assistant's marks on the layout, resolved to items (O§10). The same JSON\n`tidy_core::annot::AnnotationContext` writes, as typed data: [`AnnotationContext::from_core`]\nreads it, so the tool gives a model what the editor's model made, to the last field.",
       "properties": {
+        "base": {
+          "description": "The content digest of the phone read the marks are worked out on: `read_layout`'s `base`\nwhen both show the same read. Item ids and `on` name places in that read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "marks": {
           "items": {
             "$ref": "#/$defs/MarkView"
@@ -2479,6 +2486,7 @@
         }
       },
       "required": [
+        "base",
         "marks",
         "notice",
         "omitted",

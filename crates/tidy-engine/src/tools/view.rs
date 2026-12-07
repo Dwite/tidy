@@ -350,6 +350,10 @@ pub struct AnnotationContext {
     #[serde(default)]
     pub omitted: u32,
     pub notice: String,
+    /// The content digest of the phone read the marks are worked out on: `read_layout`'s `base`
+    /// when both show the same read. Item ids and `on` name places in that read.
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 impl AnnotationContext {
@@ -357,6 +361,44 @@ impl AnnotationContext {
     /// read back as this view: a version of the core that this one does not know.
     pub fn from_core(core: &tidy_core::annot::AnnotationContext) -> Option<Self> {
         serde_json::from_str(&core.to_json()).ok()
+    }
+
+    /// The marks of `notes` worked out on `layout`, the phone read whose content digest is
+    /// `base`, in at most [`DEFAULT_CONTEXT_BYTES`](tidy_core::annot::DEFAULT_CONTEXT_BYTES) of
+    /// JSON as this view writes it.
+    ///
+    /// The view writes every field, `null` where the core leaves one out, so it is longer than
+    /// the core's JSON. The budget holds for the JSON a model gets: when the view is over it, the
+    /// core makes the context again with less room, and counts what it leaves out in `omitted`.
+    pub fn of(
+        notes: &tidy_core::annot::Annotations,
+        layout: &tidy_core::Layout,
+        base: Option<&str>,
+    ) -> Self {
+        use tidy_core::annot::{
+            ContextLimits, ContextScope, DEFAULT_CONTEXT_BYTES, MIN_CONTEXT_BYTES,
+        };
+        let mut budget = DEFAULT_CONTEXT_BYTES;
+        loop {
+            let limits = ContextLimits {
+                max_bytes: budget,
+                scope: ContextScope::All,
+            };
+            let mut view =
+                Self::from_core(&notes.context(layout, &limits)).unwrap_or_else(|| Self {
+                    schema: tidy_core::annot::SCHEMA.to_owned(),
+                    notice: NOTICE.to_owned(),
+                    ..Self::default()
+                });
+            view.base = base.map(str::to_owned);
+            let len = serde_json::to_string(&view).map_or(usize::MAX, |j| j.len());
+            if len <= DEFAULT_CONTEXT_BYTES || budget <= MIN_CONTEXT_BYTES {
+                return view;
+            }
+            budget = budget
+                .saturating_sub(len - DEFAULT_CONTEXT_BYTES)
+                .max(MIN_CONTEXT_BYTES);
+        }
     }
 }
 
