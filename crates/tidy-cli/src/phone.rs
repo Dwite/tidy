@@ -107,6 +107,8 @@ impl Log {
             let _ = std::fs::remove_file(&temp);
             return Err(e);
         }
+        // Windows has no directory sync: there the rename is the last step.
+        #[cfg(unix)]
         if let Err(e) = sync_dir(&self.dir) {
             // Published but maybe not durable: take it back, so the step is not taken. Should the
             // file not go, it stays published, and the step counts.
@@ -120,12 +122,9 @@ impl Log {
 }
 
 /// Make a rename in `dir` durable.
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// The Demo phone. In memory, plus an optional log directory that keeps it between processes.
