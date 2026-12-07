@@ -1,0 +1,28 @@
+[package]
+name = "tidy-approve"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "tidy approve: the human side of an approval request (O§9). Lists what a model asked for, shows tidy's own change lines, asks for a typed confirmation and runs the write."
+
+# The human side: this crate mints approvals and runs writes, so it turns `human-gate` on
+# (`scripts/model-side-guard.sh` lists it in HUMAN_CRATES). The CLI (`tidy approve`) and any
+# other human-driven shell call it; a model surface never does.
+[dependencies]
+tidy-core = { path = "../tidy-core" }
+tidy-engine = { path = "../tidy-engine", features = ["human-gate"] }
+getrandom = "0.4"
+thiserror.workspace = true
+
+[dev-dependencies]
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "client", "transport-io"] }
+tidy-mcp = { path = "../tidy-mcp" }
+tidy-sim = { path = "../tidy-sim" }
+bytes.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time", "test-util"] }
+
+[lints]
+workspace = true
