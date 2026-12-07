@@ -1,0 +1,39 @@
+[package]
+name = "tidy-cli"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "tidy CLI: read, plan, apply, backups, restore and demo on a phone or on the simulated Demo phone."
+
+[lib]
+name = "tidy_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tidy"
+path = "src/main.rs"
+
+[dependencies]
+tidy-core = { path = "../tidy-core" }
+# The human side: the CLI mints approvals after a person confirms on a terminal (O§9), and runs
+# the write.
+tidy-engine = { path = "../tidy-engine", features = ["human-gate"] }
+tidy-device = { path = "../tidy-device" }
+tidy-sim = { path = "../tidy-sim" }
+bytes.workspace = true
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+# The layout file (`tidy plan layout.toml`). Already in the lockfile through `trybuild`.
+toml = "1"
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+# `test-util`: `start_paused`, so the settle window of an apply takes no real time in a test.
+tokio = { workspace = true, features = ["rt", "time", "test-util"] }
+
+[lints]
+workspace = true

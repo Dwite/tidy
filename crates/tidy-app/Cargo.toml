@@ -8,7 +8,9 @@ publish.workspace = true
 description = "tidy: arrange an iPhone Home Screen from a Mac."
 
 [[bin]]
-name = "tidy"
+# Not `tidy`: that name is the command line (`tidy-cli`), and two binaries of one name overwrite each
+# other in `target/`.
+name = "tidy-app"
 path = "src/main.rs"
 
 [dependencies]

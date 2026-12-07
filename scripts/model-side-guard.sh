@@ -15,7 +15,7 @@ set -euo pipefail
 # Crates a model drives (MCP, chat). Add `tidy-mcp` here when it lands.
 MODEL_CRATES=(tidy-model-side tidy-chat)
 # Crates a human drives, which may turn `human-gate` on (the app, the CLI).
-HUMAN_CRATES=(tidy-app)
+HUMAN_CRATES=(tidy-app tidy-cli)
 
 cd "$(dirname "$0")/.."
 fail=0

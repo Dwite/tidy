@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/tidy-app",
     "crates/tidy-chat",
+    "crates/tidy-cli",
     "crates/tidy-core",
     "crates/tidy-device",
     "crates/tidy-engine",
