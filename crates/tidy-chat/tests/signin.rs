@@ -14,6 +14,8 @@ use tidy_chat::{
     Auth, AuthConfig, AuthError, CancellationToken, Credential, MemTokenStore, Pkce, SignIn,
     SignedIn, TokenStore,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -274,11 +276,71 @@ async fn a_blank_connection_does_not_stall_the_real_callback() {
     let redirect = s.redirect_uri().to_owned();
     let port = reqwest::Url::parse(&redirect).unwrap().port().unwrap();
     let wait = start(&r, s);
-    let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
+    let _idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     browse(&redirect, &format!("?code=c&state={state}")).await;
     assert_eq!(wait.await.unwrap(), Ok(SignedIn::ChatGpt));
+}
+
+/// The browser, by hand: a connection to the loopback port of `redirect`.
+async fn connect(redirect: &str) -> TcpStream {
+    let port = reqwest::Url::parse(redirect).unwrap().port().unwrap();
+    TcpStream::connect(("127.0.0.1", port)).await.unwrap()
+}
+
+/// The answer of the server, until it closes: the status line and the page.
+async fn page(stream: &mut TcpStream) -> std::io::Result<String> {
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await?;
+    Ok(String::from_utf8_lossy(&reply).into_owned())
+}
+
+#[tokio::test]
+async fn the_page_reaches_a_browser_that_is_still_sending_its_headers() {
+    // The server answers after the request line. A browser that sends its headers later must
+    // not find the connection reset: its next write would fail, and the page would be lost.
+    let r = rig().await;
+    let s = r.auth.begin_sign_in().await.unwrap();
+    let state = params(s.auth_url())["state"].clone();
+    let redirect = s.redirect_uri().to_owned();
+    let wait = start(&r, s);
+    let mut stream = connect(&redirect).await;
+    let line = format!("GET /auth/callback?code=c&state={state} HTTP/1.1\r\n");
+    stream.write_all(line.as_bytes()).await.unwrap();
+    assert_eq!(wait.await.unwrap(), Ok(SignedIn::ChatGpt));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for part in ["Host: 127.0.0.1\r\nConnection: close\r\n", "\r\n"] {
+        stream
+            .write_all(part.as_bytes())
+            .await
+            .expect("the request");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reply = page(&mut stream).await.expect("the page");
+    assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+    assert!(reply.contains("Signed in"), "{reply}");
+}
+
+#[tokio::test]
+async fn the_page_reaches_a_browser_that_sends_long_headers() {
+    // Cookies of other local servers on 127.0.0.1 make a request head of many kilobytes, more
+    // than the server reads. Unread bytes at the close must not reset the connection either.
+    let r = rig().await;
+    let s = r.auth.begin_sign_in().await.unwrap();
+    let state = params(s.auth_url())["state"].clone();
+    let redirect = s.redirect_uri().to_owned();
+    let wait = start(&r, s);
+    let mut stream = connect(&redirect).await;
+    let cookie = "c".repeat(16 * 1024);
+    let request = format!(
+        "GET /auth/callback?code=c&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: x={cookie}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    assert_eq!(wait.await.unwrap(), Ok(SignedIn::ChatGpt));
+    // The browser reads the page a moment later.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reply = page(&mut stream).await.expect("the page");
+    assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+    assert!(reply.contains("Signed in"), "{reply}");
 }
 
 #[tokio::test]
