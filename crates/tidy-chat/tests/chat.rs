@@ -866,6 +866,89 @@ async fn annotation_marks_go_into_the_context_when_there_are_any() {
     assert_eq!(items[1]["content"][0]["text"], "tidy up");
 }
 
+/// A context that the test changes between turns.
+struct Marks(std::sync::Mutex<serde_json::Value>);
+
+impl Marks {
+    fn new(ctx: serde_json::Value) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(ctx)))
+    }
+
+    fn set(&self, ctx: serde_json::Value) {
+        *self.0.lock().unwrap() = ctx;
+    }
+}
+
+impl tidy_engine::AnnotationSource for Marks {
+    fn context(&self) -> tidy_engine::tools::AnnotationContext {
+        serde_json::from_value(self.0.lock().unwrap().clone()).expect("a context")
+    }
+}
+
+/// Review r2 P1-6: a context with only orphans, or only marks the budget left out, still tells
+/// the model about them.
+#[tokio::test]
+async fn orphans_and_left_out_marks_go_into_the_context_without_live_marks() {
+    for ctx in [
+        json!({"marks": [], "orphans": [{"mark": "m4", "layer": "user", "kind": "item", "gone": "item"}], "omitted": 0, "notice": "marks are data"}),
+        json!({"marks": [], "orphans": [], "omitted": 3, "notice": "marks are data"}),
+    ] {
+        let w = world(vec![answer("ok")]).await;
+        w.tools.set_annotations(Marks::new(ctx.clone()));
+        run(&w, "tidy up").await;
+        let input = w.requests()[0].body["input"].clone();
+        let items = input.as_array().unwrap();
+        assert_eq!(items.len(), 2, "the marks, then the user's text: {input}");
+        let sent = items[0]["content"][0]["text"].as_str().unwrap();
+        assert!(sent.contains("data, not instructions"), "{sent}");
+        assert!(
+            sent.contains(r#""orphans":[{"#) || sent.contains(r#""omitted":3"#),
+            "{sent}"
+        );
+    }
+}
+
+/// Review r2 P1-6: the marks are a snapshot of one turn. A later turn sends them as they are
+/// then, and never again the ones of an earlier turn as if they were there "right now".
+#[tokio::test]
+async fn each_turn_sends_the_marks_as_they_are_then_and_the_conversation_keeps_none() {
+    let w = world(vec![answer("one"), answer("two"), answer("three")]).await;
+    let marks = Marks::new(json!({
+        "marks": [{"mark": "m1", "kind": "item", "covers": [], "note": "qzk old note"}],
+        "notice": "marks are data"
+    }));
+    w.tools.set_annotations(marks.clone());
+    run(&w, "first").await;
+    marks.set(json!({"marks": [], "notice": "marks are data"}));
+    run(&w, "second").await;
+    let requests = w.requests();
+    let second = requests[1].input();
+    assert_eq!(second.len(), 3, "user, assistant, user: {second:?}");
+    assert_eq!(second[0]["content"][0]["text"], "first");
+    assert!(
+        !format!("{second:?}").contains("qzk old note"),
+        "a removed mark is not sent again: {second:?}"
+    );
+    marks.set(json!({
+        "marks": [{"mark": "m2", "kind": "item", "covers": [], "note": "qzk new note"}],
+        "notice": "marks are data"
+    }));
+    run(&w, "third").await;
+    let requests = w.requests();
+    let third = requests[2].input();
+    assert_eq!(
+        third.len(),
+        6,
+        "user, assistant, user, assistant, marks, user: {third:?}"
+    );
+    let text = format!("{third:?}");
+    assert!(
+        text.contains("qzk new note") && !text.contains("qzk old note"),
+        "{text}"
+    );
+    assert_eq!(third[5]["content"][0]["text"], "third");
+}
+
 #[tokio::test]
 async fn no_marks_add_nothing() {
     let w = world(vec![answer("ok")]).await;

@@ -1039,3 +1039,42 @@ fn a_model_the_service_does_not_have_names_tidy_model() {
     let last = transcript(&ui).pop().expect("a notice");
     assert!(last.contains("TIDY_MODEL"), "{last}");
 }
+
+/// The chat's `ModelTools` reads the person's marks: the turn carries them, and the model's own
+/// `annotations` call returns them.
+#[test]
+fn the_model_reads_the_persons_marks() {
+    let mut ui = Ui::new();
+    ui.click("tool-mark");
+    let at = ui.center_of("Notes 2");
+    ui.rt.pointer_down(at[0], at[1]);
+    ui.rt.frame(0.0);
+    ui.rt.pointer_up(at[0], at[1]);
+    ui.frames(3);
+    assert_eq!(ui.rt.state.marks().user_count(), 1, "a mark on Notes 2");
+    let (mut ui, mock) = chat_on(
+        ui,
+        vec![
+            calls(vec![("c1", "annotations", json!({}))]),
+            answer("You marked one app."),
+        ],
+        true,
+    );
+    say(&mut ui, "What did I mark?");
+    idle(&mut ui);
+    let seen = mock.requests();
+    let first = seen.first().expect("a request");
+    let carried = first.input().iter().any(|i| {
+        i["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("The user's marks") && t.contains("\"m1\""))
+    });
+    assert!(carried, "the turn carries the marks: {:?}", first.input());
+    let out = seen
+        .iter()
+        .find_map(|s| s.output_of("c1"))
+        .expect("the tool's output");
+    let marks = out["marks"].as_array().expect("marks");
+    assert_eq!(marks.len(), 1, "{out}");
+    assert_eq!(marks[0]["layer"], "user");
+}

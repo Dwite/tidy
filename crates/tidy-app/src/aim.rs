@@ -100,8 +100,8 @@ pub struct Scene<'a> {
 pub struct Frame {
     page: usize,
     dots: usize,
-    /// The open folder's panel and how many of its icons stay.
-    panel: Option<(Rect, usize)>,
+    /// The open folder's panel, how many of its icons stay, and its columns.
+    panel: Option<(Rect, usize, u8)>,
     dock_slots: u8,
     cols: u8,
     rows: u8,
@@ -117,9 +117,11 @@ impl Frame {
             .open_folder
             .and_then(|k| find_folder(layout, k))
             .map(|f| {
+                let cols = geo::folder_cols(layout.grid());
                 (
-                    geo::panel_rect(f.icons().count()),
+                    geo::panel_rect(f.icons().count(), cols),
                     f.icons().filter(|i| i.id() != item).count(),
+                    cols,
                 )
             });
         Self {
@@ -172,8 +174,8 @@ pub fn spot(frame: &Frame, p: [f32; 2]) -> Spot {
         dot: geo::dot_at(p, frame.dots),
         panel: frame
             .panel
-            .filter(|(r, _)| r.contains(p))
-            .map(|(r, n)| geo::panel_slot_at(r, p, n)),
+            .filter(|(r, ..)| r.contains(p))
+            .map(|(r, n, cols)| geo::panel_slot_at(r, p, n, cols)),
         dock: geo::dock_rect()
             .inset(-geo::p_dock_slop())
             .contains(p)
@@ -422,7 +424,8 @@ pub fn aim(scene: &Scene, item: &ItemId, p: [f32; 2], armed: Option<&ItemId>) ->
     }
 
     if let Some(folder) = scene.open_folder.and_then(|k| find_folder(layout, k)) {
-        let panel = geo::panel_rect(folder.icons().count());
+        let cols = geo::folder_cols(layout.grid());
+        let panel = geo::panel_rect(folder.icons().count(), cols);
         if panel.contains(p) {
             let others = folder.icons().filter(|i| i.id() != item).count();
             return done(
@@ -431,7 +434,7 @@ pub fn aim(scene: &Scene, item: &ItemId, p: [f32; 2], armed: Option<&ItemId>) ->
                 Target::Folder {
                     key: folder.key(),
                     page: 0,
-                    index: geo::panel_slot_at(panel, p, others),
+                    index: geo::panel_slot_at(panel, p, others, cols),
                 },
             );
         }

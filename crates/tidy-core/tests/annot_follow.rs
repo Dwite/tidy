@@ -512,3 +512,140 @@ fn an_unchanged_reread_keeps_marks_on_duplicates() {
         );
     }
 }
+
+#[test]
+fn a_taken_mark_goes_back_with_its_id_and_its_layer() {
+    // Review r2 P1-1: an undo of a removal made a new mark in the user's layer, so a second undo
+    // (of the mark's first adding) found nothing to take back, and an assistant mark came back as
+    // the person's.
+    let mut a = Annotations::new();
+    let first = item(&mut a, "a");
+    let ai = a
+        .add_assistant(
+            AnnotationKind::Item {
+                item: id("b"),
+                note: None,
+                tone: Tone::Move,
+            },
+            None,
+        )
+        .unwrap();
+    let last = item(&mut a, "c");
+    let taken = a.take(first).unwrap();
+    assert_eq!(taken.layer(), Annotations::USER);
+    let taken_ai = a.take(ai).unwrap();
+    assert_eq!(taken_ai.layer(), Annotations::ASSISTANT);
+    assert_eq!(a.put_back(taken_ai), Ok(ai));
+    assert_eq!(a.put_back(taken), Ok(first));
+    let user: Vec<MarkId> = a
+        .layer(Annotations::USER)
+        .unwrap()
+        .marks()
+        .iter()
+        .map(tidy_core::annot::Annotation::id)
+        .collect();
+    assert_eq!(user, [first, last], "back in id order");
+    assert_eq!(
+        a.find(ai).map(|(l, _)| l.id()),
+        Some(Annotations::ASSISTANT)
+    );
+    assert!(a.remove(first).is_some(), "the id names it again");
+}
+
+#[test]
+fn a_taken_mark_does_not_go_back_to_a_retired_layer_or_over_its_own_id() {
+    let mut a = Annotations::new();
+    let proposal = tidy_core::annot::ProposalId::from_bytes([7; 32]);
+    let m = a
+        .add_assistant(
+            AnnotationKind::Item {
+                item: id("a"),
+                note: None,
+                tone: Tone::Note,
+            },
+            Some(proposal),
+        )
+        .unwrap();
+    let taken = a.take(m).unwrap();
+    a.add_assistant(
+        AnnotationKind::Item {
+            item: id("b"),
+            note: None,
+            tone: Tone::Note,
+        },
+        Some(proposal),
+    )
+    .unwrap();
+    a.retire_proposal(&proposal);
+    let before = a.clone();
+    assert_eq!(
+        a.put_back(taken.clone()),
+        Err(tidy_core::annot::AnnotError::NoSuchLayer)
+    );
+    assert_eq!(a, before, "unchanged");
+
+    let mut b = Annotations::new();
+    let m = item(&mut b, "a");
+    let copy = b.take(m).unwrap();
+    assert_eq!(b.put_back(copy.clone()), Ok(m));
+    assert_eq!(b.put_back(copy), Err(tidy_core::annot::AnnotError::IdInUse));
+}
+
+#[test]
+fn a_taken_mark_follows_a_reread_to_its_own_duplicate() {
+    // Review r2 P1-1: a mark taken before a reread went back with its old anon id, which the
+    // reread gave to another copy.
+    let mut s = open_raw(&dup_pages(&["a", "b", "c"]));
+    let second = s.layout().pages()[1].tiles()[3].id();
+    let mut a = Annotations::new();
+    let m = a
+        .add_user(AnnotationKind::Item {
+            item: second,
+            note: None,
+            tone: Tone::Keep,
+        })
+        .unwrap();
+    let mut taken = vec![a.take(m).unwrap()];
+    let before = s.layout().clone();
+    reread_raw(&mut s, &dup_pages(&["a!", "b", "c"]));
+    a.follow(&before, s.layout());
+    Annotations::follow_taken(&mut taken, &before, s.layout());
+    a.put_back(taken.pop().unwrap()).unwrap();
+    let r = a.resolve(s.layout());
+    assert_eq!(
+        r.get(m).and_then(|x| x.covers()),
+        Some(&[s.layout().pages()[1].tiles()[3].id()][..]),
+        "on the second page's copy, as before"
+    );
+}
+
+#[test]
+fn a_taken_mark_whose_duplicate_is_ambiguous_goes_back_as_an_orphan() {
+    let dup = app("dup");
+    let with_dups = |f: &str, n: usize| {
+        format!(
+            "<array>{}{}{}</array>",
+            app(f),
+            app(&format!("{f}2")),
+            dup.repeat(n)
+        )
+    };
+    let mut s = open_raw(&[with_dups("a", 1), with_dups("b", 2)]);
+    let marked = s.layout().pages()[1].tiles()[3].id();
+    let mut a = Annotations::new();
+    let m = a
+        .add_user(AnnotationKind::Item {
+            item: marked,
+            note: None,
+            tone: Tone::Keep,
+        })
+        .unwrap();
+    let mut taken = vec![a.take(m).unwrap()];
+    let before = s.layout().clone();
+    reread_raw(&mut s, &[with_dups("a", 0), with_dups("b", 3)]);
+    Annotations::follow_taken(&mut taken, &before, s.layout());
+    a.put_back(taken.pop().unwrap()).unwrap();
+    let r = a.resolve(s.layout());
+    assert!(r.is_orphan(m), "never on another copy");
+    assert_eq!(r.orphans()[0].gone(), Gone::Ambiguous);
+}

@@ -493,11 +493,32 @@ impl Budget {
     }
 }
 
-pub(super) fn build(a: &Annotations, layout: &Layout, limits: &ContextLimits) -> AnnotationContext {
+/// The context of `a` on `layout`, with the covers of the marks drawn on `shown` (see
+/// [`Annotations::context_shown`]).
+pub(super) fn build(
+    a: &Annotations,
+    layout: &Layout,
+    shown: &Layout,
+    limits: &ContextLimits,
+) -> AnnotationContext {
     let res: Resolution = a.resolve(layout);
     let lives: BTreeMap<_, _> = res.live().iter().map(|r| (r.mark(), r)).collect();
     let orphans: BTreeMap<_, _> = res.orphans().iter().map(|o| (o.mark(), o)).collect();
     let item_at: BTreeMap<ItemId, Surface> = items(layout).into_iter().collect();
+    let drawn = (!std::ptr::eq(layout, shown)).then(|| a.resolve(shown));
+    let shown_covers: BTreeMap<MarkId, Option<Vec<ItemId>>> = drawn
+        .iter()
+        .flat_map(Resolution::live)
+        .map(|r| {
+            let known = r.covers().map(|ids| {
+                ids.iter()
+                    .filter(|id| item_at.contains_key(*id))
+                    .cloned()
+                    .collect()
+            });
+            (r.mark(), known)
+        })
+        .collect();
     let words = Words {
         pages: layout
             .pages()
@@ -538,7 +559,10 @@ pub(super) fn build(a: &Annotations, layout: &Layout, limits: &ContextLimits) ->
                 {
                     continue;
                 }
-                let entry = live(&words, l, m, kind, r.at(), r.covers());
+                let covers = shown_covers
+                    .get(&m.id())
+                    .map_or(r.covers(), Option::as_deref);
+                let entry = live(&words, l, m, kind, r.at(), covers);
                 budget.take(entry, &mut out.marks);
             } else if let Some(o) = orphans.get(&m.id()) {
                 if matches!(limits.scope, ContextScope::Surface(_)) {
