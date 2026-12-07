@@ -235,5 +235,19 @@ async fn respond(stream: &mut TcpStream, status: u16, text: &str) -> std::io::Re
     );
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body.as_bytes()).await?;
-    stream.shutdown().await
+    stream.shutdown().await?;
+    linger(stream).await;
+    Ok(())
+}
+
+/// How long a connection stays open after the page, for the rest of the browser's request.
+const LINGER: Duration = Duration::from_secs(5);
+
+/// Read and drop what the browser still sends, until it closes or [`LINGER`] ends. The server
+/// answers after the request line, so the headers after it can be unread or still on their way.
+/// A socket closed on unread data answers with a reset, and the browser loses the page.
+async fn linger(stream: &mut TcpStream) {
+    let mut sink = [0u8; 1024];
+    let drain = async { while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {} };
+    let _ = tokio::time::timeout(LINGER, drain).await;
 }
