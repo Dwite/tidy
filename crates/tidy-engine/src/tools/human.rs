@@ -20,6 +20,7 @@ use tidy_core::{ApplyConfig, Backups, HelperList, ReadbackPolicy, Session, WireF
 
 use super::error::ToolError;
 use super::queue::QueueEvent;
+use super::queue_files::phone_key;
 use super::view::{ApprovalVia, RequestId, RequestView};
 use super::{ModelTools, plan};
 use crate::port::WriteDevice;
@@ -166,6 +167,11 @@ where
         self.model.queue().list()
     }
 
+    /// Every request, oldest first, or why the queue cannot be read (a directory queue).
+    pub fn try_requests(&self) -> Result<Vec<RequestView>, ToolError> {
+        self.model.queue().try_list()
+    }
+
     /// The human approves request `id`. Reads the phone; refuses another phone
     /// ([`ToolError::OtherPhone`]) and a phone that holds anything but the request's base
     /// ([`ToolError::Stale`], and the request goes `stale`). Plans the ops again on that read and
@@ -173,7 +179,7 @@ where
     pub async fn approve(&self, id: &RequestId, via: ApprovalVia) -> Result<Grant, ToolError> {
         let q = self.model.queue();
         let req = q.pending(id)?;
-        if !req.udid.same_device(self.model.udid()) {
+        if req.phone != phone_key(self.model.udid()) {
             return Err(ToolError::OtherPhone);
         }
         let dev = &**self.model.device();
@@ -188,7 +194,7 @@ where
                 reason: "SpringBoard replied with an error".to_owned(),
             });
         }
-        if reply.content_digest() != req.base || *grid != *req.grid {
+        if reply.content_digest() != req.base || grid.digest() != req.grid {
             q.step(id, QueueEvent::Drifted)?;
             return Err(ToolError::Stale);
         }

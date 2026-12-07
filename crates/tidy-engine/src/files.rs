@@ -240,7 +240,7 @@ fn holds_phones(root: &Path) -> Result<bool, StoreError> {
 
 /// A temp file name no other call of any process uses at the same time. It starts with a dot
 /// and does not end in `.log`, so no listing takes it for a store file.
-fn temp_name(what: &str) -> String {
+pub(crate) fn temp_name(what: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     format!(".{what}-{}-{n}.tmp", std::process::id())
@@ -267,20 +267,20 @@ fn dir_builder() -> DirBuilder {
 }
 
 #[cfg(unix)]
-fn private_options() -> OpenOptions {
+pub(crate) fn private_options() -> OpenOptions {
     let mut o = OpenOptions::new();
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     o
 }
 
 #[cfg(not(unix))]
-fn private_options() -> OpenOptions {
+pub(crate) fn private_options() -> OpenOptions {
     OpenOptions::new()
 }
 
 /// Make `dir` and every missing parent, one at a time, each private. On Unix the parent of each
 /// new directory is synced, so the new name survives a crash.
-fn private_dirs(dir: &Path) -> io::Result<()> {
+pub(crate) fn private_dirs(dir: &Path) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut at = dir;
     loop {
@@ -310,7 +310,7 @@ fn private_dirs(dir: &Path) -> io::Result<()> {
 /// Make the names in `dir` durable: a new file, a new directory, a rename. See the module docs
 /// for Windows.
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     tests::SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
     File::open(dir)?.sync_all()
@@ -330,7 +330,7 @@ fn read_all(f: &mut File) -> Result<Vec<u8>, StoreError> {
 }
 
 /// The bytes of `path`, `None` when it does not exist.
-fn read_capped(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+pub(crate) fn read_capped(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     match File::open(path) {
         Ok(mut f) => read_all(&mut f).map(Some),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
