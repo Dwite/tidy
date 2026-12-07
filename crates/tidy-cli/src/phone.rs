@@ -6,9 +6,11 @@
 //!
 //! Each CLI call is its own process, so the Demo phone must outlive one. It is its seed plus
 //! the writes sent to it: [`SimPhone::open`] replays a log of them, in order, over the seed. The
-//! sim is deterministic, so the replay gives the state the last process left. A write is logged
-//! after the sim took it, one file per step, published by rename. The data is synthetic (P40),
-//! so the files need no private mode.
+//! sim is deterministic, so the replay gives the state the last process left. The log is the
+//! phone: a step counts only once its file is durable (synced, published by rename, the directory
+//! synced). Should the file fail, the sim goes back to the state before the step, so this process
+//! never shows a state the next one does not replay. The data is synthetic (P40), so the files
+//! need no private mode.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -88,16 +90,42 @@ impl Log {
         Ok(found)
     }
 
+    /// Write one step durably. `Ok` once the step's file is published and synced; on `Err` no
+    /// file of the step is left, so a replay never sees it.
     fn append(&self, step: Step, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
         let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
         std::fs::create_dir_all(&self.dir)?;
         let name = format!("{:08}.{}", *next, step.extension());
         let temp = self.dir.join(format!("{name}.tmp"));
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(&temp, self.dir.join(name))?;
+        let path = self.dir.join(name);
+        let written = std::fs::File::create(&temp).and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        });
+        if let Err(e) = written.and_then(|()| std::fs::rename(&temp, &path)) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+        if let Err(e) = sync_dir(&self.dir) {
+            // Published but maybe not durable: take it back, so the step is not taken. Should the
+            // file not go, it stays published, and the step counts.
+            if std::fs::remove_file(&path).is_ok() {
+                return Err(e);
+            }
+        }
         *next += 1;
         Ok(())
     }
+}
+
+/// Make a rename in `dir` durable.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// The Demo phone. In memory, plus an optional log directory that keeps it between processes.
@@ -294,29 +322,29 @@ impl WriteDevice for SimPhone {
             .connect()
             .map_err(|e| SendError::NotSent(transport(e)))?;
         self.looks.saw_other();
-        let sent = sim.set_icon_state(conn, framed);
-        if let Err(e) = sent {
+        let before = sim.device().clone();
+        if let Err(e) = sim.set_icon_state(conn, framed) {
             sim.close(conn);
             return Err(SendError::Uncertain(transport(e)));
         }
-        let kept = match &self.log {
-            Some(log) => log.append(Step::Send, framed),
-            None => Ok(()),
-        };
+        // The log is the phone: a step it does not hold did not happen. A send it cannot keep
+        // goes back, and nothing reached the phone.
+        if let Some(log) = &self.log
+            && let Err(e) = log.append(Step::Send, framed)
+        {
+            *sim.device_mut() = before;
+            sim.close(conn);
+            return Err(SendError::NotSent(transport(e)));
+        }
         if self.glitch.swap(false, Ordering::SeqCst) {
+            let sent = sim.device().clone();
             swap_first_two(sim.device_mut());
-            let kept = match &self.log {
-                Some(log) => log.append(Step::Glitch, b""),
-                None => Ok(()),
-            };
-            if let Err(e) = kept {
-                sim.close(conn);
-                return Err(SendError::Uncertain(transport(e)));
+            // A glitch the log cannot keep does not happen: the send stands alone.
+            if let Some(log) = &self.log
+                && log.append(Step::Glitch, b"").is_err()
+            {
+                *sim.device_mut() = sent;
             }
-        }
-        if let Err(e) = kept {
-            sim.close(conn);
-            return Err(SendError::Uncertain(transport(e)));
         }
         let reply = sim.wait_reply(conn, 3);
         sim.close(conn);

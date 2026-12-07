@@ -84,10 +84,60 @@ fn parsing_refuses_what_it_cannot_use() {
             "unlisted",
         ),
         ("not toml [", "not valid"),
+        // An inline entry takes the keys of one form and nothing else.
+        (
+            "version = 1\n[[page]]\nitems = [{ widget = \"x\", bogus = 1 }]",
+            "unknown field `bogus`",
+        ),
+        (
+            "version = 1\n[[page]]\nitems = [{ folder = \"F\", pages = [[\"a\", \"b\"]], pins = 3 }]",
+            "unknown field `pins`",
+        ),
+        (
+            "version = 1\n[[page]]\nitems = [{ widget = \"x\", folder = \"F\", pages = [[\"a\"]] }]",
+            "not both",
+        ),
+        (
+            "version = 1\n[[page]]\nitems = [{ widget = \"x\", folder = \"F\" }]",
+            "not both",
+        ),
+        (
+            "version = 1\n[[page]]\nitems = [{ folder = \"F\" }]",
+            "missing field `pages`",
+        ),
+        (
+            "version = 1\n[[page]]\nitems = [{ pages = [[\"a\"]] }]",
+            "missing field `folder`",
+        ),
+        ("version = 1\n[[page]]\nitems = [{}]", "empty entry"),
+        ("version = 1\n[[page]]\nitems = [3]", "an item id"),
     ] {
         let e = LayoutFile::parse(text).expect_err(text).to_string();
         assert!(e.contains(word), "{text:?}: {e}");
     }
+}
+
+#[test]
+fn each_entry_form_reads_as_itself() {
+    use tidy_cli::layout_file::Entry;
+    let file = LayoutFile::parse(
+        "version = 1\n[[page]]\nitems = [\"a\", { widget = \"w\" }, \
+         { pages = [[\"b\", \"c\"]], folder = \"F\" }]",
+    )
+    .expect("parses");
+    assert_eq!(
+        file.page[0].items,
+        [
+            Entry::Id("a".to_owned()),
+            Entry::Widget {
+                widget: "w".to_owned()
+            },
+            Entry::Folder {
+                folder: "F".to_owned(),
+                pages: vec![vec!["b".to_owned(), "c".to_owned()]]
+            },
+        ]
+    );
 }
 
 #[test]

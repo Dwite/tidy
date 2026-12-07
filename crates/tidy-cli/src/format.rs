@@ -7,8 +7,11 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use tidy_core::{AbortReason, FailKind, Outcome, Recovery};
+use tidy_core::{AbortReason, CanonKey, FailKind, Mismatch, Outcome, PitfallHint, Recovery, Site};
+use tidy_engine::Report;
 use tidy_engine::tools::{ItemView, LayoutView};
+
+use crate::layout_file::item_ref;
 
 /// Most characters of one name a line shows.
 const MAX_NAME: usize = 60;
@@ -139,6 +142,92 @@ pub fn outcome(o: &Outcome) -> (String, bool) {
     }
 }
 
+/// How a write or a Restore ended, with what the person needs next: for a write that ended in a
+/// state tidy did not write, how the phone differs from the target, and the Restore when the
+/// journal holds one open (`report.restore_offer()`). Without an open offer the write stays
+/// open, and the next command's recovery closes it and offers the Restore. Also whether the
+/// write ended as the user asked.
+pub fn report(r: &Report) -> (String, bool) {
+    ended(&r.outcome, r.difference(), r.restore_offer().is_some())
+}
+
+fn ended(o: &Outcome, found: &[Mismatch], offer_open: bool) -> (String, bool) {
+    let (mut text, ok) = outcome(o);
+    if matches!(
+        o,
+        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+    ) {
+        let lines = difference(found);
+        if !lines.is_empty() {
+            text.push_str("\nWhat the phone shows against the layout tidy wrote:");
+            for l in lines {
+                let _ = write!(text, "\n  {l}");
+            }
+        }
+        text.push_str(if offer_open {
+            "\nRun `tidy restore` to undo the write."
+        } else {
+            "\nThe write stays open: tidy could not close its journal. The next `tidy apply` \
+                 or `tidy restore` reads the phone, closes it and then offers a Restore."
+        });
+    }
+    (text, ok)
+}
+
+/// One line per place where a readback differs from the target, phone text made harmless.
+pub fn difference(found: &[Mismatch]) -> Vec<String> {
+    found
+        .iter()
+        .map(|m| {
+            let at = match m.at {
+                Site::TopLevel => "The Home Screen's form".to_owned(),
+                Site::Grid => "The grid".to_owned(),
+                Site::Dock => "The dock".to_owned(),
+                Site::Page(n) => format!("Page {}", n + 1),
+                Site::PageCount { expected, actual } => {
+                    format!("The page count ({expected} written, {actual} on the phone)")
+                }
+            };
+            let mut line = if m.expected.is_empty() && m.actual.is_empty() {
+                format!("{at} differs.")
+            } else {
+                format!(
+                    "{at}: tidy wrote [{}], the phone shows [{}].",
+                    keys(&m.expected),
+                    keys(&m.actual)
+                )
+            };
+            if let Some(h) = m.hint {
+                let _ = write!(line, " Likely cause: {}.", hint(h));
+            }
+            line
+        })
+        .collect()
+}
+
+fn keys(list: &[CanonKey]) -> String {
+    list.iter()
+        .map(|k| match k {
+            CanonKey::Folder { name, .. } => format!("folder \"{}\"", clean(name.reveal())),
+            CanonKey::Widget { id, .. } => clean(id.as_str()),
+            CanonKey::Opaque { id, .. } | CanonKey::Other { id, .. } => clean(&item_ref(id)),
+            CanonKey::Exact(_) => "(items tidy does not model)".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn hint(h: PitfallHint) -> &'static str {
+    match h {
+        PitfallHint::LibraryAppsAppended => "the phone added apps from the App Library",
+        PitfallHint::FolderVanished => "a folder tidy wrote is gone",
+        PitfallHint::WebItemReturned => "a web clip tidy left out came back",
+        PitfallHint::HelperDropped => "an app new to the Home Screen is missing",
+        PitfallHint::PagesTruncated => "the phone kept only the first pages",
+        PitfallHint::GapsClosedOnPinnedPage => "the phone closed the gaps of a pinned page",
+    }
+}
+
 fn failed(f: &FailKind) -> &'static str {
     match f {
         FailKind::DeviceChanged => {
@@ -149,8 +238,7 @@ fn failed(f: &FailKind) -> &'static str {
         }
         FailKind::PinsUnknown => "The write may have changed pins; tidy cannot tell.",
         FailKind::RecoveryRequired(Recovery::Changed) => {
-            "The phone shows neither the old layout nor the new one. tidy sent nothing more. \
-             Run `tidy restore` to undo the write."
+            "The phone shows neither the old layout nor the new one. tidy sent nothing more."
         }
         FailKind::RecoveryRequired(Recovery::Unreadable) => {
             "tidy could not read the phone after the write. The write stays open; the next \
@@ -199,6 +287,56 @@ mod tests {
         assert_eq!(clean("a\u{1b}[31mred"), "a?[31mred");
         assert_eq!(clean("x\u{202e}y"), "x?y");
         assert_eq!(clean(&"n".repeat(100)).chars().count(), MAX_NAME + 1);
+    }
+
+    fn changed() -> Outcome {
+        Outcome::Failed(FailKind::RecoveryRequired(Recovery::Changed))
+    }
+
+    fn swapped() -> Mismatch {
+        let app = |id: &str| CanonKey::Other {
+            kind: tidy_core::KindTag::App,
+            id: tidy_core::ItemId::Display(tidy_core::DisplayId::parse(id).unwrap()),
+        };
+        Mismatch {
+            at: Site::Page(0),
+            expected: vec![app("app.a"), app("app.b")],
+            actual: vec![app("app.b"), app("app.\u{1b}c")],
+            hint: Some(PitfallHint::GapsClosedOnPinnedPage),
+        }
+    }
+
+    #[test]
+    fn a_changed_write_names_the_restore_only_when_its_offer_is_open() {
+        let (open, ok) = ended(&changed(), &[swapped()], true);
+        assert!(!ok);
+        assert!(
+            open.contains("Run `tidy restore` to undo the write."),
+            "{open}"
+        );
+        assert!(!open.contains("stays open"), "{open}");
+
+        let (pending, ok) = ended(&changed(), &[swapped()], false);
+        assert!(!ok);
+        assert!(!pending.contains("Run `tidy restore`"), "{pending}");
+        assert!(pending.contains("The write stays open"), "{pending}");
+    }
+
+    #[test]
+    fn a_changed_write_shows_the_difference() {
+        let (text, _) = ended(&changed(), &[swapped()], true);
+        assert!(
+            text.contains(
+                "Page 1: tidy wrote [app.a, app.b], the phone shows [app.b, app.?c]. Likely \
+                 cause: the phone closed the gaps of a pinned page."
+            ),
+            "{text}"
+        );
+        // Another outcome adds nothing.
+        let (verified, ok) = ended(&Outcome::AlreadyApplied, &[swapped()], true);
+        assert!(ok);
+        assert!(!verified.contains("Page 1"), "{verified}");
+        assert!(!verified.contains("tidy restore"), "{verified}");
     }
 
     #[test]

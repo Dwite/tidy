@@ -10,12 +10,14 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use tidy_core::{Device, HelperList, ReadbackPolicy, WireFlags};
-use tidy_engine::{ApplyRequest, Approval, Host, Report, apply, recover};
+use tidy_engine::{ApplyRequest, Approval, Host, Recovered, Report, apply, recover};
 
 use super::plan::{self, Planned};
-use super::{Ctx, REAL_PHONE_WRITE, Res, Target, apply_id, confirm, demo_config, page_ids};
+use super::{
+    CANCELLED, Ctx, REAL_PHONE_WRITE, Res, Target, apply_id, confirm, demo_config, page_ids,
+};
 use crate::env::CliError;
-use crate::format::{clean, outcome};
+use crate::format::{self, clean, clean_message, outcome};
 
 pub(super) async fn run(ctx: &mut Ctx<'_>, file: &Path, glitch: bool) -> Res<()> {
     if !ctx.demo {
@@ -40,8 +42,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>, file: &Path, glitch: bool) -> Res<()>
     }
     let n = planned.changes.iter().count();
     if !confirm(ctx, "apply", n, "write these changes to the phone")? {
-        writeln!(ctx.out, "Cancelled. Nothing was written.")?;
-        return Ok(());
+        return Err(CliError::failed(CANCELLED));
     }
 
     if glitch {
@@ -81,9 +82,10 @@ pub(super) async fn run(ctx: &mut Ctx<'_>, file: &Path, glitch: bool) -> Res<()>
     finish(ctx, &report)
 }
 
-/// Run the engine's recovery on `dev`: close writes a crash left open, and say what it found.
-/// A busy lock or an unreadable store is reported, and the command goes on: the runner refuses
-/// a write that still has an open one before it.
+/// Run the engine's recovery on `dev`: close writes a crash left open, and say what it found,
+/// before the plan: each write it closed, each write that stays open, each journal it could not
+/// use, and each open Restore offer. A busy lock or an unreadable store is reported, and the
+/// command goes on: the runner refuses a write that still has an open one before it.
 pub(super) async fn close_open_writes<D: Device>(
     ctx: &mut Ctx<'_>,
     dev: &D,
@@ -94,23 +96,53 @@ pub(super) async fn close_open_writes<D: Device>(
     match recover(dev, stores, &udid, config).await {
         Ok(found) => {
             for r in &found {
-                if r.closed && r.offer.is_none() {
-                    let (text, _) = outcome(&r.outcome);
+                say_recovered(ctx, r)?;
+                if let Some(o) = &r.offer {
                     writeln!(
                         ctx.out,
-                        "Recovered write {}: {text}",
-                        clean(&r.apply.to_string())
+                        "A Restore offer is open for write {}, backup {}: `tidy restore` undoes \
+                         that write. A write that ends verified closes the offer.",
+                        clean(r.apply.as_str()),
+                        clean(&o.backup().to_string())
                     )?;
                 }
             }
         }
-        Err(e) => writeln!(ctx.out, "Recovery did not run: {e}.")?,
+        Err(e) => writeln!(
+            ctx.out,
+            "Recovery did not run: {}.",
+            clean_message(&e.to_string())
+        )?,
+    }
+    Ok(())
+}
+
+/// Say what recovery did with one journal, but its Restore offer: a write it closed, a write that
+/// stays open, and why the store could not use the journal.
+pub(super) fn say_recovered(ctx: &mut Ctx<'_>, r: &Recovered) -> Res<()> {
+    let id = clean(r.apply.as_str());
+    let (text, _) = outcome(&r.outcome);
+    if !r.closed {
+        writeln!(
+            ctx.out,
+            "Write {id} is still open: {text} tidy refuses a new write until it closes; the next \
+             command reads the phone again."
+        )?;
+    } else if r.offer.is_none() {
+        writeln!(ctx.out, "Recovered write {id}: {text}")?;
+    }
+    if let Some(e) = &r.store_error {
+        writeln!(
+            ctx.out,
+            "tidy could not use the journal of write {id}: {}.",
+            clean_message(&e.to_string())
+        )?;
     }
     Ok(())
 }
 
 fn finish(ctx: &mut Ctx<'_>, report: &Report) -> Res<()> {
-    let (text, ok) = outcome(&report.outcome);
+    let (text, ok) = format::report(report);
     writeln!(ctx.out, "{text}")?;
     if let Some(id) = &report.backup {
         writeln!(ctx.out, "Backup: {id}")?;

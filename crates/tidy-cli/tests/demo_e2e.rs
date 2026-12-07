@@ -8,6 +8,9 @@
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
 use common::{Scratch, Script, golden, tidy, tidy_with};
 
 fn page_text(read: &str, page: usize) -> Vec<String> {
@@ -114,7 +117,20 @@ fn read_plan_apply_backups_and_restore_on_the_demo_phone() {
         &["apply 7"],
     );
     assert_eq!(glitched.code, 1, "{}", glitched.out);
-    assert!(glitched.out.contains("tidy restore"), "{}", glitched.out);
+    assert!(
+        glitched
+            .out
+            .contains("What the phone shows against the layout tidy wrote:\n  Page 1: "),
+        "the difference is shown:\n{}",
+        glitched.out
+    );
+    assert!(
+        glitched
+            .out
+            .contains("Run `tidy restore` to undo the write."),
+        "{}",
+        glitched.out
+    );
     assert!(
         tidy(root, &["demo", "backups"], &[])
             .out
@@ -124,7 +140,8 @@ fn read_plan_apply_backups_and_restore_on_the_demo_phone() {
     // restore: the person sees what it changes and confirms. The phone shows the backup again:
     // the layout of the first write.
     let shown = tidy(root, &["demo", "restore"], &["no"]);
-    assert!(shown.out.contains("Cancelled"), "{}", shown.out);
+    assert_eq!(shown.code, 1, "a cancel is a no");
+    assert!(shown.err.contains("Cancelled"), "{}", shown.err);
     let n = shown
         .out
         .lines()
@@ -178,8 +195,12 @@ fn a_wrong_confirmation_or_a_pipe_writes_nothing() {
 
     // The person types something else: cancelled.
     let no = tidy(root, &["demo", "apply", golden], &["yes"]);
-    assert_eq!(no.code, 0);
-    assert!(no.out.contains("Cancelled"), "{}", no.out);
+    assert_eq!(no.code, 1, "a cancel is a no");
+    assert!(
+        no.err.contains("Cancelled. Nothing was written."),
+        "{}",
+        no.err
+    );
 
     // No terminal: refused, with the plan shown first.
     let piped = tidy_with(root, &["demo", "apply", golden], Script::pipe());
@@ -197,4 +218,131 @@ fn a_wrong_confirmation_or_a_pipe_writes_nothing() {
             .out
             .contains("No backups yet")
     );
+}
+
+/// The id a write ran as: `Writing as <id>.`
+fn write_id(out: &str) -> &str {
+    let at = out.find("Writing as ").expect("a write") + "Writing as ".len();
+    let rest = &out[at..];
+    &rest[..rest.find('.').expect("an id")]
+}
+
+/// The number of changes a plan shows: `<n> change(s):`.
+fn change_count(out: &str) -> usize {
+    out.lines()
+        .find_map(|l| l.strip_suffix(" change(s):"))
+        .unwrap_or_else(|| panic!("no plan:\n{out}"))
+        .parse()
+        .expect("a count")
+}
+
+/// The Demo phone's history directory, made read-only. `false` when the permission does not
+/// hold (a test run as root): the caller skips.
+fn read_only(phone: &Path, read_only: bool) -> bool {
+    std::fs::create_dir_all(phone).unwrap();
+    let mode = if read_only { 0o555 } else { 0o755 };
+    std::fs::set_permissions(phone, std::fs::Permissions::from_mode(mode)).unwrap();
+    !read_only || std::fs::write(phone.join("probe"), b"").is_err()
+}
+
+// The Demo phone's log is the phone: a send it cannot keep did not happen, in this process and
+// in the next one.
+#[test]
+fn a_send_the_demo_phone_cannot_keep_did_not_happen() {
+    let root = Scratch::new("unkept-send");
+    let root = root.path();
+    let golden = golden();
+    let golden = golden.to_str().unwrap();
+    let before = tidy(root, &["demo", "read"], &[]).out;
+
+    let phone = root.join("demo/phone");
+    if !read_only(&phone, true) {
+        eprintln!("skipped: a read-only directory takes writes here (root?)");
+        return;
+    }
+    let applied = tidy(root, &["demo", "apply", golden], &["apply 7"]);
+    read_only(&phone, false);
+    assert_eq!(applied.code, 1, "{}", applied.out);
+    assert!(!applied.out.contains("Done."), "{}", applied.out);
+    assert!(
+        applied.out.contains("Nothing was written."),
+        "{}",
+        applied.out
+    );
+
+    // The journal says the write did not land, and the phone agrees: the seed, as before.
+    let backups = tidy(root, &["demo", "backups"], &[]).out;
+    assert_eq!(backups.lines().count(), 1, "{backups}");
+    assert!(!backups.contains("verified"), "{backups}");
+    assert!(!backups.contains("open"), "{backups}");
+    assert_eq!(tidy(root, &["demo", "read"], &[]).out, before);
+    let again = tidy(root, &["demo", "plan", golden], &[]);
+    assert_eq!(change_count(&again.out), 7, "{}", again.out);
+}
+
+// A glitch the Demo phone cannot keep does not happen: the write stands alone and verifies, and
+// the next process shows it.
+#[test]
+fn a_glitch_the_demo_phone_cannot_keep_does_not_happen() {
+    let root = Scratch::new("unkept-glitch");
+    let root = root.path();
+    let golden = golden();
+    let golden = golden.to_str().unwrap();
+
+    // The send is step 1; a directory where step 2's file goes makes that file fail.
+    let phone = root.join("demo/phone");
+    std::fs::create_dir_all(phone.join("00000002.glitch.tmp")).unwrap();
+    let applied = tidy(root, &["demo", "apply", golden, "--glitch"], &["apply 7"]);
+    assert_eq!(applied.code, 0, "{}\n{}", applied.out, applied.err);
+    assert!(applied.out.contains("Done."), "{}", applied.out);
+
+    let backups = tidy(root, &["demo", "backups"], &[]).out;
+    assert!(backups.contains("verified"), "{backups}");
+    let now = tidy(root, &["demo", "plan", golden], &[]);
+    assert!(now.out.contains("No changes"), "{}", now.out);
+}
+
+// An offer whose phone moved on since is refused before the person is asked; `tidy apply` lists
+// the open offer before its plan.
+#[test]
+fn a_restore_refuses_a_phone_that_changed_since_its_offer() {
+    let root = Scratch::new("moved-offer");
+    let root = root.path();
+    let golden = golden();
+    let golden = golden.to_str().unwrap();
+    let seed = tidy(root, &["demo", "read", "--format", "toml"], &[]);
+    let seed_file = root.join("seed.toml");
+    std::fs::write(&seed_file, &seed.out).unwrap();
+    let seed_file = seed_file.to_str().unwrap();
+
+    let first = tidy(root, &["demo", "apply", golden, "--glitch"], &["apply 7"]);
+    assert_eq!(first.code, 1, "{}", first.out);
+    let first_id = write_id(&first.out).to_owned();
+
+    // A second write that ends the same way: the phone moves on, the first offer stays open.
+    let n = change_count(&tidy(root, &["demo", "plan", seed_file], &[]).out);
+    let second = tidy(
+        root,
+        &["demo", "apply", seed_file, "--glitch"],
+        &[&format!("apply {n}")],
+    );
+    assert_eq!(second.code, 1, "{}", second.out);
+    let offer = format!("A Restore offer is open for write {first_id}");
+    let listed = second.out.find(&offer).unwrap_or_else(|| {
+        panic!("the open offer is listed:\n{}", second.out);
+    });
+    let plan = second.out.find(" change(s):").expect("a plan");
+    assert!(listed < plan, "listed before the plan:\n{}", second.out);
+
+    let phone = tidy(root, &["demo", "read"], &[]).out;
+    let refused = tidy(root, &["demo", "restore", &first_id], &["restore 1"]);
+    assert_eq!(refused.code, 1, "{}", refused.out);
+    assert!(refused.asked.is_empty(), "asked: {:?}", refused.asked);
+    assert!(
+        refused.err.contains("the phone changed since that write"),
+        "{}",
+        refused.err
+    );
+    assert!(!refused.out.contains("to go back"), "{}", refused.out);
+    assert_eq!(tidy(root, &["demo", "read"], &[]).out, phone, "sent");
 }

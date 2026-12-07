@@ -64,6 +64,9 @@ pub(crate) fn demo_config() -> ApplyConfig {
     }
 }
 
+/// The error of a write the person did not confirm. Exit code 1: the answer is no.
+pub(crate) const CANCELLED: &str = "Cancelled. Nothing was written.";
+
 /// The message every write command gives for a real phone.
 pub(crate) const REAL_PHONE_WRITE: &str = "tidy cannot write to a real phone yet: this version \
 only reads it. Nothing was sent. Use `tidy plan <file>` to preview a layout file on your phone, \

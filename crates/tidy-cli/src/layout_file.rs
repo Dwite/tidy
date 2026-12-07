@@ -38,9 +38,9 @@ pub enum Unlisted {
     KeepEnd,
 }
 
-/// One entry of a dock or a page.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+/// One entry of a dock or a page: a string, `{ widget }`, or `{ folder, pages }`. A table with
+/// any other key, or with the keys of both forms, is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
     /// An item by its id, as `tidy read` prints it: a bundle id for an app.
     Id(String),
@@ -51,6 +51,57 @@ pub enum Entry {
         folder: String,
         pages: Vec<Vec<String>>,
     },
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(EntryVisitor)
+    }
+}
+
+struct EntryVisitor;
+
+impl<'de> serde::de::Visitor<'de> for EntryVisitor {
+    type Value = Entry;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "an item id, `{ widget = \"<id>\" }` or `{ folder = \"<name>\", pages = [[...]] }`",
+        )
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Entry, E> {
+        Ok(Entry::Id(v.to_owned()))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Entry, A::Error> {
+        use serde::de::Error;
+        const KEYS: &[&str] = &["widget", "folder", "pages"];
+        let (mut widget, mut folder, mut pages) = (None, None, None);
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "widget" if widget.is_some() => return Err(A::Error::duplicate_field("widget")),
+                "folder" if folder.is_some() => return Err(A::Error::duplicate_field("folder")),
+                "pages" if pages.is_some() => return Err(A::Error::duplicate_field("pages")),
+                "widget" => widget = Some(map.next_value::<String>()?),
+                "folder" => folder = Some(map.next_value::<String>()?),
+                "pages" => pages = Some(map.next_value::<Vec<Vec<String>>>()?),
+                other => return Err(A::Error::unknown_field(other, KEYS)),
+            }
+        }
+        match (widget, folder, pages) {
+            (Some(widget), None, None) => Ok(Entry::Widget { widget }),
+            (None, Some(folder), Some(pages)) => Ok(Entry::Folder { folder, pages }),
+            (None, Some(_), None) => Err(A::Error::missing_field("pages")),
+            (None, None, Some(_)) => Err(A::Error::missing_field("folder")),
+            (None, None, None) => Err(A::Error::custom(
+                "an empty entry: give `widget`, or `folder` and `pages`",
+            )),
+            (Some(_), _, _) => Err(A::Error::custom(
+                "an entry is a widget or a folder, not both: `widget` goes alone",
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

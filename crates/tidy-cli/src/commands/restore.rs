@@ -14,9 +14,12 @@ use tidy_core::{
 };
 use tidy_engine::{ApplyId, Host, Recovered, RestoreOffer, RestoreRequest, restore};
 
-use super::{Ctx, REAL_PHONE_WRITE, Res, Target, apply_id, confirm, demo_config, load, page_ids};
+use super::apply::say_recovered;
+use super::{
+    CANCELLED, Ctx, REAL_PHONE_WRITE, Res, Target, apply_id, confirm, demo_config, load, page_ids,
+};
 use crate::env::{CliError, Disk};
-use crate::format::{clean, clean_message, outcome};
+use crate::format::{self, clean, clean_message};
 use crate::phone::SimPhone;
 
 pub(super) async fn run(ctx: &mut Ctx<'_>, which: Option<&str>) -> Res<()> {
@@ -41,8 +44,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>, which: Option<&str>) -> Res<()> {
 
     let n = show_changes(ctx, &phone, &disk, &udid, &source, &offer).await?;
     if !confirm(ctx, "restore", n, "restore the backup to the phone")? {
-        writeln!(ctx.out, "Cancelled. Nothing was written.")?;
-        return Ok(());
+        return Err(CliError::failed(CANCELLED));
     }
 
     let id = apply_id();
@@ -69,7 +71,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>, which: Option<&str>) -> Res<()> {
     )
     .await
     .map_err(|_| CliError::failed("the Restore stopped early"))?;
-    let (text, ok) = outcome(&report.outcome);
+    let (text, ok) = format::report(&report);
     writeln!(ctx.out, "{text}")?;
     if ok {
         Ok(())
@@ -82,14 +84,7 @@ pub(super) async fn run(ctx: &mut Ctx<'_>, which: Option<&str>) -> Res<()> {
 fn open_offers(ctx: &mut Ctx<'_>, found: Vec<Recovered>) -> Res<Vec<(ApplyId, RestoreOffer)>> {
     let mut offers = Vec::new();
     for r in found {
-        if r.closed && r.offer.is_none() {
-            let (text, _) = outcome(&r.outcome);
-            writeln!(
-                ctx.out,
-                "Recovered write {}: {text}",
-                clean(&r.apply.to_string())
-            )?;
-        }
+        say_recovered(ctx, &r)?;
         if let Some(o) = r.offer {
             offers.push((r.apply, o));
         }
@@ -132,7 +127,9 @@ fn choose(
 }
 
 /// Print what the Restore would change: the phone as it is now, against the backup. Gives the
-/// number of changes.
+/// number of changes. Refuses, before any prompt, a phone that is not in the state the offer
+/// showed (`offer.seen()`): the lines would not be the ones the offer stands for, and the engine
+/// refuses that Restore anyway.
 ///
 /// The backup is read as the same phone's state, so pages and folders keep their keys (G5).
 /// Placement lines show only when the canonical forms differ, as in the app: the keys of folders
@@ -146,7 +143,18 @@ async fn show_changes(
     offer: &RestoreOffer,
 ) -> Res<usize> {
     let mut now = load(phone).await?;
-    let seen = now.session.observed();
+    writeln!(
+        ctx.out,
+        "Restore offer from write {source}: backup {}",
+        offer.backup()
+    )?;
+    if now.session.observed() != offer.seen() {
+        return Err(CliError::failed(
+            "the phone changed since that write, so tidy refuses the Restore: it would undo \
+             changes nobody saw. Nothing was sent. Run `tidy read` and look; a `tidy apply` that \
+             ends verified closes the offer.",
+        ));
+    }
     let phone_now = now.session.layout().clone();
     let saved = Backups::load(&disk.backups, udid, offer.backup())
         .map_err(|e| CliError::failed(format!("tidy cannot load the backup: {e}")))?;
@@ -160,18 +168,6 @@ async fn show_changes(
         diff(&phone_now, backup)
     };
     let n = changes.iter().count();
-    writeln!(
-        ctx.out,
-        "Restore offer from write {source}: backup {}",
-        offer.backup()
-    )?;
-    if seen != offer.seen() {
-        writeln!(
-            ctx.out,
-            "Warning: the phone changed since that write. tidy will refuse the Restore: \
-             run `tidy read` and look."
-        )?;
-    }
     if changes.is_empty() {
         writeln!(ctx.out, "The phone already shows the backup's layout.")?;
     } else {
