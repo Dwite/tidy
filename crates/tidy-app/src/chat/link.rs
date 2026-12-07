@@ -15,7 +15,7 @@ use tidy_chat::{
     Auth, AuthConfig, AuthError, CancellationToken, Chat, ChatConfig, ChatEvent, MemTokenStore,
     SignedIn, TokenStore,
 };
-use tidy_engine::tools::ApprovalQueue;
+use tidy_engine::tools::{AnnotationSource, ApprovalQueue};
 use tidy_engine::{JournalReader, ModelTools};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
@@ -132,8 +132,8 @@ pub struct ChatLink {
 }
 
 impl ChatLink {
-    /// Start the thread: a chat over `phone`, reading the journals of `journals` and filing its
-    /// requests in `queue`.
+    /// Start the thread: a chat over `phone`, reading the journals of `journals` and the marks of
+    /// `marks`, and filing its requests in `queue`.
     ///
     /// # Panics
     /// When the OS refuses to start a thread.
@@ -141,6 +141,7 @@ impl ChatLink {
     pub fn spawn(
         phone: Arc<DemoPhone>,
         journals: Arc<dyn JournalReader>,
+        marks: Arc<dyn AnnotationSource>,
         queue: ApprovalQueue,
         setup: ChatSetup,
     ) -> Self {
@@ -153,7 +154,7 @@ impl ChatLink {
         };
         std::thread::Builder::new()
             .name("tidy-chat".to_owned())
-            .spawn(move || run(phone, journals, queue, setup, command_rx, &notify))
+            .spawn(move || run(phone, journals, marks, queue, setup, command_rx, &notify))
             .expect("the chat thread starts");
         Self {
             commands,
@@ -215,6 +216,7 @@ impl ChatLink {
 fn run(
     phone: Arc<DemoPhone>,
     journals: Arc<dyn JournalReader>,
+    marks: Arc<dyn AnnotationSource>,
     queue: ApprovalQueue,
     setup: ChatSetup,
     mut commands: UnboundedReceiver<Command>,
@@ -232,11 +234,9 @@ fn run(
             notify.send(LinkEvent::Unavailable);
             return;
         };
-        let chat = Chat::new(
-            ModelTools::new(phone, journals, queue),
-            auth.clone(),
-            setup.chat,
-        );
+        let tools = ModelTools::new(phone, journals, queue);
+        tools.set_annotations(marks);
+        let chat = Chat::new(tools, auth.clone(), setup.chat);
         // A failed check reads as signed out: the person can sign in again.
         notify.send(LinkEvent::Status(
             auth.status().await.unwrap_or(SignedIn::No),

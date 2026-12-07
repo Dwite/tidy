@@ -99,5 +99,6 @@ pub fn toolbar(t: &Theme, tidy: &Tidy) -> El {
         .justify_between()
         .window_drag()
         .child(title)
+        .child(super::marks::tools(t, tidy))
         .child(right)
 }

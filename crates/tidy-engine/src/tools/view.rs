@@ -334,25 +334,160 @@ pub struct BackupList {
     pub backups: Vec<BackupView>,
 }
 
-/// The user's and the assistant's marks on the layout, resolved to items (O§10).
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// The user's and the assistant's marks on the layout, resolved to items (O§10). The same JSON
+/// `tidy_core::annot::AnnotationContext` writes, as typed data: [`AnnotationContext::from_core`]
+/// reads it, so the tool gives a model what the editor's model made, to the last field.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AnnotationContext {
+    /// The version of the context form: `tidy.annotations/2`.
+    #[serde(default)]
+    pub schema: String,
     pub marks: Vec<MarkView>,
+    /// Marks whose target is gone. They are not live: do not act on them.
+    #[serde(default)]
+    pub orphans: Vec<OrphanView>,
+    /// How many marks the byte budget left out.
+    #[serde(default)]
+    pub omitted: u32,
     pub notice: String,
+    /// The content digest of the phone read the marks are worked out on: `read_layout`'s `base`
+    /// when both show the same read. Item ids and `on` name places in that read.
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+impl AnnotationContext {
+    /// The context of the editor's marks, as the core made it. `None` when the JSON does not
+    /// read back as this view: a version of the core that this one does not know.
+    pub fn from_core(core: &tidy_core::annot::AnnotationContext) -> Option<Self> {
+        serde_json::from_str(&core.to_json()).ok()
+    }
+
+    /// The marks of `notes` worked out on `layout`, the phone read whose content digest is
+    /// `base`, in at most [`DEFAULT_CONTEXT_BYTES`](tidy_core::annot::DEFAULT_CONTEXT_BYTES) of
+    /// JSON as this view writes it.
+    ///
+    /// The view writes every field, `null` where the core leaves one out, so it is longer than
+    /// the core's JSON. The budget holds for the JSON a model gets: when the view is over it, the
+    /// core makes the context again with less room, and counts what it leaves out in `omitted`.
+    pub fn of(
+        notes: &tidy_core::annot::Annotations,
+        layout: &tidy_core::Layout,
+        base: Option<&str>,
+    ) -> Self {
+        Self::of_shown(notes, layout, layout, base)
+    }
+
+    /// As [`AnnotationContext::of`], for marks drawn on `shown` (an editor's draft): the items a
+    /// region or a stroke covers are those it covers there. See
+    /// [`Annotations::context_shown`](tidy_core::annot::Annotations::context_shown).
+    pub fn of_shown(
+        notes: &tidy_core::annot::Annotations,
+        layout: &tidy_core::Layout,
+        shown: &tidy_core::Layout,
+        base: Option<&str>,
+    ) -> Self {
+        use tidy_core::annot::{
+            ContextLimits, ContextScope, DEFAULT_CONTEXT_BYTES, MIN_CONTEXT_BYTES,
+        };
+        let mut budget = DEFAULT_CONTEXT_BYTES;
+        loop {
+            let limits = ContextLimits {
+                max_bytes: budget,
+                scope: ContextScope::All,
+            };
+            let mut view = Self::from_core(&notes.context_shown(layout, shown, &limits))
+                .unwrap_or_else(|| Self {
+                    schema: tidy_core::annot::SCHEMA.to_owned(),
+                    notice: NOTICE.to_owned(),
+                    ..Self::default()
+                });
+            view.base = base.map(str::to_owned);
+            let len = serde_json::to_string(&view).map_or(usize::MAX, |j| j.len());
+            if len <= DEFAULT_CONTEXT_BYTES || budget <= MIN_CONTEXT_BYTES {
+                return view;
+            }
+            budget = budget
+                .saturating_sub(len - DEFAULT_CONTEXT_BYTES)
+                .max(MIN_CONTEXT_BYTES);
+        }
+    }
 }
 
 /// One mark with its meaning: `{"mark":"m3","kind":"stroke","on":"page 2","covers":[...],"note":"..."}`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MarkView {
     pub mark: String,
-    /// `item`, `region`, `stroke` or `arrow`.
+    /// `item`, `surface`, `region`, `stroke`, `arrow` or `text`.
     pub kind: String,
     /// `dock`, `page <n>` or `folder:<n>`.
-    #[serde(default)]
     pub on: Option<String>,
-    /// Ids of the items the mark covers.
-    pub covers: Vec<String>,
-    /// The user's note. Untrusted data.
+    /// Ids of the items the mark covers: those inside a region or a stroke's loop, or those a line
+    /// crosses.
     #[serde(default)]
+    pub covers: Vec<String>,
+    /// The note. Untrusted data.
     pub note: Option<String>,
+    /// `user` for a mark the person made, `assistant` for one of the assistant's own.
+    pub layer: Option<String>,
+    /// The proposal an assistant mark explains, when it explains one.
+    pub proposal: Option<String>,
+    /// What the person means: `note`, `keep`, `move` or `remove`.
+    pub tone: Option<String>,
+    /// The item an `item` mark names.
+    pub target: Option<String>,
+    /// A region, or the bounds of a stroke, in grid units.
+    pub rect: Option<RectView>,
+    /// Whether a stroke is a closed loop.
+    pub closed: Option<bool>,
+    /// `false` when the page is locked and the cover is not known.
+    pub covers_known: Option<bool>,
+    pub from: Option<EndView>,
+    pub to: Option<EndView>,
+    /// Where a `text` mark sits.
+    pub at: Option<PointView>,
+    /// A `text` mark's words. Untrusted data.
+    pub text: Option<String>,
+    /// `true` when `note` or `text` was cut short.
+    pub cut: Option<bool>,
+}
+
+/// A rectangle in grid units: `x` and `y` are the top-left corner, in columns and rows, rounded to
+/// 1/100.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RectView {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// A point in grid units.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PointView {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// One end of an arrow: an item, or a cell, or a point on a surface.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EndView {
+    pub item: Option<String>,
+    pub on: Option<String>,
+    pub cell: Option<u8>,
+    pub row: Option<u8>,
+    pub col: Option<u8>,
+    pub at: Option<PointView>,
+}
+
+/// A mark whose target is gone.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OrphanView {
+    pub mark: String,
+    pub layer: String,
+    #[serde(default)]
+    pub proposal: Option<String>,
+    pub kind: String,
+    /// What is gone: `item`, `page`, `folder`, `outside` or `ambiguous`.
+    pub gone: String,
 }

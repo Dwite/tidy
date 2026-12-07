@@ -204,6 +204,7 @@ const COVERED: &[&str] = &[
     "Stroke",
     "StrokeError",
     "Surface",
+    "Taken",
     "Tile",
     "Udid",
     "Validated",
@@ -1098,6 +1099,9 @@ fn annotation_path(shown: &mut Shown, w: &World) {
     )
     .expect("adds");
     shown.add("Annotations", &a);
+    let first = a.iter().next().map(|(_, m)| m.id()).expect("a mark");
+    let mut taken = a.clone();
+    shown.add("Taken", &taken.take(first).expect("taken"));
     for l in a.layers() {
         shown.add("Layer", l);
         shown.add("Author", &l.author());

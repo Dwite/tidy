@@ -16,7 +16,7 @@ mod panel;
 
 use std::sync::Arc;
 
-use tidy_engine::tools::{ApprovalQueue, RequestId, RequestView};
+use tidy_engine::tools::{AnnotationSource, ApprovalQueue, RequestId, RequestView};
 use tidy_engine::{JournalReader, MemStore};
 
 pub use link::{ChatLink, ChatSetup, DEFAULT_MODEL, LinkEvent};
@@ -34,14 +34,20 @@ pub struct Assistant {
 }
 
 impl Assistant {
-    /// A chat over `phone`, its requests in a new queue, its journals those of `store`.
+    /// A chat over `phone`, its requests in a new queue, its journals those of `store`, the
+    /// person's marks those `marks` publishes ([`crate::marks::Marks::source`]).
     #[must_use]
-    pub fn start(phone: Arc<DemoPhone>, store: &MemStore, setup: ChatSetup) -> Self {
+    pub fn start(
+        phone: Arc<DemoPhone>,
+        store: &MemStore,
+        marks: Arc<dyn AnnotationSource>,
+        setup: ChatSetup,
+    ) -> Self {
         let queue = ApprovalQueue::default();
         let journals: Arc<dyn JournalReader> = Arc::new(store.clone());
         Self {
             panel: ChatPanel::new(),
-            link: ChatLink::spawn(phone, journals, queue.clone(), setup),
+            link: ChatLink::spawn(phone, journals, marks, queue.clone(), setup),
             queue,
             open: false,
         }

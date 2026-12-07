@@ -44,7 +44,7 @@ pub const DOCK_W: f32 = SCREEN_W - 2.0 * DOCK_X;
 pub const DOCK_H: f32 = p(92.0);
 pub const DOCK_Y: f32 = SCREEN_H - p(13.0) - DOCK_H;
 pub const DOCK_RADIUS: f32 = p(36.0);
-const DOCK_PAD: f32 = p(14.0);
+pub const DOCK_PAD: f32 = p(14.0);
 
 /// How far a drag may stray from the dock bar and still aim at it.
 #[must_use]
@@ -62,10 +62,11 @@ pub const DOT_GAP: f32 = 7.0;
 /// The hit area of a dot: as wide as its step, so neighbours never overlap, and taller than it.
 pub const DOT_HIT: [f32; 2] = [DOT + DOT_GAP, 22.0];
 
-/// An open folder: a rounded panel over the page, three icons across.
-pub const PANEL_W: f32 = 3.0 * PITCH_X + p(30.0);
+/// An open folder: a rounded panel over the page, as many icons across as a folder page has
+/// columns ([`folder_cols`]).
+const PANEL_SIDE: f32 = p(30.0);
 pub const PANEL_RADIUS: f32 = p(40.0);
-const PANEL_TOP: f32 = p(52.0);
+pub const PANEL_TOP: f32 = p(52.0);
 const PANEL_PAD: f32 = p(15.0);
 pub const PANEL_ROW: f32 = TILE_H + p(14.0);
 
@@ -170,7 +171,7 @@ pub const fn dock_rect() -> Rect {
     Rect::new(DOCK_X, DOCK_Y, DOCK_W, DOCK_H)
 }
 
-fn dock_pitch(slots: u8) -> f32 {
+pub fn dock_pitch(slots: u8) -> f32 {
     (DOCK_W - 2.0 * DOCK_PAD) / f32::from(slots.max(1))
 }
 
@@ -228,27 +229,40 @@ pub fn dot_at(point: [f32; 2], count: usize) -> Option<usize> {
     })
 }
 
-/// The open folder's panel, centred on the screen, with room for `icons` icons.
+/// The columns of a folder page on `grid`: the one count the panel draws, aims a drop and
+/// hit-tests a mark by. It is the core's ([`folder_dims`](tidy_core::annot::folder_dims)), so
+/// the panel and the model agree on which cell an icon is in; 3 when the grid's folder page has
+/// no shape the core knows.
 #[must_use]
-pub fn panel_rect(icons: usize) -> Rect {
-    let rows = icons.div_ceil(3).max(1);
-    #[expect(clippy::cast_precision_loss, reason = "at most 9 icons, 3 rows")]
-    let h = PANEL_TOP + rows as f32 * PANEL_ROW + PANEL_PAD;
-    Rect::new(
-        (SCREEN_W - PANEL_W) / 2.0,
-        (SCREEN_H - h) / 2.0 - p(40.0),
-        PANEL_W,
-        h,
-    )
+pub fn folder_cols(grid: &tidy_core::Grid) -> u8 {
+    tidy_core::annot::folder_dims(grid).map_or(3, |(cols, _)| cols.max(1))
 }
 
-/// The tile box of icon `index` in an open folder's `panel`.
+/// The width of a folder panel `cols` icons across.
 #[must_use]
-pub fn panel_tile_rect(panel: Rect, index: usize) -> Rect {
-    #[expect(clippy::cast_precision_loss, reason = "at most 9 icons")]
-    let (col, row) = ((index % 3) as f32, (index / 3) as f32);
+pub fn panel_w(cols: u8) -> f32 {
+    f32::from(cols.max(1)) * PITCH_X + PANEL_SIDE
+}
+
+/// The open folder's panel, centred on the screen, `cols` icons across, with room for `icons`
+/// icons.
+#[must_use]
+pub fn panel_rect(icons: usize, cols: u8) -> Rect {
+    let rows = icons.div_ceil(usize::from(cols.max(1))).max(1);
+    #[expect(clippy::cast_precision_loss, reason = "at most 32 cells")]
+    let h = PANEL_TOP + rows as f32 * PANEL_ROW + PANEL_PAD;
+    let w = panel_w(cols);
+    Rect::new((SCREEN_W - w) / 2.0, (SCREEN_H - h) / 2.0 - p(40.0), w, h)
+}
+
+/// The tile box of icon `index` in an open folder's `panel`, `cols` icons across.
+#[must_use]
+pub fn panel_tile_rect(panel: Rect, index: usize, cols: u8) -> Rect {
+    let cols = usize::from(cols.max(1));
+    #[expect(clippy::cast_precision_loss, reason = "at most 32 cells")]
+    let (col, row) = ((index % cols) as f32, (index / cols) as f32);
     Rect::new(
-        panel.x + (PANEL_W - 3.0 * PITCH_X) / 2.0 + col * PITCH_X,
+        panel.x + PANEL_SIDE / 2.0 + col * PITCH_X,
         panel.y + PANEL_TOP + row * PANEL_ROW,
         TILE_W,
         TILE_H,
@@ -257,19 +271,20 @@ pub fn panel_tile_rect(panel: Rect, index: usize) -> Rect {
 
 /// The icon slot of an open folder under a point: the insertion index among `icons`.
 #[must_use]
-pub fn panel_slot_at(panel: Rect, point: [f32; 2], icons: usize) -> usize {
-    let local_x = point[0] - panel.x - (PANEL_W - 3.0 * PITCH_X) / 2.0;
+pub fn panel_slot_at(panel: Rect, point: [f32; 2], icons: usize, cols: u8) -> usize {
+    let local_x = point[0] - panel.x - PANEL_SIDE / 2.0;
     let local_y = point[1] - panel.y - PANEL_TOP;
+    let last = f32::from(cols.max(1) - 1);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "clamped to the grid first"
     )]
     let (col, row) = (
-        (local_x / PITCH_X).floor().clamp(0.0, 2.0) as usize,
+        (local_x / PITCH_X).floor().clamp(0.0, last) as usize,
         (local_y / PANEL_ROW).floor().max(0.0) as usize,
     );
-    (row * 3 + col).min(icons)
+    (row * usize::from(cols.max(1)) + col).min(icons)
 }
 
 #[cfg(test)]
@@ -320,12 +335,13 @@ mod tests {
 
     #[test]
     fn folder_panel_slots_map_back_to_their_tiles() {
-        let panel = panel_rect(5);
-        for i in 0..5 {
-            assert_eq!(
-                panel_slot_at(panel, panel_tile_rect(panel, i).center(), 5),
-                i
-            );
+        for cols in [2, 3, 4] {
+            let panel = panel_rect(5, cols);
+            for i in 0..5 {
+                let tile = panel_tile_rect(panel, i, cols);
+                assert!(panel.contains(tile.center()), "{cols} across, icon {i}");
+                assert_eq!(panel_slot_at(panel, tile.center(), 5, cols), i);
+            }
         }
     }
 }

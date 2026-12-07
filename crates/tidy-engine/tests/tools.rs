@@ -612,21 +612,24 @@ async fn the_request_carries_the_proposal() {
 /// The app plugs its annotation model in after the tools exist; the model's clone sees it.
 #[tokio::test(start_paused = true)]
 async fn annotations_come_from_the_source_set_last() {
-    use tidy_engine::tools::{AnnotationContext, MarkView};
+    use tidy_engine::tools::AnnotationContext;
 
+    /// One stroke, in the form the core writes (`tidy_core::annot::AnnotationContext`).
     struct OneMark;
     impl tidy_engine::AnnotationSource for OneMark {
         fn context(&self) -> AnnotationContext {
-            AnnotationContext {
-                marks: vec![MarkView {
-                    mark: "m1".to_owned(),
-                    kind: "stroke".to_owned(),
-                    on: Some("page 2".to_owned()),
-                    covers: vec![CALC.to_owned()],
-                    note: Some("group these".to_owned()),
+            serde_json::from_value(json!({
+                "schema": tidy_core::annot::SCHEMA,
+                "notice": tidy_engine::tools::NOTICE,
+                "marks": [{
+                    "mark": "m1", "layer": "user", "kind": "stroke", "on": "page 2",
+                    "rect": {"x": 0.5, "y": 1.0, "w": 2.0, "h": 1.5}, "closed": true,
+                    "covers": [CALC], "note": "group these"
                 }],
-                notice: tidy_engine::tools::NOTICE.to_owned(),
-            }
+                "orphans": [{"mark": "m2", "layer": "user", "kind": "item", "gone": "item"}],
+                "omitted": 0
+            }))
+            .expect("the core's form")
         }
     }
 
@@ -636,8 +639,81 @@ async fn annotations_come_from_the_source_set_last() {
     assert_eq!(none["marks"], json!([]));
     h.model().set_annotations(Arc::new(OneMark));
     let one = model.call("annotations", Value::Null).await.expect("reads");
+    let mark = &one["marks"][0];
+    assert_eq!(mark["mark"], "m1");
+    assert_eq!(mark["kind"], "stroke");
+    assert_eq!(mark["on"], "page 2");
+    assert_eq!(mark["layer"], "user");
+    assert_eq!(mark["covers"], json!([CALC]));
+    assert_eq!(mark["note"], "group these");
+    assert_eq!(mark["closed"], true);
     assert_eq!(
-        one["marks"],
-        json!([{"mark": "m1", "kind": "stroke", "on": "page 2", "covers": [CALC], "note": "group these"}])
+        mark["rect"],
+        json!({"x": 0.5, "y": 1.0, "w": 2.0, "h": 1.5})
     );
+    assert_eq!(mark["tone"], Value::Null, "a field with no value is null");
+    assert_eq!(one["orphans"][0]["gone"], "item");
+    assert_eq!(one["schema"], tidy_core::annot::SCHEMA);
+}
+
+/// Review r2 P2-3: the view writes `null` for every field the core leaves out, so a context the
+/// core fitted to its budget came out at 92,297 bytes. The budget holds for the view's JSON.
+#[test]
+fn a_full_context_keeps_to_the_budget_as_the_tool_writes_it() {
+    use tidy_core::annot::{
+        AnnotationKind, Annotations, DEFAULT_CONTEXT_BYTES, GridRect, MAX_MARKS_PER_LAYER,
+        MAX_NOTE_BYTES, Note,
+    };
+    use tidy_engine::tools::AnnotationContext;
+
+    let layout = tidy_core::Layout::new(
+        Arc::new(tidy_core::Grid::default()),
+        Arc::new(Vec::new()),
+        Vec::new(),
+    )
+    .expect("an empty layout");
+    let mut notes = Annotations::new();
+    let region = |i: usize| AnnotationKind::Region {
+        on: tidy_core::Surface::Dock,
+        rect: GridRect::new(0.0, 0.0, 1.0, 1.0).expect("a rect"),
+        note: Some(Note::new(&"n".repeat(MAX_NOTE_BYTES - i % 7)).expect("a note")),
+        tone: tidy_core::Tone::Keep,
+    };
+    for i in 0..MAX_MARKS_PER_LAYER {
+        notes.add_user(region(i)).expect("room");
+        notes.add_assistant(region(i), None).expect("room");
+    }
+    let naive = AnnotationContext::from_core(
+        &notes.context(&layout, &tidy_core::annot::ContextLimits::default()),
+    )
+    .expect("the core's form");
+    let naive = serde_json::to_string(&naive).expect("JSON").len();
+    assert!(
+        naive > DEFAULT_CONTEXT_BYTES,
+        "the case under test: the core's budget alone does not hold ({naive} bytes)"
+    );
+    let base = Some("ab".repeat(32));
+    let view = AnnotationContext::of(&notes, &layout, base.as_deref());
+    let json = serde_json::to_string(&view).expect("JSON");
+    assert!(
+        json.len() <= DEFAULT_CONTEXT_BYTES,
+        "{} bytes over a budget of {DEFAULT_CONTEXT_BYTES}",
+        json.len()
+    );
+    assert!(view.omitted > 0, "the budget left marks out and says so");
+    assert!(
+        json.len() > DEFAULT_CONTEXT_BYTES * 3 / 4,
+        "the budget is used, not thrown away: {} bytes",
+        json.len()
+    );
+    assert_eq!(
+        view.marks.len() + usize::try_from(view.omitted).expect("small"),
+        2 * MAX_MARKS_PER_LAYER,
+        "every mark is sent or counted"
+    );
+    assert_eq!(view.base, base);
+
+    let few = AnnotationContext::of(&Annotations::new(), &layout, None);
+    assert_eq!(few.omitted, 0);
+    assert_eq!(few.schema, tidy_core::annot::SCHEMA);
 }

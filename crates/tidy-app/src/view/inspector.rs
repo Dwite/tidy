@@ -146,6 +146,7 @@ pub fn inspector(t: &Theme, tidy: &Tidy) -> El {
         .child(header)
         .child(rule(t, false))
         .child(body)
+        .children(super::marks::list(t, tidy))
         .child(rule(t, false))
         .child(footer)
 }

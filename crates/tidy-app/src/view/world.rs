@@ -328,7 +328,8 @@ pub fn world(tidy: &Tidy) -> World {
         let count = tidy
             .folder(folder.key())
             .map_or(folder.icons().count(), |f| f.icons().count());
-        let rect = geo::panel_rect(count);
+        let cols = geo::folder_cols(tidy.draft().grid());
+        let rect = geo::panel_rect(count, cols);
         let faded = carry.is_some_and(|c| !rect.contains(c.pointer));
         w.panel = Some(Panel {
             key: folder.key(),
@@ -343,7 +344,7 @@ pub fn world(tidy: &Tidy) -> World {
             .flat_map(|p| p.icons())
             .enumerate()
         {
-            let tile = geo::panel_tile_rect(rect, i);
+            let tile = geo::panel_tile_rect(rect, i, cols);
             if held_id.as_ref() == Some(icon.id()) {
                 w.ghost = Some(geo::icon_rect(tile));
                 continue;

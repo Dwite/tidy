@@ -25,6 +25,7 @@ use crate::engine::{
 };
 use crate::geo::{self, Rect};
 use crate::labels::{each_item, icon_label, item_key};
+use crate::marks::{Canvas, Marks};
 use crate::sheet::{
     Finish, Job, Latest, Review, Sheet, Verdict, Work, finish_checked, finish_for, finish_from,
     finish_moved_offer, folded_note, needs_check, problem, unchecked, warning_text,
@@ -167,6 +168,8 @@ pub struct Tidy {
     aims: u64,
     /// The window is the key window: the sidebar draws its selection in the accent.
     window_active: bool,
+    /// The marks the person and the assistant draw on the canvas: notes beside the layout (O§10).
+    marks: Marks,
 }
 
 impl Default for Tidy {
@@ -241,6 +244,7 @@ impl Tidy {
             clock: 0.0,
             aims: 0,
             window_active: true,
+            marks: Marks::default(),
         };
         match loaded {
             Ok(loaded) => {
@@ -479,6 +483,32 @@ impl Tidy {
         self.art.peek(id)
     }
 
+    /// The marks on the canvas.
+    #[must_use]
+    pub fn marks(&self) -> &Marks {
+        &self.marks
+    }
+
+    /// Run `f` on the marks with the screen's scene. The scene borrows the layouts, so the marks
+    /// cannot reach the session: a mark is never an edit.
+    pub(crate) fn with_marks<R>(&mut self, f: impl FnOnce(&mut Marks, &Canvas<'_>) -> R) -> R {
+        let read = self.observed();
+        let canvas = canvas_of(&self.draft, &self.base, self.page, self.open_folder, read);
+        f(&mut self.marks, &canvas)
+    }
+
+    /// The scene the marks are made and drawn on.
+    #[must_use]
+    pub fn mark_canvas(&self) -> Canvas<'_> {
+        canvas_of(
+            &self.draft,
+            &self.base,
+            self.page,
+            self.open_folder,
+            self.observed(),
+        )
+    }
+
     /// Whether the page of `key` differs from the phone's: for the sidebar's dot.
     #[must_use]
     pub fn page_changed(&self, key: PageKey) -> bool {
@@ -508,21 +538,19 @@ impl Tidy {
     /// Take the session's layouts and rebuild what depends on them. Run after every edit.
     pub fn sync(&mut self) {
         let Some(session) = &self.session else { return };
-        self.draft = session.layout().clone();
+        let before = std::mem::replace(&mut self.draft, session.layout().clone());
         self.base = session.base().clone();
         self.lines = changes::lines(&self.base, &self.draft, &self.names);
         let art = &mut self.art;
         each_item(&self.draft, &self.names, |id, label| {
             art.get(&id, &item_key(&id), &label);
         });
-        let pages = self.draft.pages().len();
-        self.page = self.page.min(pages.saturating_sub(1));
-        if self
+        let page = self.page.min(self.draft.pages().len().saturating_sub(1));
+        let open = self
             .open_folder
-            .is_some_and(|k| find_folder(&self.draft, k).is_none())
-        {
-            self.open_folder = None;
-        }
+            .filter(|k| find_folder(&self.draft, *k).is_some());
+        self.set_screen(page, open);
+        self.with_marks(|m, scene| m.synced(&before, scene));
     }
 
     // ---- edits -----------------------------------------------------------------------------
@@ -562,8 +590,7 @@ impl Tidy {
         let last = self.page_count().saturating_sub(1);
         let page = page.min(last);
         if page != self.page {
-            self.page = page;
-            self.open_folder = None;
+            self.set_screen(page, None);
             if let Some(c) = self.carry.as_mut() {
                 c.aimed = None;
                 c.target = None;
@@ -586,12 +613,22 @@ impl Tidy {
 
     pub fn open_folder_at(&mut self, key: FolderKey) {
         if find_folder(&self.draft, key).is_some() {
-            self.open_folder = Some(key);
+            self.set_screen(self.page, Some(key));
         }
     }
 
     pub fn close_folder(&mut self) {
-        self.open_folder = None;
+        self.set_screen(self.page, None);
+    }
+
+    /// Show `page`, with the folder `open` open on it. The one place the screen changes: a mark
+    /// gesture in flight ends with any change, even one taken back before its release.
+    fn set_screen(&mut self, page: usize, open: Option<FolderKey>) {
+        if (page, open) != (self.page, self.open_folder) {
+            self.page = page;
+            self.open_folder = open;
+            self.marks.screen_changed();
+        }
     }
 
     // ---- drag ------------------------------------------------------------------------------
@@ -729,11 +766,8 @@ impl Tidy {
                 .flat_map(|p| p.tiles())
                 .find(|t| &t.id() == item)
             {
-                self.open_folder = if self.open_folder == Some(f.key()) {
-                    None
-                } else {
-                    Some(f.key())
-                };
+                let open = (self.open_folder != Some(f.key())).then(|| f.key());
+                self.set_screen(self.page, open);
             }
             return;
         }
@@ -748,7 +782,7 @@ impl Tidy {
         }
     }
 
-    fn say(&mut self, text: &'static str, now: f64) {
+    pub(crate) fn say(&mut self, text: &'static str, now: f64) {
         self.notice = Some(Notice {
             text,
             due: now + NOTICE_SECONDS,
@@ -1325,6 +1359,29 @@ fn empty_layout() -> Layout {
         Vec::new(),
     )
     .expect("an empty layout is valid")
+}
+
+/// The marks' scene: the draft on screen with its page and open folder, and the phone's read.
+fn canvas_of<'a>(
+    draft: &'a Layout,
+    phone: &'a Layout,
+    page: usize,
+    open_folder: Option<FolderKey>,
+    read: Option<PhoneRead>,
+) -> Canvas<'a> {
+    let open = open_folder.and_then(|k| find_folder(draft, k)).map(|f| {
+        (
+            f.key(),
+            geo::panel_rect(f.icons().count(), geo::folder_cols(draft.grid())),
+        )
+    });
+    Canvas {
+        layout: draft,
+        page,
+        open,
+        phone,
+        read,
+    }
 }
 
 fn find_folder(layout: &Layout, key: FolderKey) -> Option<&Folder> {
