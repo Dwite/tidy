@@ -8,6 +8,8 @@
 //! tool" for a name tidy does not have), a refusal shows the fixed words of [`ToolError`]'s
 //! `Display`, and a change request shows the lines tidy wrote from its plan.
 
+use std::collections::VecDeque;
+
 use rune::TextEdit;
 use tidy_chat::{AuthError, ChatError, ChatEvent, SignedIn, ToolResult};
 use tidy_engine::tools::RequestId;
@@ -99,6 +101,9 @@ impl Notice {
         match e {
             ChatError::SignInRequired | ChatError::Unauthorized => "Sign in with ChatGPT to go on.",
             ChatError::QuotaExhausted => "The ChatGPT usage limit is used up. Try again later.",
+            ChatError::ModelNotFound => {
+                "ChatGPT has no model by the name tidy asked for. Set TIDY_MODEL to a model your plan includes, then open tidy again."
+            }
             ChatError::Overloaded(_) => "ChatGPT is busy right now. Try again in a moment.",
             ChatError::Network | ChatError::Timeout => "tidy could not reach ChatGPT.",
             ChatError::Cancelled => "Stopped.",
@@ -146,8 +151,9 @@ pub struct ChatPanel {
     streaming: bool,
     /// Requests the chat filed, oldest first.
     requests: Vec<RequestId>,
-    /// The newest request the sheet has not shown yet.
-    unshown: Option<RequestId>,
+    /// Requests the person has not opened on the sheet yet, oldest first. A request opens only
+    /// when the person clicks Review…: never by itself.
+    unshown: VecDeque<RequestId>,
 }
 
 impl Default for ChatPanel {
@@ -176,7 +182,7 @@ impl ChatPanel {
             sign_in_url: None,
             streaming: false,
             requests: Vec::new(),
-            unshown: None,
+            unshown: VecDeque::new(),
         }
     }
 
@@ -225,9 +231,14 @@ impl ChatPanel {
             && !self.input.text.trim().is_empty()
     }
 
-    /// The newest request nothing has shown yet, once.
-    pub fn take_unshown(&mut self) -> Option<RequestId> {
-        self.unshown.take()
+    /// The requests the person has not opened yet, oldest first.
+    pub fn unshown(&self) -> impl Iterator<Item = &RequestId> {
+        self.unshown.iter()
+    }
+
+    /// The sheet showed request `id`: it is no longer waiting to be opened.
+    pub fn opened(&mut self, id: &RequestId) {
+        self.unshown.retain(|u| u != id);
     }
 
     /// The sign-in began: the browser is wanted.
@@ -258,9 +269,12 @@ impl ChatPanel {
 
     /// Forget the conversation (the chat thread forgets its own).
     pub fn clear(&mut self) {
+        // The running turn stops with the conversation, and its last report is dropped
+        // ([`super::ChatLink::reset`]): nothing else would end `busy`.
+        self.busy = false;
         self.messages.clear();
         self.requests.clear();
-        self.unshown = None;
+        self.unshown.clear();
         self.streaming = false;
     }
 
@@ -337,8 +351,11 @@ impl ChatPanel {
                     row.request = Some(request.clone());
                     row.changes.clone_from(&view.proposal.changes);
                 }
-                self.requests.push(request.clone());
-                self.unshown = Some(request);
+                // The same ask twice gives the same request: it waits once.
+                if !self.requests.contains(&request) {
+                    self.requests.push(request.clone());
+                    self.unshown.push_back(request);
+                }
             }
             ChatEvent::Error(e) => {
                 self.busy = false;

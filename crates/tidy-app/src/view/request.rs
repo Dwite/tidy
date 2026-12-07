@@ -2,7 +2,8 @@
 //!
 //! The lines are tidy's own, written from the plan (`ProposalView::changes`), never by the model:
 //! a model that was fed a hostile app name cannot spoof this sheet. Only a click on Approve moves
-//! the request on.
+//! the request on: the sheet has no default button, so Return approves nothing, and the focus
+//! starts on Deny.
 
 use rune::{El, col, el, row, text};
 
@@ -77,7 +78,8 @@ pub(super) fn request(t: &Theme, tidy: &Tidy, r: &RequestReview) -> El {
                     Look::Plain,
                     true,
                     |app: &mut Tidy, _| app.deny_request(),
-                ),
+                )
+                .autofocus(),
                 button(
                     t,
                     "request-approve",
@@ -85,8 +87,7 @@ pub(super) fn request(t: &Theme, tidy: &Tidy, r: &RequestReview) -> El {
                     Look::Primary,
                     true,
                     |app: &mut Tidy, _| app.approve_request(),
-                )
-                .default_button(),
+                ),
             ],
         ))
 }

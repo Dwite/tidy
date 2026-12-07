@@ -6,6 +6,7 @@
 //! send. A write the model asks for becomes a request in the queue; the person approves it at the
 //! sheet, and the engine thread runs it ([`crate::engine`]).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -17,11 +18,13 @@ use tidy_chat::{
 use tidy_engine::tools::ApprovalQueue;
 use tidy_engine::{JournalReader, ModelTools};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
 
 use crate::demo::DemoPhone;
 
 /// The model name of a ChatGPT sign-in. Not checked against the live service (plan PR 16 ran no
-/// real call): `TIDY_MODEL` replaces it for a run.
+/// real call): `TIDY_MODEL` replaces it for a run. A name the service does not have ends the
+/// turn with [`tidy_chat::ChatError::ModelNotFound`], whose notice names `TIDY_MODEL`.
 pub const DEFAULT_MODEL: &str = "gpt-5-codex";
 
 /// Where the credential lives, and what the chat and the sign-in talk to.
@@ -77,21 +80,35 @@ pub enum LinkEvent {
 enum Command {
     SignIn,
     CancelSignIn,
+    /// Stop the running turn, wait for its end, forget the conversation and sign out.
     SignOut,
-    Send(String),
+    /// A turn with this text, in conversation `epoch`.
+    Send(String, u64),
     Stop,
+    /// Stop the running turn, wait for its end and forget the conversation.
     Reset,
+}
+
+/// A report, and the conversation it belongs to: `None` for the account, which outlives every
+/// conversation.
+struct Tagged {
+    epoch: Option<u64>,
+    event: LinkEvent,
 }
 
 #[derive(Clone)]
 struct Notifier {
-    events: Sender<LinkEvent>,
+    events: Sender<Tagged>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl Notifier {
     fn send(&self, event: LinkEvent) {
-        let _ = self.events.send(event);
+        self.tagged(None, event);
+    }
+
+    fn tagged(&self, epoch: Option<u64>, event: LinkEvent) {
+        let _ = self.events.send(Tagged { epoch, event });
         let waker = self
             .waker
             .lock()
@@ -106,8 +123,12 @@ impl Notifier {
 /// The UI's side of the chat thread.
 pub struct ChatLink {
     commands: UnboundedSender<Command>,
-    events: Receiver<LinkEvent>,
+    events: Receiver<Tagged>,
     waker: Arc<Mutex<Option<Waker>>>,
+    /// The conversation the panel shows. A reset or a sign-out starts the next one, and the
+    /// reports of a turn from an earlier one are dropped: a turn that ends after the panel was
+    /// cleared adds nothing to it.
+    epoch: AtomicU64,
 }
 
 impl ChatLink {
@@ -138,6 +159,7 @@ impl ChatLink {
             commands,
             events,
             waker,
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -155,13 +177,16 @@ impl ChatLink {
         let _ = self.commands.send(Command::CancelSignIn);
     }
 
+    /// Sign out and forget the conversation, after the running turn ends.
     pub fn sign_out(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.commands.send(Command::SignOut);
     }
 
     /// Start a turn with the person's text.
     pub fn send(&self, text: String) {
-        let _ = self.commands.send(Command::Send(text));
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        let _ = self.commands.send(Command::Send(text, epoch));
     }
 
     /// Stop the running turn.
@@ -169,14 +194,21 @@ impl ChatLink {
         let _ = self.commands.send(Command::Stop);
     }
 
-    /// Forget the conversation.
+    /// Forget the conversation: the running turn stops first, and nothing of it reports.
     pub fn reset(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.commands.send(Command::Reset);
     }
 
-    /// The next event, if one is ready.
+    /// The next event, if one is ready. A report of a turn from an earlier conversation is
+    /// skipped.
     pub fn try_event(&self) -> Option<LinkEvent> {
-        self.events.try_recv().ok()
+        loop {
+            let Tagged { epoch, event } = self.events.try_recv().ok()?;
+            if epoch.is_none_or(|e| e == self.epoch.load(Ordering::SeqCst)) {
+                return Some(event);
+            }
+        }
     }
 }
 
@@ -210,7 +242,7 @@ fn run(
             auth.status().await.unwrap_or(SignedIn::No),
         ));
         let mut sign_in: Option<CancellationToken> = None;
-        let mut turn: Option<CancellationToken> = None;
+        let mut turn: Option<(CancellationToken, JoinHandle<()>)> = None;
         while let Some(command) = commands.recv().await {
             match command {
                 Command::SignIn => {
@@ -227,37 +259,45 @@ fn run(
                     }
                 }
                 Command::SignOut => {
-                    if let Some(token) = turn.take() {
-                        token.cancel();
-                    }
+                    end(&mut turn).await;
                     let _ = auth.sign_out().await;
-                    // `reset` refuses while a turn runs; the cancelled turn ends first.
                     chat.reset();
                     notify.send(LinkEvent::Status(
                         auth.status().await.unwrap_or(SignedIn::No),
                     ));
                 }
-                Command::Send(text) => {
+                Command::Send(text, epoch) => {
                     let mut running = chat.send(text);
-                    turn = Some(running.cancel_token());
+                    let token = running.cancel_token();
                     let notify = notify.clone();
-                    tokio::spawn(async move {
+                    let task = tokio::spawn(async move {
                         while let Some(event) = running.next().await {
-                            notify.send(LinkEvent::Chat(event));
+                            notify.tagged(Some(epoch), LinkEvent::Chat(event));
                         }
                     });
+                    turn = Some((token, task));
                 }
                 Command::Stop => {
-                    if let Some(token) = &turn {
+                    if let Some((token, _)) = &turn {
                         token.cancel();
                     }
                 }
                 Command::Reset => {
+                    end(&mut turn).await;
                     chat.reset();
                 }
             }
         }
     });
+}
+
+/// Stop the running turn and wait for its end. `Chat::reset` refuses while a turn runs; after
+/// this it forgets the conversation. The turn's own events end before its task does.
+async fn end(turn: &mut Option<(CancellationToken, JoinHandle<()>)>) {
+    if let Some((token, task)) = turn.take() {
+        token.cancel();
+        let _ = task.await;
+    }
 }
 
 /// The browser flow: the page, then the callback, then the tokens.

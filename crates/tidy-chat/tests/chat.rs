@@ -485,6 +485,22 @@ async fn a_usage_limit_is_not_retried() {
 }
 
 #[tokio::test]
+async fn a_model_the_service_does_not_have_is_its_own_error() {
+    for template in [
+        ResponseTemplate::new(400)
+            .set_body_string(r#"{"error":{"code":"model_not_found","message":"x"}}"#),
+        ResponseTemplate::new(404).set_body_string("{}"),
+    ] {
+        let w = world(vec![step(move |_| template.clone()), answer("never")]).await;
+        assert_eq!(
+            run(&w, "x").await,
+            [ChatEvent::Error(ChatError::ModelNotFound)]
+        );
+        assert_eq!(w.requests().len(), 1, "not retried");
+    }
+}
+
+#[tokio::test]
 async fn other_client_errors_are_final() {
     let w = world(vec![status(400), answer("never")]).await;
     assert_eq!(run(&w, "x").await, [ChatEvent::Error(ChatError::Http(400))]);

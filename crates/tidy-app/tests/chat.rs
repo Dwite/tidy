@@ -3,8 +3,9 @@
 //! element tree is the check; `chat_render.rs` takes the pictures.
 //!
 //! What these tests hold to: the model acts only through `ModelTools` (it can read, plan and file
-//! a request); a request shows on the sheet with tidy's own lines; only a click on Approve there
-//! sends, and then through the same runner as the editor's own Apply.
+//! a request); a request waits in the panel until the person clicks Review…, then shows on the
+//! sheet with tidy's own lines; only a click on Approve there sends, and then through the same
+//! runner as the editor's own Apply.
 
 #![allow(clippy::assert_is_empty)]
 
@@ -12,7 +13,7 @@ mod common;
 mod mock;
 
 use common::Ui;
-use mock::{Mocked, Step, answer, answer_in, call_events, calls, sse, step};
+use mock::{Mocked, Step, answer, answer_in, call_events, calls, sse, step, text_events};
 use rune::{Key, KeyEvent, Mods};
 use serde_json::json;
 use tidy_app::chat::{Account, ChatPanel, Message, ToolStatus};
@@ -30,8 +31,12 @@ fn account(t: &Tidy) -> Account {
 
 /// The app with the chat panel open, on a mock model that follows `steps`.
 fn chat(steps: Vec<Step>, signed_in: bool) -> (Ui, Mocked) {
+    chat_on(Ui::new(), steps, signed_in)
+}
+
+/// [`chat`] on a window the test set up first.
+fn chat_on(mut ui: Ui, steps: Vec<Step>, signed_in: bool) -> (Ui, Mocked) {
     let mock = Mocked::new(steps);
-    let mut ui = Ui::new();
     let setup = if signed_in {
         mock.signed_in()
     } else {
@@ -102,7 +107,7 @@ fn asks_for_a_move() -> Vec<Step> {
                 json!({"proposal": p["proposal"]}),
             )]))
         }),
-        answer("I asked you to approve it. Look at the sheet."),
+        answer("I asked you to approve it. Review it when you are ready."),
     ]
 }
 
@@ -121,6 +126,23 @@ fn request_row(ui: &Ui) -> usize {
         .iter()
         .position(|m| matches!(m, Message::Tool(r) if r.request.is_some()))
         .expect("a request row")
+}
+
+/// The person clicks Review… on the panel's card of waiting requests.
+fn open_request(ui: &mut Ui) {
+    ui.click("chat-waiting-review");
+    assert!(
+        matches!(ui.rt.state.sheet(), Sheet::Request(_)),
+        "the request opens on the sheet"
+    );
+}
+
+fn enter(ui: &mut Ui) {
+    ui.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    ui.frames(3);
 }
 
 fn state_of(ui: &Ui, id: &tidy_engine::tools::RequestId) -> RequestState {
@@ -452,7 +474,7 @@ fn an_answer_that_calls_for_several_rounds_ends_idle_and_ready() {
 // ---- a change the model asks for ---------------------------------------------------------------
 
 #[test]
-fn a_request_opens_on_the_sheet_with_tidys_own_lines_and_sends_nothing() {
+fn a_request_waits_for_a_click_then_shows_tidys_own_lines_and_sends_nothing() {
     let (mut ui, _mock) = chat(asks_for_a_move(), true);
     let before = ui.phone.page_ids();
     say(&mut ui, "Move my first icon down page 1");
@@ -464,6 +486,11 @@ fn a_request_opens_on_the_sheet_with_tidys_own_lines_and_sends_nothing() {
     assert_eq!(ui.phone.page_ids(), before);
     let id = request_id(&ui);
     assert_eq!(state_of(&ui, &id), RequestState::Pending);
+
+    // The model does not pick the moment: the sheet stays closed, and a card waits for a click.
+    assert!(matches!(ui.rt.state.sheet(), Sheet::Closed));
+    assert!(ui.has("chat-waiting"));
+    open_request(&mut ui);
 
     // The request is on the sheet, with the lines of tidy's plan.
     let Sheet::Request(r) = ui.rt.state.sheet() else {
@@ -505,6 +532,7 @@ fn approving_a_request_writes_the_move_to_the_demo_phone() {
     idle(&mut ui);
     ui.frames(10);
     let id = request_id(&ui);
+    open_request(&mut ui);
     let Sheet::Request(r) = ui.rt.state.sheet() else {
         panic!("the request should be on the sheet");
     };
@@ -565,6 +593,7 @@ fn denying_a_request_sends_nothing_and_closes_it() {
     idle(&mut ui);
     ui.frames(10);
     let id = request_id(&ui);
+    open_request(&mut ui);
     ui.click("request-deny");
     ui.wait("the denial", |t| {
         t.assistant()
@@ -579,6 +608,7 @@ fn denying_a_request_sends_nothing_and_closes_it() {
         !ui.has(&format!("chat-request-{}-review", request_row(&ui))),
         "a denied request cannot be reviewed"
     );
+    assert!(!ui.has("chat-waiting"));
 }
 
 #[test]
@@ -588,6 +618,7 @@ fn a_request_closed_without_an_answer_stays_pending_and_can_be_reopened() {
     idle(&mut ui);
     ui.frames(10);
     let id = request_id(&ui);
+    open_request(&mut ui);
     ui.escape();
     assert!(
         matches!(ui.rt.state.sheet(), Sheet::Closed),
@@ -607,6 +638,7 @@ fn a_phone_that_changed_since_the_plan_refuses_the_approval() {
     idle(&mut ui);
     ui.frames(10);
     let id = request_id(&ui);
+    open_request(&mut ui);
     // Someone moves an icon on the phone while the sheet is open.
     ui.phone.edit(common::swap_first_two);
     let moved = ui.phone.page_ids();
@@ -633,17 +665,11 @@ fn a_phone_that_changed_since_the_plan_refuses_the_approval() {
 fn a_press_on_approve_before_the_buttons_are_seen_is_ignored() {
     let (mut ui, _mock) = chat(asks_for_a_move(), true);
     say(&mut ui, "Move my first icon");
+    ui.wait("the request", |t| t.next_request().is_some());
     // The frame the sheet opens on: its buttons have not been on screen yet. The guard of Apply
     // holds Approve too.
-    let t0 = std::time::Instant::now();
-    while !matches!(ui.rt.state.sheet(), Sheet::Request(_)) {
-        assert!(
-            t0.elapsed() < std::time::Duration::from_secs(30),
-            "no request came"
-        );
-        ui.rt.frame(1.0 / 60.0);
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
+    ui.rt.update(|t, _| t.review_next_request());
+    assert!(matches!(ui.rt.state.sheet(), Sheet::Request(_)));
     assert!(!ui.rt.state.send_armed());
     ui.rt.update(|t, _| t.approve_request());
     ui.frames(3);
@@ -657,7 +683,7 @@ fn a_press_on_approve_before_the_buttons_are_seen_is_ignored() {
 }
 
 #[test]
-fn a_request_waits_while_the_sheet_is_busy_and_opens_when_it_closes() {
+fn a_request_waits_while_the_sheet_is_busy_and_opens_on_a_click_after() {
     let (mut ui, _mock) = chat(asks_for_a_move(), true);
     // The person is reviewing their own edits when the model's request comes in.
     ui.edit(tidy_app::scenes::edited);
@@ -677,12 +703,18 @@ fn a_request_waits_while_the_sheet_is_busy_and_opens_when_it_closes() {
         !panel(&ui.rt.state).requests().is_empty(),
         "the request is filed"
     );
+    ui.rt.update(|t, _| t.review_next_request());
+    assert!(
+        matches!(ui.rt.state.sheet(), Sheet::Review(_)),
+        "Review… waits while the sheet is busy"
+    );
     ui.click("cancel");
     ui.frames(5);
     assert!(
-        matches!(ui.rt.state.sheet(), Sheet::Request(_)),
-        "now the request shows"
+        matches!(ui.rt.state.sheet(), Sheet::Closed),
+        "the request does not open by itself"
     );
+    open_request(&mut ui);
     assert_eq!(ui.phone.sends(), 0);
 }
 
@@ -718,6 +750,7 @@ fn the_editors_own_edits_survive_the_approval_of_a_request() {
     say(&mut ui, "Move my first icon");
     idle(&mut ui);
     ui.frames(10);
+    open_request(&mut ui);
     ui.until_armed();
     ui.click("request-approve");
     ui.wait("the write ends", |t| matches!(t.sheet(), Sheet::Done(_)));
@@ -726,4 +759,283 @@ fn the_editors_own_edits_survive_the_approval_of_a_request() {
     // on top of what the phone holds now.
     assert_eq!(ui.rt.state.lines().len(), 1);
     assert_eq!(ui.rt.state.lines()[0].text, own);
+}
+
+// ---- a request waits for the person ----------------------------------------------------------
+
+/// The probe of the review: a request comes in while the person writes their next message. Had
+/// the sheet opened by itself, as a modal with Approve as its default button, the Return meant
+/// for the chat would have approved it.
+#[test]
+fn a_request_that_comes_while_the_person_types_takes_no_key() {
+    let mut steps = asks_for_a_move();
+    steps.push(answer("Noted."));
+    let (mut ui, mock) = chat(steps, true);
+    say(&mut ui, "Move my first icon");
+    type_text(&mut ui, "and the second one");
+    ui.wait("the request", |t| t.next_request().is_some());
+    idle(&mut ui);
+    // Well past the guard of a sheet's buttons.
+    ui.frames(60);
+    assert!(matches!(ui.rt.state.sheet(), Sheet::Closed));
+    enter(&mut ui);
+    idle(&mut ui);
+    assert_eq!(ui.phone.sends(), 0, "Return approved nothing");
+    assert!(matches!(ui.rt.state.sheet(), Sheet::Closed));
+    // Return went where the person typed: to the chat.
+    assert_eq!(mock.requests().len(), 5);
+    assert_eq!(
+        transcript(&ui).last().map(String::as_str),
+        Some("Noted."),
+        "{:?}",
+        transcript(&ui)
+    );
+    let id = request_id(&ui);
+    assert_eq!(state_of(&ui, &id), RequestState::Pending);
+
+    // On the sheet too, Return approves nothing: there is no default button.
+    open_request(&mut ui);
+    ui.until_armed();
+    enter(&mut ui);
+    ui.frames(30);
+    assert!(matches!(ui.rt.state.sheet(), Sheet::Request(_)));
+    assert_eq!(ui.phone.sends(), 0);
+    assert_eq!(state_of(&ui, &id), RequestState::Pending);
+    // Only a click does.
+    ui.click("request-approve");
+    ui.wait("the write ends", |t| matches!(t.sheet(), Sheet::Done(_)));
+    assert_eq!(ui.phone.sends(), 1);
+}
+
+/// The person tries every way to the request while it is held: the card's button, the panel's
+/// card and the call itself.
+fn try_to_open(ui: &mut Ui, id: &tidy_engine::tools::RequestId) {
+    assert!(!ui.rt.state.can_open_request());
+    ui.click("chat-waiting-review");
+    ui.click(&format!("chat-request-{}-review", request_row(ui)));
+    let id = id.clone();
+    ui.rt.update(move |t, _| t.review_request(&id));
+    ui.frames(3);
+    assert!(
+        !matches!(ui.rt.state.sheet(), Sheet::Request(_)),
+        "the request stays held"
+    );
+}
+
+#[test]
+fn a_restore_offer_holds_a_request_until_the_person_decides_it() {
+    let mut ui = common::needs_attention();
+    // The offer outlives its sheet.
+    ui.escape();
+    assert!(matches!(ui.rt.state.sheet(), Sheet::Closed));
+    assert!(ui.rt.state.can_restore());
+    let (mut ui, _mock) = chat_on(ui, asks_for_a_move(), true);
+    say(&mut ui, "Move my first icon");
+    idle(&mut ui);
+    ui.frames(10);
+    let id = request_id(&ui);
+    assert!(ui.has("chat-waiting"));
+    assert!(
+        ui.rt
+            .state
+            .request_held()
+            .is_some_and(|w| w.contains("Restore offer")),
+        "the card says what holds the request"
+    );
+    try_to_open(&mut ui, &id);
+    assert_eq!(ui.phone.sends(), 1, "only the editor's own write");
+    assert!(ui.rt.state.can_restore(), "the offer still waits");
+    assert_eq!(state_of(&ui, &id), RequestState::Pending);
+
+    // The person decides the offer: Keep. Now the request opens, and Approve runs.
+    ui.edit(Tidy::show_restore);
+    ui.click("keep-current");
+    assert!(!ui.rt.state.can_restore());
+    open_request(&mut ui);
+    ui.until_armed();
+    ui.click("request-approve");
+    ui.wait("the approval ends", |t| matches!(t.sheet(), Sheet::Done(_)));
+    assert_ne!(
+        state_of(&ui, &id),
+        RequestState::Pending,
+        "the request was decided"
+    );
+}
+
+#[test]
+fn a_write_that_needs_check_phone_holds_a_request() {
+    let (mut ui, _mock) = chat(asks_for_a_move(), true);
+    say(&mut ui, "Move my first icon");
+    idle(&mut ui);
+    ui.frames(10);
+    let id = request_id(&ui);
+    assert!(ui.rt.state.can_open_request());
+    // The person applies their own edits; the read after the write fails, so its journal stays
+    // open and tidy does not know what the phone shows.
+    ui.edit(tidy_app::scenes::edited);
+    ui.phone.interfere_after_send(common::reverse_first_page);
+    ui.phone.fail_read_after_send(2);
+    ui.click("review");
+    ui.click("apply");
+    ui.wait("the apply ends", |t| matches!(t.sheet(), Sheet::Done(_)));
+    assert!(ui.rt.state.needs_check());
+    ui.escape();
+    assert!(
+        ui.rt
+            .state
+            .request_held()
+            .is_some_and(|w| w.contains("Check the phone")),
+    );
+    try_to_open(&mut ui, &id);
+    assert_eq!(ui.phone.sends(), 1);
+    assert!(ui.rt.state.needs_check(), "the check still waits");
+
+    // Check Phone closes the write and makes the Restore offer: that holds the request too.
+    ui.edit(Tidy::check_phone);
+    ui.wait("the check ends", |t| matches!(t.sheet(), Sheet::Done(_)));
+    assert!(!ui.rt.state.needs_check());
+    assert!(ui.rt.state.can_restore());
+    ui.escape();
+    try_to_open(&mut ui, &id);
+    ui.edit(Tidy::show_restore);
+    ui.click("keep-current");
+    open_request(&mut ui);
+    assert_eq!(ui.phone.sends(), 1);
+}
+
+/// A model that plans two moves and asks for the first, the second, and the first again.
+fn asks_twice_and_repeats() -> Vec<Step> {
+    vec![
+        calls(vec![("c1", "read_layout", json!({}))]),
+        step(|seen| {
+            let layout = seen.output_of("c1").expect("the layout");
+            let item = layout["pages"][0]["items"][0]["id"].clone();
+            let plan = |position: u32| {
+                json!({
+                    "base": layout["base"],
+                    "ops": [{"op": "move", "item": item, "to": {"at": "page", "page": 1, "position": position}}]
+                })
+            };
+            sse(&call_events(&[
+                ("c2", "propose", plan(3)),
+                ("c3", "propose", plan(4)),
+            ]))
+        }),
+        step(|seen| {
+            let a = seen.output_of("c2").expect("the first proposal");
+            let b = seen.output_of("c3").expect("the second proposal");
+            sse(&call_events(&[
+                ("c4", "request_apply", json!({"proposal": a["proposal"]})),
+                ("c5", "request_apply", json!({"proposal": b["proposal"]})),
+                ("c6", "request_apply", json!({"proposal": a["proposal"]})),
+            ]))
+        }),
+        answer("Two changes wait for you."),
+    ]
+}
+
+#[test]
+fn requests_wait_in_the_order_they_came_and_a_repeated_ask_waits_once() {
+    let (mut ui, _mock) = chat(asks_twice_and_repeats(), true);
+    say(&mut ui, "Move my first icon");
+    idle(&mut ui);
+    ui.frames(10);
+    let filed = panel(&ui.rt.state).requests().to_vec();
+    assert_eq!(filed.len(), 2, "the repeated ask is the same request");
+    assert_ne!(filed[0], filed[1]);
+    let waiting: Vec<_> = panel(&ui.rt.state).unshown().cloned().collect();
+    assert_eq!(waiting, filed, "oldest first");
+    assert_eq!(ui.rt.state.next_request().as_ref(), Some(&filed[0]));
+
+    open_request(&mut ui);
+    let Sheet::Request(r) = ui.rt.state.sheet() else {
+        panic!("the request");
+    };
+    assert_eq!(r.request, filed[0], "the oldest opens first");
+    ui.escape();
+    assert_eq!(ui.rt.state.next_request().as_ref(), Some(&filed[1]));
+    open_request(&mut ui);
+    let Sheet::Request(r) = ui.rt.state.sheet() else {
+        panic!("the request");
+    };
+    assert_eq!(r.request, filed[1]);
+    ui.escape();
+    assert!(ui.rt.state.next_request().is_none());
+    assert!(!ui.has("chat-waiting"));
+    assert_eq!(ui.phone.sends(), 0);
+}
+
+// ---- sign-out and errors ---------------------------------------------------------------------
+
+#[test]
+fn signing_out_mid_turn_forgets_the_conversation_and_drops_the_turns_last_words() {
+    let (mut ui, mock) = chat(
+        vec![
+            answer("hello"),
+            // The second answer is slow: the person signs out while it runs.
+            step(|_| sse(&text_events(&["too late"])).set_delay(std::time::Duration::from_secs(3))),
+            answer("fresh"),
+        ],
+        true,
+    );
+    say(&mut ui, "first");
+    idle(&mut ui);
+    say(&mut ui, "second");
+    ui.wait("the second turn reaches the model", |_| {
+        mock.requests().len() == 2
+    });
+    assert!(panel(&ui.rt.state).busy());
+    ui.click("chat-sign-out");
+    ui.wait("signed out", |t| account(t) == Account::SignedOut);
+    ui.frames(30);
+    assert!(
+        panel(&ui.rt.state).messages().is_empty(),
+        "no late notice of the stopped turn: {:?}",
+        transcript(&ui)
+    );
+    assert!(!panel(&ui.rt.state).busy());
+
+    // Sign in again: the next turn starts from nothing.
+    ui.click("chat-sign-in");
+    ui.wait("the sign-in page", |t| panel(t).sign_in_url().is_some());
+    let opened = ui.rt.take_url_requests();
+    let page = &opened[0];
+    let redirect = mock::param(page, "redirect_uri").expect("a redirect address");
+    let state = mock::param(page, "state").expect("a state");
+    let status = mock::browse(&format!("{redirect}?code=made-up-code&state={state}"));
+    assert!(status.contains("200"), "{status}");
+    ui.wait("signed in", |t| matches!(account(t), Account::SignedIn(_)));
+    say(&mut ui, "third");
+    idle(&mut ui);
+    assert_eq!(transcript(&ui), ["third".to_owned(), "fresh".to_owned()]);
+    let seen = mock.requests();
+    assert_eq!(seen.len(), 3);
+    let said: Vec<&serde_json::Value> = seen[2]
+        .input()
+        .iter()
+        .filter_map(|i| {
+            i["content"][0]["text"]
+                .as_str()
+                .map(|_| &i["content"][0]["text"])
+        })
+        .collect();
+    assert!(
+        !said.iter().any(|t| *t == "first" || *t == "hello"),
+        "the old conversation reached the model: {said:?}"
+    );
+}
+
+#[test]
+fn a_model_the_service_does_not_have_names_tidy_model() {
+    let (mut ui, _mock) = chat(
+        vec![step(|_| {
+            wiremock::ResponseTemplate::new(404).set_body_string("{}")
+        })],
+        true,
+    );
+    say(&mut ui, "hello");
+    idle(&mut ui);
+    ui.frames(3);
+    let last = transcript(&ui).pop().expect("a notice");
+    assert!(last.contains("TIDY_MODEL"), "{last}");
 }

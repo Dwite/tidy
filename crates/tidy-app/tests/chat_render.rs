@@ -4,7 +4,8 @@
 //! CI uploads them. Nothing here is committed.
 //!
 //! The model is a local mock. Every shot is the real panel on the real chat thread, except the
-//! one of a failed sign-in, which feeds the panel the failure the thread would report.
+//! ones of a failed sign-in and of a chat that could not start, which feed the panel what the
+//! thread would report.
 
 mod common;
 mod mock;
@@ -133,7 +134,7 @@ fn asks_for_a_move() -> Vec<mock::Step> {
                 json!({"proposal": p["proposal"]}),
             )]))
         }),
-        answer("I asked you to approve it. Look at the sheet."),
+        answer("I asked you to approve it. Review it when you are ready."),
     ]
 }
 
@@ -195,11 +196,17 @@ fn the_panel_renders_in_its_key_states() {
         ui.settle();
         cam.shoot(&mut ui, &format!("chat-answer-{theme}"));
 
-        // A tool call the model made, and a request waiting for approval, on the sheet.
+        // A tool call the model made, and a request waiting for the person: a card, not the
+        // sheet. The sheet opens on a click of Review….
         let mock = Mocked::new(asks_for_a_move());
         let mut ui = window(|| mock.signed_in(), dark);
         say(&mut ui, "Move my first icon a little way down page 1");
         ui.wait("the turn ends", |t| !panel_busy(t));
+        ui.settle();
+        assert!(matches!(ui.rt.state.sheet(), Sheet::Closed));
+        assert!(ui.has("chat-waiting-review"));
+        cam.shoot(&mut ui, &format!("chat-review-card-{theme}"));
+        ui.click("chat-waiting-review");
         ui.settle();
         assert!(matches!(ui.rt.state.sheet(), Sheet::Request(_)));
         cam.shoot(&mut ui, &format!("chat-request-sheet-{theme}"));
@@ -217,6 +224,88 @@ fn the_panel_renders_in_its_key_states() {
         ui.wait("the write ends", |t| matches!(t.sheet(), Sheet::Done(_)));
         ui.settle();
         cam.shoot(&mut ui, &format!("chat-request-result-{theme}"));
+    }
+}
+
+#[test]
+fn the_panel_renders_its_errors_and_held_requests() {
+    let mut cam = Camera::new();
+
+    for (dark, theme) in [(false, "light"), (true, "dark")] {
+        // The chat could not start.
+        let mock = Mocked::new(vec![]);
+        let mut ui = window(|| mock.signed_out(), dark);
+        ui.edit(|t| {
+            t.assistant_mut()
+                .expect("the chat is on")
+                .panel_mut()
+                .apply(LinkEvent::Unavailable);
+        });
+        ui.settle();
+        assert!(ui.has("chat-unavailable"));
+        cam.shoot(&mut ui, &format!("chat-unavailable-{theme}"));
+
+        // Stopped mid-answer.
+        let hold = Hold::start(&["Let me look at "], &["your pages."]);
+        let mock = Mocked::new(vec![]);
+        let mut ui = window(|| mock.signed_in_at(&hold.base), dark);
+        say(&mut ui, "What is on my first page?");
+        ui.wait("the first words", |t| {
+            t.assistant().is_some_and(|a| {
+                a.panel()
+                    .messages()
+                    .iter()
+                    .any(|m| matches!(m, tidy_app::chat::Message::Assistant(_)))
+            })
+        });
+        ui.click("chat-stop");
+        ui.wait("the turn ends", |t| !panel_busy(t));
+        ui.settle();
+        assert!(ui.has("chat-notice-2"));
+        cam.shoot(&mut ui, &format!("chat-stopped-{theme}"));
+
+        // The service answered with an error: tidy's words, not the service's.
+        let mock = Mocked::new(vec![step(|_| {
+            wiremock::ResponseTemplate::new(403).set_body_string("secret server text")
+        })]);
+        let mut ui = window(|| mock.signed_in(), dark);
+        say(&mut ui, "Tidy my first page");
+        ui.wait("the turn ends", |t| !panel_busy(t));
+        ui.settle();
+        assert!(ui.has("chat-notice-1"));
+        cam.shoot(&mut ui, &format!("chat-service-error-{theme}"));
+
+        // A request the phone changed under: refused, nothing sent, and the card says so.
+        let mock = Mocked::new(asks_for_a_move());
+        let mut ui = window(|| mock.signed_in(), dark);
+        say(&mut ui, "Move my first icon a little way down page 1");
+        ui.wait("the turn ends", |t| !panel_busy(t));
+        ui.click("chat-waiting-review");
+        ui.phone.edit(common::swap_first_two);
+        ui.until_armed();
+        ui.click("request-approve");
+        ui.wait("the answer", |t| matches!(t.sheet(), Sheet::Done(_)));
+        ui.settle();
+        cam.shoot(&mut ui, &format!("chat-request-refused-sheet-{theme}"));
+        ui.click("done");
+        ui.settle();
+        assert_eq!(ui.phone.sends(), 0);
+        cam.shoot(&mut ui, &format!("chat-request-refused-{theme}"));
+
+        // A request held by a Restore offer: the card says why, and Review… waits.
+        let mut ui = common::needs_attention_on(dark, SCALE);
+        ui.escape();
+        let mock = Mocked::new(asks_for_a_move());
+        ui.edit(|t| {
+            t.enable_chat(mock.signed_in());
+            t.toggle_chat();
+        });
+        ui.wait("signed in", |t| account(t) != Account::Checking);
+        say(&mut ui, "Move my first icon a little way down page 1");
+        ui.wait("the turn ends", |t| !panel_busy(t));
+        ui.settle();
+        assert!(ui.rt.state.request_held().is_some());
+        cam.shoot(&mut ui, &format!("chat-review-held-{theme}"));
     }
 }
 

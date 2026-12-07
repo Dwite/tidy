@@ -26,18 +26,24 @@ const SIGN_OUT: &[&str] = &[
     "M21 12H9",
 ];
 
-/// The toolbar's button for the panel: it lights while the panel shows.
+/// The toolbar's button for the panel: it lights while the panel shows, and while a request of
+/// the assistant waits for the person.
 #[must_use]
 pub fn toolbar_button(t: &Theme, tidy: &Tidy) -> El {
+    let waits = tidy.next_request().is_some();
     let b = icon_button(
         t,
         "chat-toggle",
-        "Assistant",
+        if waits {
+            "Assistant: a change waits for you"
+        } else {
+            "Assistant"
+        },
         CHAT,
         true,
         |app: &mut Tidy, _| app.toggle_chat(),
     );
-    if tidy.chat_open() {
+    if tidy.chat_open() || waits {
         b.fill(t.accent_soft)
     } else {
         b
@@ -444,11 +450,62 @@ fn request_card(t: &Theme, tidy: &Tidy, i: usize, id: &RequestId, changes: &[Str
             &format!("chat-request-{i}-review"),
             "Review…",
             Look::Primary,
-            true,
+            tidy.can_open_request(),
             move |app: &mut Tidy, _| app.review_request(&id),
         )));
     }
     c
+}
+
+/// The requests that wait for the person, above the box to write in: a request never opens on
+/// the sheet by itself, so this card stays in sight until the person clicks Review…. While a
+/// Restore offer or a Check Phone holds it, the card says so and Review… waits.
+fn waiting(t: &Theme, tidy: &Tidy, panel: &ChatPanel) -> Option<El> {
+    tidy.next_request()?;
+    let n = panel
+        .unshown()
+        .filter(|id| {
+            tidy.assistant()
+                .and_then(|a| a.request(id))
+                .is_some_and(|v| v.state == RequestState::Pending)
+        })
+        .count();
+    let title = if n == 1 {
+        "The assistant asks you to approve a change".to_owned()
+    } else {
+        format!("The assistant asks you to approve {n} changes")
+    };
+    let words = tidy.request_held().unwrap_or(
+        "Nothing is written until you approve it on the sheet. Review it when you are ready.",
+    );
+    Some(
+        col()
+            .key("chat-waiting")
+            .role("status")
+            .label(title.clone())
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .radius(10.0)
+            .continuous_corners()
+            .fill(t.accent_soft)
+            .child(text(title).font(ty::CALLOUT_EMPHASIS).color(t.text).wrap())
+            .child(
+                text(words)
+                    .key("chat-waiting-words")
+                    .font(ty::CALLOUT)
+                    .color(t.text_secondary)
+                    .wrap(),
+            )
+            .child(row().w_full().justify_end().child(button(
+                t,
+                "chat-waiting-review",
+                "Review…",
+                Look::Primary,
+                tidy.can_open_request(),
+                |app: &mut Tidy, _| app.review_next_request(),
+            ))),
+    )
 }
 
 fn composer(t: &Theme, panel: &ChatPanel) -> El {
@@ -521,6 +578,9 @@ pub fn panel(t: &Theme, tidy: &Tidy) -> El {
         .child(rule(t, false))
         .child(body);
     if matches!(p.account(), Account::SignedIn(_)) {
+        if let Some(w) = waiting(t, tidy, p) {
+            c = c.child(row().w_full().px(10.0).pt(10.0).child(w));
+        }
         c = c.child(rule(t, false)).child(composer(t, p));
     }
     c

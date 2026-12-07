@@ -104,6 +104,9 @@ pub async fn open(link: &Link<'_>, body: &Value) -> Result<reqwest::Response, Ch
         if code.as_deref().is_some_and(retry::is_quota_code) {
             return Err(ChatError::QuotaExhausted);
         }
+        if status == 404 || code.as_deref() == Some("model_not_found") {
+            return Err(ChatError::ModelNotFound);
+        }
         if !retry::retryable(status) {
             return Err(ChatError::Http(status));
         }

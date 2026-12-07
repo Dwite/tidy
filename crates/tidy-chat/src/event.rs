@@ -24,6 +24,10 @@ pub enum ChatError {
     /// Retrying does not help.
     #[error("the usage limit or quota is used up")]
     QuotaExhausted,
+    /// The service has no model by the configured name: an error code of `model_not_found`, or
+    /// a 404 from the model endpoint. Another name is needed; retrying does not help.
+    #[error("the service has no such model")]
+    ModelNotFound,
     /// The service answered with another error status.
     #[error("the service answered with status {0}")]
     Http(u16),
