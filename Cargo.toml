@@ -4,6 +4,7 @@ members = [
     "crates/tidy-app",
     "crates/tidy-approve",
     "crates/tidy-chat",
+    "crates/tidy-cli",
     "crates/tidy-core",
     "crates/tidy-device",
     "crates/tidy-engine",

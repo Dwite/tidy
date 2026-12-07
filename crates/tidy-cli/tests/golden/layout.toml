@@ -1,0 +1,68 @@
+# A layout file for the Demo phone (`tidy demo ...`). Every id is made up.
+#
+# It changes four things on the phone as the Demo starts:
+#   - the dock: Tunes comes before Mailroom;
+#   - page 1: Maps Atlas goes first, and Files Hub goes into the "Work" folder;
+#   - page 3: Budget Bee and Coin Tracker go into a new folder, "Money";
+#   - page 3: Podcast Plus moves over from page 1, to the end.
+version = 1
+device = "00000000-0000000000000000"
+unlisted = "error"
+
+dock = [
+  "app.tidy.demo.calls",
+  "app.tidy.demo.chat",
+  "app.tidy.demo.tunes",
+  "app.tidy.demo.mailroom",
+]
+
+[[page]]
+items = [
+  "app.tidy.demo.maps-atlas",
+  "app.tidy.demo.notes-2",
+  "app.tidy.demo.calendar-pro",
+  "app.tidy.demo.clock-tower",
+  "app.tidy.demo.photo-roll",
+  "app.tidy.demo.camera-kit",
+  "app.tidy.demo.wallet-lite",
+  { folder = "Work", pages = [["app.tidy.demo.tasks-board", "app.tidy.demo.docs-draft", "app.tidy.demo.slides-studio", "app.tidy.demo.sheets-grid", "app.tidy.demo.files-hub"]] },
+  "app.tidy.demo.voice-memo",
+  "app.tidy.demo.compass-rose",
+  "app.tidy.demo.translate-now",
+  "app.tidy.demo.settings-panel",
+  "app.tidy.demo.fitness-loop",
+  "app.tidy.demo.health-pulse",
+  "app.tidy.demo.sleep-moon",
+]
+
+[[page]]
+items = [
+  { widget = "6F1C0000-0000-4000-8000-000000000001" },
+]
+
+[[page]]
+items = [
+  "app.tidy.demo.audio-shelf",
+  "app.tidy.demo.radio-wave",
+  "app.tidy.demo.recipe-box",
+  "app.tidy.demo.travel-pass",
+  "app.tidy.demo.transit-map",
+  "app.tidy.demo.flight-deck",
+  { folder = "Money", pages = [["app.tidy.demo.budget-bee", "app.tidy.demo.coin-tracker"]] },
+  "A1B2C3D4E5F60718",
+  "6F1C0000-0000-4000-8000-0000000000A1",
+  { folder = "Games", pages = [["app.tidy.demo.puzzle-park", "app.tidy.demo.chess-club", "app.tidy.demo.racer-x", "app.tidy.demo.pixel-farm"]] },
+  "app.tidy.demo.journal-pen",
+  "app.tidy.demo.habit-garden",
+  "app.tidy.demo.focus-timer",
+  "app.tidy.demo.language-lab",
+  "app.tidy.demo.code-pad",
+  "app.tidy.demo.paint-box",
+  "app.tidy.demo.sketchbook",
+  "app.tidy.demo.podcast-plus",
+]
+
+[[page]]
+items = [
+  { widget = "6F1C0000-0000-4000-8000-000000000002" },
+]
