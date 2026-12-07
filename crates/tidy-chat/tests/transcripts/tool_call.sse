@@ -1,0 +1,18 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_t2"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"id":"fc_t2","type":"function_call","status":"in_progress","call_id":"call_t2","name":"read_layout","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_t2","delta":"{}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","item_id":"fc_t2","arguments":"{}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"fc_t2","type":"function_call","status":"completed","call_id":"call_t2","name":"read_layout","arguments":"{}"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_t2","usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13}}}
+

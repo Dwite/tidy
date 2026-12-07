@@ -1,0 +1,9 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_t3"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Half a sen
+
+event: response.output_text.delta
+data: this line is not JSON at all
+
