@@ -14,16 +14,23 @@ path = "src/main.rs"
 [dependencies]
 rune.workspace = true
 tidy-core = { path = "../tidy-core" }
+# The model side: the sign-in and the chat. The app is the human side, and the only place a
+# request the model files is approved (`tidy-chat` has no `human-gate`).
+tidy-chat = { path = "../tidy-chat" }
 # The human side: the app mints approvals and runs writes (`human-gate`, O§9).
 tidy-engine = { path = "../tidy-engine", features = ["human-gate"] }
 tidy-sim = { path = "../tidy-sim" }
 bytes.workspace = true
 getrandom = "0.4"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+# `net`, `sync`: the chat thread runs the chat's own tasks (the sign-in callback, the model stream).
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 serde_json.workspace = true
+# The mock model: a local server that replays scripted Responses streams. No test reaches OpenAI.
+wiremock = "0.6"
+base64 = "0.22"
 # The coverage test reads the payload's plist keys.
 plist.workspace = true
 # `test-util`: `start_paused`, for the paused engine clock the headless tests pass as

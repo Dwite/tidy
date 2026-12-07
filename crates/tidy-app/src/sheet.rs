@@ -30,6 +30,9 @@ pub enum Sheet {
     Closed,
     /// The change list with what validation found, Apply and Cancel.
     Review(Review),
+    /// A change the assistant asked for: tidy's own change lines, Deny and Approve. Only the
+    /// person's click on Approve moves it on.
+    Request(RequestReview),
     /// An apply or a Restore is running.
     Working(Work),
     /// It ended.
@@ -45,6 +48,17 @@ pub struct Review {
     /// Reasons the phone would refuse the layout. Apply stays off while there is one.
     pub problems: Vec<Problem>,
     /// What the write may change that no read can check: named before Apply.
+    pub unchecked: Vec<Written>,
+}
+
+/// A request the model filed, as the sheet shows it. The lines are tidy's own, written from the
+/// plan ([`tidy_engine::tools::ProposalView::changes`]), never by the model.
+#[derive(Clone)]
+pub struct RequestReview {
+    pub request: tidy_engine::tools::RequestId,
+    /// tidy's lines for what the write changes. Names in double quotes are data.
+    pub changes: Vec<String>,
+    /// What the write may change that no read can check: named before Approve.
     pub unchecked: Vec<Written>,
 }
 
@@ -126,6 +140,9 @@ pub struct Finish {
     /// What the reads showed on the phone besides the state the result stands for, one line
     /// each: a web clip iOS added (P25). The comparator lets it pass; the sheet names it.
     pub extra: Vec<String>,
+    /// For a write the assistant asked for: tidy's own lines for what it sent, from the plan the
+    /// approval made on the fresh read ([`tidy_engine::Grant::changes`]).
+    pub sent: Vec<String>,
 }
 
 /// What the editor's latest read says of a result's state.
@@ -339,7 +356,15 @@ fn finish(verdict: Verdict, title: &str, detail: &str) -> Finish {
         shows: None,
         unchecked: Vec::new(),
         extra: Vec::new(),
+        sent: Vec::new(),
     }
+}
+
+/// The sheet's words for a request nothing was sent for: the approval was refused, or the
+/// request was no longer open. `title` and `detail` are tidy's.
+#[must_use]
+pub fn finish_not_sent(title: &str, detail: &str) -> Finish {
+    finish(Verdict::Stopped, title, detail)
 }
 
 /// The sheet's words for an ended write. The warnings of the write are not repeated: the review

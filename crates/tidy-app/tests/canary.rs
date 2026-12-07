@@ -58,6 +58,34 @@ const SAFE: &[(&str, &str)] = &[
     ),
     ("IconCache", "no Debug and no Display"),
     ("Job", "a fieldless enum"),
+    (
+        "Account",
+        "a fieldless enum and an AuthError, whose Display and Debug show a kind only",
+    ),
+    ("Assistant", "no Debug and no Display"),
+    ("ChatLink", "no Debug and no Display"),
+    ("ChatPanel", "no Debug and no Display"),
+    ("ChatSetup", "no Debug and no Display"),
+    ("DecideJob", "no Debug and no Display"),
+    ("Decided", "no Debug and no Display"),
+    ("DenyJob", "no Debug and no Display"),
+    ("LinkEvent", "no Debug and no Display"),
+    (
+        "Message",
+        "no Debug and no Display: it holds the conversation",
+    ),
+    ("Polled", "no Debug and no Display"),
+    ("Ran", "no Debug and no Display"),
+    ("Refused", "no Debug and no Display"),
+    ("RequestReview", "no Debug and no Display"),
+    (
+        "ToolRow",
+        "no Debug and no Display: it holds tidy's change lines",
+    ),
+    (
+        "ToolStatus",
+        "fixed words of a ToolError, whose Display shows a kind only",
+    ),
     ("Layer", "a fieldless enum"),
     ("LoadError", "fixed words, no field"),
     ("Loaded", "no Debug and no Display"),
@@ -95,7 +123,18 @@ const SAFE: &[(&str, &str)] = &[
     ),
 ];
 
-const RAW_VARIANTS: &[(&str, &str)] = &[];
+const RAW_VARIANTS: &[(&str, &str)] = &[
+    (
+        "LinkEvent::SignInUrl",
+        "the type has no Debug and no Display",
+    ),
+    ("Message::Assistant", "the type has no Debug and no Display"),
+    ("Message::User", "the type has no Debug and no Display"),
+    (
+        "ToolStatus::Refused",
+        "the words of a ToolError's Display: a kind, never a field",
+    ),
+];
 const INTERNAL_DEBUG: &[(&str, &str)] = &[];
 
 fn a_folder_key() -> FolderKey {
