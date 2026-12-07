@@ -38,6 +38,11 @@ use std::time::UNIX_EPOCH;
 use bytes::Bytes;
 use plist::{Date, Dictionary, Value};
 use sim_kit::{Read, inventory, metrics_grid, plan, uuids};
+use tidy_core::annot::{
+    Anchor, AnnotError, AnnotationContext, AnnotationKind, Annotations, Author, ContextLimits,
+    Geometry, GeometryError, GridPt, GridRect, ItemRef, Note, ProposalId, Stroke, StrokeError,
+    Surface, Tone,
+};
 use tidy_core::{
     AbortReason, ApplyConfig, ApplyState, BackupId, Cell, Event, Identity, Lock, Looked, Observed,
     Outcome, PhoneRead, PinBook, PinChange, Plan, Readback, Record, Seen, Sent, Storage, WriteKind,
@@ -77,6 +82,14 @@ const NON_CANONICAL_SECS: f64 = 1e-12;
 /// Every entry of the table, by name. Each must be there, and nothing else.
 const COVERED: &[&str] = &[
     "AbortReason",
+    "AnnotError",
+    "Anchor",
+    "Annotation",
+    "AnnotationContext",
+    "AnnotationKind",
+    "Annotations",
+    "Annotations unbound",
+    "Author",
     "ApplyState",
     "BadApplyId",
     "BadBackupId",
@@ -97,6 +110,8 @@ const COVERED: &[&str] = &[
     "DeviceError DeviceSaid",
     "DeviceError Transport",
     "DeviceInfo",
+    "DiskError",
+    "DiskError version",
     "DisplayId",
     "DockTile",
     "EditError",
@@ -108,9 +123,12 @@ const COVERED: &[&str] = &[
     "Folder",
     "FolderName default",
     "FolderPage",
+    "Geometry",
+    "GeometryError",
     "Grid",
     "GridSource",
     "HelperList",
+    "Hit",
     "Icon to the library",
     "IconKind",
     "Identity",
@@ -118,7 +136,9 @@ const COVERED: &[&str] = &[
     "Inventory",
     "InventoryError",
     "ItemId",
+    "ItemRef",
     "JournalError",
+    "Layer",
     "Layout",
     "Layout draft",
     "Layout legacy",
@@ -128,6 +148,7 @@ const COVERED: &[&str] = &[
     "MetricsError",
     "Mismatch",
     "Names",
+    "Note",
     "NoteKey",
     "Observed",
     "Next",
@@ -137,6 +158,7 @@ const COVERED: &[&str] = &[
     "OfferSource",
     "OfferState",
     "Opaque",
+    "Orphan",
     "Outcome",
     "Page",
     "PagePins reattach",
@@ -171,11 +193,17 @@ const COVERED: &[&str] = &[
     "Rejection",
     "ReplayRefused",
     "Replayed",
+    "Resolution",
+    "Resolved",
     "Seen",
     "SettlePolicy",
     "Session",
+    "Slot",
     "Source",
     "Storage",
+    "Stroke",
+    "StrokeError",
+    "Surface",
     "Tile",
     "Udid",
     "Validated",
@@ -208,6 +236,14 @@ const PRIVATE: &[&str] = &[
 /// Public types of core that no row formats, and why none can print text of the phone. A type
 /// that holds a private type counts on that type's own rows.
 const SAFE: &[(&str, &str)] = &[
+    ("BadCoord", "unit error, fixed text"),
+    ("Gone", "fixed words"),
+    ("GridPt", "two numbers"),
+    ("GridRect", "four numbers"),
+    ("LayerId", "a counter"),
+    ("MarkId", "a counter"),
+    ("ProposalId", "Debug prints 2 bytes of a hash of a plan"),
+    ("Tone", "fixed words"),
     (
         "ApplyId",
         "an id the app makes for one apply; parse takes only [a-z0-9-], and no read gives one",
@@ -254,6 +290,11 @@ const SAFE: &[(&str, &str)] = &[
     ("Cell", "a cell number"),
     ("Container", "a page or folder key and an index"),
     ("ContainerKind", "fixed words"),
+    ("ContextLimits", "a number and a ContextScope"),
+    (
+        "ContextScope",
+        "fixed words, a Surface of keys, and mark numbers",
+    ),
     ("DatePrecision", "fixed words"),
     ("DecodeLimits", "numbers"),
     ("EmptyId", "unit error, fixed text"),
@@ -261,6 +302,7 @@ const SAFE: &[(&str, &str)] = &[
     ("FootprintTable", "an alias of an array of cell numbers"),
     ("Footprints", "numbers"),
     ("FrameError", "fixed text and numbers"),
+    ("ItemRefError", "fixed words"),
     (
         "History",
         "crate-private module, out of callers' reach; prints inside the Session row",
@@ -982,6 +1024,162 @@ fn decode_and_edit(shown: &mut Shown) -> World {
     }
 }
 
+/// The annotation model (O§10): marks that hold canary ids and notes, their resolution against a
+/// layout, their context for a model, their geometry and their errors.
+#[allow(clippy::too_many_lines)] // one walk through the annotation values
+fn annotation_path(shown: &mut Shown, w: &World) {
+    let note = |t: &str| Note::new(t).expect("a note");
+    let (page, geometry) = w
+        .base
+        .pages()
+        .iter()
+        .find_map(|p| Geometry::of_page(w.base.grid(), p).ok().map(|g| (p, g)))
+        .expect("a page with a geometry");
+    let on = Surface::Page(page.key());
+    let target = geometry.slots()[0].item().clone();
+    let at = |x, y| GridPt::new(x, y).expect("a point");
+    let mut a = Annotations::new();
+    a.add_user(AnnotationKind::Item {
+        item: id(APP_ONE),
+        note: Some(note("qzkNoteOne")),
+        tone: Tone::Keep,
+    })
+    .expect("adds");
+    a.add_user(AnnotationKind::Item {
+        item: id("qzk.app.vanished"),
+        note: Some(note("qzkNoteOrphan")),
+        tone: Tone::Remove,
+    })
+    .expect("adds");
+    a.add_user(AnnotationKind::Whole {
+        on,
+        note: Some(note("qzkNoteWhole")),
+        tone: Tone::Move,
+    })
+    .expect("adds");
+    a.add_user(AnnotationKind::Region {
+        on,
+        rect: GridRect::new(0.0, 0.0, 4.0, 2.0).expect("a rectangle"),
+        note: Some(note("qzkNoteRegion")),
+        tone: Tone::Note,
+    })
+    .expect("adds");
+    let stroke = Stroke::new(
+        on,
+        &[at(0.1, 0.1), at(3.9, 0.1), at(3.9, 1.9), at(0.1, 1.9)],
+        true,
+    )
+    .expect("a stroke")
+    .with_note(note("qzkNoteStroke"));
+    shown.add("Stroke", &stroke);
+    a.add_user(AnnotationKind::Stroke(stroke)).expect("adds");
+    a.add_user(AnnotationKind::Arrow {
+        from: Anchor::Item(id(APP_TWO)),
+        to: Anchor::Point {
+            on,
+            at: at(1.0, 1.0),
+        },
+        note: Some(note("qzkNoteArrow")),
+    })
+    .expect("adds");
+    a.add_user(AnnotationKind::Text {
+        on,
+        at: at(2.0, 2.0),
+        text: note("qzkNoteText"),
+    })
+    .expect("adds");
+    a.add_assistant(
+        AnnotationKind::Item {
+            item: target.clone(),
+            note: Some(note("qzkNoteAssistant")),
+            tone: Tone::Move,
+        },
+        Some(ProposalId::from_bytes([7; 32])),
+    )
+    .expect("adds");
+    shown.add("Annotations", &a);
+    for l in a.layers() {
+        shown.add("Layer", l);
+        shown.add("Author", &l.author());
+        for m in l.marks() {
+            shown.add("Annotation", m);
+            let kind = m.kind().expect("bound");
+            shown.add("AnnotationKind", kind);
+            match kind {
+                AnnotationKind::Arrow { from, to, .. } => {
+                    shown.add("Anchor", from);
+                    shown.add("Anchor", to);
+                }
+                AnnotationKind::Item {
+                    item,
+                    note: Some(n),
+                    ..
+                } => {
+                    shown.add("Note", n);
+                    shown.add("ItemRef", &ItemRef::of(item));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(matches!(
+        a.layers()[2].author(),
+        Author::Assistant { proposal: Some(_) }
+    ));
+    shown.add("Surface", &on);
+    shown.add("Surface", &Surface::Dock);
+
+    let resolution = a.resolve(&w.base);
+    shown.add("Resolution", &resolution);
+    assert!(!resolution.live().is_empty() && !resolution.orphans().is_empty());
+    for r in resolution.live() {
+        shown.add("Resolved", r);
+    }
+    for o in resolution.orphans() {
+        shown.add("Orphan", o);
+    }
+    let context: AnnotationContext = a.context(&w.base, &ContextLimits::default());
+    shown.add("AnnotationContext", &context);
+
+    shown.add("Geometry", &geometry);
+    for s in geometry.slots() {
+        shown.add("Slot", s);
+    }
+    shown.add("Hit", &geometry.hit(at(0.5, 0.5)));
+    shown.add("Hit", &geometry.hit(at(0.0, 32.0)));
+
+    let phone = Udid::parse(UDID).expect("a UDID");
+    let bad = Annotations::from_json("{\"version\":2,\"qzk\":[1,\"qzkText\"]}", &phone, &w.base)
+        .expect_err("not a document");
+    shown.add_display("DiskError", &bad);
+    let future = Annotations::from_json("{\"version\":9,\"qzkNew\":1}", &phone, &w.base)
+        .expect_err("a new version");
+    shown.add_display("DiskError version", &future);
+    shown.add_display(
+        "GeometryError",
+        &GeometryError::Unplaceable(tidy_core::PlaceError::PinNotOnPage(target)),
+    );
+    shown.add_display("AnnotError", &AnnotError::NoteTooLong);
+    shown.add_display("StrokeError", &StrokeError::TooManyPoints);
+
+    // The reveal paths still give the text, so the canaries reached what the oracle read.
+    let json = context.to_json();
+    for text in [APP_ONE, "qzkNoteOne", "qzkNoteText", "qzkNoteAssistant"] {
+        assert!(json.contains(text), "the context shows {text}: {json}");
+    }
+    let stored = a.to_json(&phone, &w.base).expect("under the cap");
+    assert!(stored.contains("qzkNoteStroke"));
+    assert!(!stored.contains(UDID), "the stored form names no UDID");
+    // On the draft, a page of the base has other content: its marks do not bind, and keep their
+    // stored form, notes included.
+    let unbound = Annotations::from_json(&stored, &phone, &w.draft).expect("reads");
+    assert!(
+        unbound.iter().any(|(_, m)| m.kind().is_none()),
+        "a mark is unbound"
+    );
+    shown.add("Annotations unbound", &unbound);
+}
+
 /// The change list, the names for it, and a replay that lands and one that is refused.
 fn change_list(shown: &mut Shown, w: &World) -> (ChangeSet, Names) {
     let changes = diff(&w.base, &w.draft);
@@ -1471,6 +1669,7 @@ fn no_debug_or_display_text_of_core_shows_text_of_the_phone() {
     let verdict = readback(&mut shown, &mut w);
     let said = error_paths(&mut shown, &mut w);
     apply_path(&mut shown, &w, rejection.clone());
+    annotation_path(&mut shown, &w);
 
     shown.assert_clean();
     shown.assert_every_type_checked(&core_api());

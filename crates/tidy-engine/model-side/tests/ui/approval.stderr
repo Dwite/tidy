@@ -1,0 +1,5 @@
+error[E0599]: no associated function or constant named `of` found for struct `Approval` in the current scope
+ --> tests/ui/approval.rs:3:28
+  |
+3 |     tidy_engine::Approval::of(udid, session)
+  |                            ^^ associated function or constant not found in `Approval`

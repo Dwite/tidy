@@ -14,7 +14,8 @@ path = "src/main.rs"
 [dependencies]
 rune.workspace = true
 tidy-core = { path = "../tidy-core" }
-tidy-engine = { path = "../tidy-engine" }
+# The human side: the app mints approvals and runs writes (`human-gate`, O§9).
+tidy-engine = { path = "../tidy-engine", features = ["human-gate"] }
 tidy-sim = { path = "../tidy-sim" }
 bytes.workspace = true
 getrandom = "0.4"

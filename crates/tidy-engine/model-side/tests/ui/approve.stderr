@@ -1,0 +1,13 @@
+error[E0425]: cannot find type `HumanTools` in crate `tidy_engine`
+ --> tests/ui/approve.rs:3:26
+  |
+3 |     human: &tidy_engine::HumanTools<(), (), ()>,
+  |                          ^^^^^^^^^^ not found in `tidy_engine`
+  |
+note: found an item that was configured out
+ --> $WORKSPACE/crates/tidy-engine/src/lib.rs
+  |
+  | #[cfg(feature = "human-gate")]
+  |       ---------------------- the item is gated behind the `human-gate` feature
+  | pub use tools::{ApplyError, Grant, HumanTools, WriteSettings};
+  |                                    ^^^^^^^^^^

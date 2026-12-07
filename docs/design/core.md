@@ -6,7 +6,7 @@ Status: chosen 2026-11-30. Base = [core-opus.md](core-opus.md) (cited `O§N`). T
 
 - It gives exact types, a transition table, and an 18-PR order with a check for each PR. Codex gives rules but fewer interfaces.
 - The device trait returns raw bytes for state and inventory (`O§8`), so the sim exercises tidy's real decoders.
-- The `human-gate` feature plus isolated `cargo check -p tidy-mcp` / `-p tidy-chat` plus `trybuild` (`O§9`) is a compile-time proof that model surfaces cannot approve. Codex states the rule but has no proof.
+- The `human-gate` feature plus isolated `cargo check -p tidy-mcp` / `-p tidy-chat` plus `trybuild` (`O§9`) is a compile-time proof, in an isolated build of each model crate, that model surfaces cannot approve or send (`scripts/model-side-guard.sh`). Codex states the rule but has no proof.
 - `Vec<Arc<Page>>` structural sharing makes edit, undo and diff cheap (`O§12`).
 
 ## Grafts from Codex (these override the base)
