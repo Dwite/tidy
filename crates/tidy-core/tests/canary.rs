@@ -187,6 +187,7 @@ const COVERED: &[&str] = &[
     "RawReply",
     "RawReply legacy",
     "Readback",
+    "Rebased",
     "Record",
     "Refusal",
     "Rejection",
@@ -359,6 +360,7 @@ const SAFE: &[(&str, &str)] = &[
     ("Transport", "fixed words"),
     ("Unproven", "fixed words"),
     ("Unverifiable", "fixed words"),
+    ("Written", "a fieldless enum"),
     ("Validator", "no Debug and no Display"),
     ("WebItemRemoval", "fixed words"),
     ("WidgetSize", "fixed words"),
@@ -1205,6 +1207,13 @@ fn change_list(shown: &mut Shown, w: &World) -> (ChangeSet, Names) {
         "the phone changed the draft's page"
     );
     shown.add("replay conflicts", &merged);
+    let (mut again, _) = Session::read(&edited, w.grid.clone(), &Looks::new()).expect("decodes");
+    shown.add(
+        "Rebased",
+        &again
+            .reread_keeping_edits(&w.source, w.grid.clone())
+            .expect("rebases"),
+    );
     for c in &merged.conflicts {
         shown.add("Conflict", c);
         shown.add("Lost", &c.lost);
@@ -1547,7 +1556,11 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
         &BackupId::parse("qzk/phone").expect_err("not a file name"),
     );
     // The offer lifecycle: ids and hashes only.
-    let changed = [intent.clone(), Record::Changed { seen: target }];
+    let seen = tidy_core::PhoneRead {
+        content: target,
+        grid: w.grid.digest(),
+    };
+    let changed = [intent.clone(), Record::Changed { seen }];
     let state = tidy_core::OfferState::of(&changed);
     shown.add("OfferState", &state);
     let offer = state.open().expect("an open offer").clone();
@@ -1555,7 +1568,10 @@ fn apply_path(shown: &mut Shown, w: &World, rejection: Rejection) {
     shown.add("OfferKey", &offer.key);
     let event = tidy_core::OfferEvent::Restore {
         key: offer.key,
-        phone: Some(before),
+        phone: Some(tidy_core::PhoneRead {
+            content: before,
+            ..seen
+        }),
     };
     shown.add("OfferEvent", &event);
     let drift = tidy_core::offer::next(&state, event).expect_err("the phone changed");

@@ -28,7 +28,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::change::{Conflict, ConflictReason, refused, replay};
+use crate::change::{Conflict, ConflictReason, Lost, Replayed, diff, refused, replay};
 use crate::compare::{
     Mismatch, ReadbackPolicy, Site, TargetHeld, Unverifiable, Verdict, WriteFacts, compare,
 };
@@ -59,6 +59,17 @@ impl Source {
             notes: notes.to_vec(),
         }
     }
+}
+
+/// What [`Session::reread_keeping_edits`] did with the draft over a new read.
+#[derive(Debug)]
+pub struct Rebased {
+    /// The notes of the decode.
+    pub notes: Vec<DecodeNote>,
+    /// The edits the new draft does not keep.
+    pub conflicts: Vec<Conflict>,
+    /// Undo steps that could not stay apart over the new read: each joined the step after it.
+    pub folded: usize,
 }
 
 /// The layout of one phone while it is edited. See the module docs.
@@ -148,8 +159,11 @@ impl Session {
     /// (see [`ConflictReason`]). When the rest does not merge safely without them, no edit is kept
     /// and every edit is a conflict. Nothing is guessed.
     ///
-    /// The edits are one undo step: undo goes to the new base, and redo is cleared. With no edits
-    /// the draft is the new base.
+    /// Each undo step of the draft is replayed onto the new read the same way, oldest first, and
+    /// stays its own step when its replay drops no edit the draft's own replay keeps and keeps
+    /// none it drops. A step that cannot be kept apart joins the next one, and
+    /// [`Rebased::folded`] counts it, so the app can name it. Undo walks the kept steps back to
+    /// the new base, and redo is cleared. With no edits the draft is the new base.
     ///
     /// Keys: pages and folders of the draft that the phone does not have (the draft made them)
     /// keep the keys the draft gave them. Pages and folders of the new base match the old base
@@ -166,26 +180,72 @@ impl Session {
         &mut self,
         reply: &RawReply,
         grid: Arc<Grid>,
-    ) -> Result<(Vec<DecodeNote>, Vec<Conflict>), DecodeError> {
+    ) -> Result<Rebased, DecodeError> {
         self.observe();
         if reply.bytes() == self.source.reply.bytes() && *grid == *self.source.grid {
-            return Ok((self.source.notes.clone(), Vec::new()));
+            return Ok(Rebased {
+                notes: self.source.notes.clone(),
+                conflicts: Vec::new(),
+                folded: 0,
+            });
         }
         let old = self.base.clone();
+        let steps = self.history.steps().to_vec();
         let draft = self.history.layout().clone();
         let notes = self.decode_base(reply, grid)?;
-        let conflicts = match replay(&old, &draft, &self.base) {
-            Ok(r) => {
-                if r.layout != self.base {
-                    self.history.push(r.layout);
+        let (conflicts, folded) = match replay(&old, &draft, &self.base) {
+            Ok(last) => {
+                let folded = if last.layout == self.base {
+                    0
+                } else {
                     self.revision += 1;
-                }
-                r.conflicts
+                    self.replay_steps(&old, &steps, &last)
+                };
+                (last.conflicts, folded)
             }
             // A view-only layout takes no edit: the new base, or an old base with no edits.
-            Err(e) => refused(&old, &draft, &self.base, &ConflictReason::Refused(e)),
+            Err(e) => (
+                refused(&old, &draft, &self.base, &ConflictReason::Refused(e)),
+                0,
+            ),
         };
-        Ok((notes, conflicts))
+        Ok(Rebased {
+            notes,
+            conflicts,
+            folded,
+        })
+    }
+
+    /// Push each of `steps` (the undo entries of a draft on `old`, oldest first) replayed onto
+    /// the new base, then `last`, the draft's own replay. A step stays only when its replay drops
+    /// just edits `last` drops too, and keeps none `last` drops: undo then never shows an edit
+    /// the draft lost, nor loses one it kept. Returns how many steps joined the next one.
+    fn replay_steps(&mut self, old: &Layout, steps: &[Layout], last: &Replayed) -> usize {
+        let mut folded = 0;
+        for step in steps {
+            let Ok(r) = replay(old, step, &self.base) else {
+                folded += 1;
+                continue;
+            };
+            if &r.layout == self.history.layout() {
+                continue;
+            }
+            let edits = diff(old, step);
+            let fits = r.conflicts.iter().all(|c| last.conflicts.contains(c))
+                && last.conflicts.iter().all(|c| {
+                    r.conflicts.contains(c)
+                        || !matches!(&c.lost, Lost::Change(ch) if edits.changes().contains(ch))
+                });
+            if fits {
+                self.history.push(r.layout);
+            } else {
+                folded += 1;
+            }
+        }
+        if &last.layout != self.history.layout() {
+            self.history.push(last.layout.clone());
+        }
+        folded
     }
 
     /// Compare the read a write left on the phone with the draft, the target of that write.
@@ -320,6 +380,12 @@ impl Session {
     /// The reply [`Session::base`] was decoded from.
     pub fn base_reply(&self) -> &RawReply {
         &self.source.reply
+    }
+
+    /// What the last read of the phone showed: the base's reply and the grid it was read on.
+    /// The state an approval of this session's draft is planned on.
+    pub fn observed(&self) -> crate::journal::PhoneRead {
+        crate::journal::PhoneRead::of(&self.source.reply, &self.source.grid)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -547,9 +613,10 @@ mod tests {
             .unwrap();
         let held = v.held().unwrap().clone();
         // The phone still has one page: the write did not land. Same bytes as the base.
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&reply(&[&[1, 2, 3]]), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_eq!(conflicts, vec![]);
         assert_eq!(s.layout().pages().len(), 2, "the draft is kept");
         assert!(s.can_undo(), "the history is kept");
@@ -608,9 +675,10 @@ mod tests {
         assert!(s.layout().pages()[1].lock().is_some());
         let p1 = s.layout().pages()[0].key();
         s.move_item(&id(2), on_page(p1, 0)).unwrap();
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&work_reply(YX), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_eq!(conflicts, vec![]);
         assert_eq!(tile_ids(s.layout(), 0), [id(2), id(1)]);
         assert_eq!(malformed_keys(s.base()), ["y", "x"]);
@@ -729,20 +797,73 @@ mod tests {
         s.move_item(&id(1), on_page(p2, 0)).unwrap();
         s.move_to_new_page(&id(5), 2).unwrap();
         // The phone got app 9 on page 3 meanwhile.
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(
                 &reply(&[&[1, 2, 3], &[4, 5], &[9, 6, 7]]),
                 Arc::new(Grid::default()),
             )
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_eq!(conflicts, vec![]);
         assert_eq!(tile_ids(s.layout(), 0), [id(2), id(3)]);
         assert_eq!(tile_ids(s.layout(), 1), [id(1), id(4)]);
         assert_eq!(tile_ids(s.layout(), 2), [id(5)]);
         assert_eq!(tile_ids(s.layout(), 3), [id(9), id(6), id(7)]);
-        // The base is what the phone sent, and one undo gets back to it.
+        // The base is what the phone sent, and one undo per edit gets back to it.
         assert_eq!(tile_ids(s.base(), 2), [id(9), id(6), id(7)]);
-        assert!(s.can_undo());
+        assert!(s.undo());
+        assert_eq!(tile_ids(s.layout(), 1), [id(1), id(4), id(5)]);
+        assert!(s.undo());
+        assert_eq!(s.layout(), s.base());
+        assert!(!s.can_undo());
+    }
+
+    /// P1-3 (r6): each edit stays its own undo step over a new read of the phone.
+    #[test]
+    fn each_edit_stays_its_own_undo_step() {
+        let mut s = read(&[&[1, 2, 3], &[4, 5, 8], &[6, 7]]);
+        let p3 = s.layout().pages()[2].key();
+        s.move_item(&id(4), on_page(p3, 0)).unwrap();
+        s.move_item(&id(5), on_page(p3, 0)).unwrap();
+        // The phone swapped apps 1 and 2 meanwhile.
+        s.reread_keeping_edits(
+            &reply(&[&[2, 1, 3], &[4, 5, 8], &[6, 7]]),
+            Arc::new(Grid::default()),
+        )
+        .unwrap();
+        assert_eq!(tile_ids(s.layout(), 2), [id(5), id(4), id(6), id(7)]);
+        assert!(s.undo());
+        assert_eq!(tile_ids(s.layout(), 1), [id(5), id(8)]);
+        assert_eq!(tile_ids(s.layout(), 2), [id(4), id(6), id(7)]);
+        assert!(s.undo());
+        assert_eq!(s.layout(), s.base());
+        assert_eq!(tile_ids(s.layout(), 0), [id(2), id(1), id(3)]);
+        assert!(!s.can_undo());
+    }
+
+    /// P1-3 (r6): a step whose replay would lose an edit the draft keeps cannot stay apart.
+    /// It joins the next step, and the count names it.
+    #[test]
+    fn a_step_that_cannot_stay_apart_is_counted() {
+        let mut s = read(&[&[1, 2, 3], &[4, 5], &[6, 7]]);
+        let (p1, p2, p3) = (
+            s.layout().pages()[0].key(),
+            s.layout().pages()[1].key(),
+            s.layout().pages()[2].key(),
+        );
+        s.move_item(&id(7), on_page(p3, 0)).unwrap();
+        s.move_item(&id(1), on_page(p2, 0)).unwrap();
+        s.move_item(&id(1), on_page(p1, 0)).unwrap();
+        // The phone swapped apps 2 and 3. Over it, the middle step shows app 1 twice.
+        let r = s
+            .reread_keeping_edits(
+                &reply(&[&[1, 3, 2], &[4, 5], &[6, 7]]),
+                Arc::new(Grid::default()),
+            )
+            .unwrap();
+        assert_eq!(r.conflicts, vec![]);
+        assert_eq!(r.folded, 1);
+        assert_eq!(tile_ids(s.layout(), 2), [id(7), id(6)]);
         assert!(s.undo());
         assert_eq!(s.layout(), s.base());
         assert!(!s.can_undo());
@@ -755,12 +876,13 @@ mod tests {
         s.move_item(&id(3), on_page(p1, 0)).unwrap();
         s.move_item(&id(7), on_page(p3, 0)).unwrap();
         // The phone got app 9 on page 1.
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(
                 &reply(&[&[1, 2, 3, 9], &[4, 5], &[6, 7]]),
                 Arc::new(Grid::default()),
             )
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_eq!(conflicts.len(), 1);
         assert_eq!(
             conflicts[0].reason,
@@ -777,9 +899,10 @@ mod tests {
         s.move_item(&id(3), on_page(p2, 0)).unwrap();
         s.move_item(&id(1), on_page(p2, 0)).unwrap();
         // The phone lost app 3. Page 2 alone would show app 1 twice.
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&reply(&[&[1, 2], &[4, 5]]), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_eq!(conflicts.len(), 2);
         assert_eq!(s.layout(), s.base());
     }
@@ -794,9 +917,10 @@ mod tests {
             crate::item::Tile::Folder(f) => f.key(),
             other => panic!("{other:?}"),
         };
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&reply(&[&[1, 2, 3, 4]]), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_eq!(conflicts, vec![]);
         assert_eq!(s.layout().pages().len(), 2);
         assert_eq!(s.layout().pages()[1].key(), draft_page);
@@ -816,9 +940,10 @@ mod tests {
         let p1 = s.layout().pages()[0].key();
         s.from_library(icon, on_page(p1, 0)).unwrap();
         s.to_library(&id(2)).unwrap();
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&reply(&[&[1, 2, 3]]), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_eq!(conflicts, vec![]);
         assert_eq!(tile_ids(s.layout(), 0), [id(3), id(1)]);
     }
@@ -841,9 +966,10 @@ mod tests {
             .unwrap();
         s.to_library(&id(4)).unwrap();
         // The phone shows app 3 twice and app 4 twice. Decode gives each copy an anonymous id.
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&reply(&[&[1, 2, 3, 3], &[4, 4]]), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_ne!(conflicts, vec![]);
         assert!(
             conflicts
@@ -871,9 +997,10 @@ mod tests {
         // 16 pages: over the page limit, so the layout is view-only.
         let many: Vec<Vec<u32>> = (1..=16).map(|n| vec![n]).collect();
         let many: Vec<&[u32]> = many.iter().map(Vec::as_slice).collect();
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&reply(&many), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_eq!(conflicts.len(), 1);
         assert!(matches!(
             conflicts[0].reason,
@@ -902,9 +1029,10 @@ mod tests {
     #[test]
     fn no_edits_make_the_draft_the_new_base() {
         let mut s = read(&[&[1, 2, 3]]);
-        let (_, conflicts) = s
+        let conflicts = s
             .reread_keeping_edits(&reply(&[&[1, 2, 3, 4]]), Arc::new(Grid::default()))
-            .unwrap();
+            .unwrap()
+            .conflicts;
         assert_eq!(conflicts, vec![]);
         assert_eq!(s.layout(), s.base());
         assert!(!s.can_undo());

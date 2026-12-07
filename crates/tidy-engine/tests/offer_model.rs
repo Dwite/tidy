@@ -6,6 +6,8 @@
 //! shown (also a stale one), "keep the phone as it is", recovery, and an edit made on the phone.
 //! An apply or a Restore stops as a crash would after any of its effects; a recovery dies after
 //! any of its journal lines (later lines are never written, and what it returned is never shown).
+//! A step may also change the phone's grid only (review r3 of PR 16): the same icon lists on
+//! another column count are another phone state.
 //!
 //! The oracle uses no engine or offer code. It reads the journal lines raw (the codec only), the
 //! sim's own state, and the order in which it started the writes. After every step it checks:
@@ -18,7 +20,7 @@
 //!    (restored), or an apply started after the offer's apply that verified (superseded); and
 //!    an offer with such a reason holds its decision;
 //! 3. a Restore sends only when, right before it, the offer's journal holds it open and the
-//!    phone holds the offer's `seen`;
+//!    phone holds the offer's `seen`, content and grid;
 //! 4. a Restore never sends after a later apply on the phone verified;
 //! 5. a journal holds at most one decision line; recovery never sends; a keep never reads or
 //!    sends.
@@ -42,7 +44,10 @@ use bytes::Bytes;
 use common::{Bench, Dying, SimPhone, edit_move, phone, session};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
-use tidy_core::{ApplyConfig, ContentDigest, Decision, Ended, Outcome, RawReply, Record, Udid};
+use tidy_core::{
+    ApplyConfig, ContentDigest, Decision, Ended, Grid, Outcome, PhoneRead, RawMetrics, RawReply,
+    Record, Udid,
+};
 use tidy_engine::{ApplyId, Journals, Recovered, Report, RestoreOffer, Stores};
 use tidy_sim::{Quirks, SimDevice};
 
@@ -89,6 +94,8 @@ enum Step {
         die_after: Option<usize>,
     },
     Edit,
+    /// The phone's grid goes from 4 columns to 5 or back; the icon lists stay.
+    Grid,
 }
 
 fn arb_fault() -> impl Strategy<Value = Fault> {
@@ -114,6 +121,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         3 => prop_oneof![2 => Just(None), 1 => (0usize..4).prop_map(Some)]
             .prop_map(|die_after| Step::Recover { die_after }),
         1 => Just(Step::Edit),
+        1 => Just(Step::Grid),
     ]
 }
 
@@ -128,6 +136,15 @@ fn an_icon_leaves(d: &mut SimDevice) {
     {
         page.slots.pop();
     }
+}
+
+/// The phone's grid turns between 4 and 5 columns. Nothing else changes.
+fn the_grid_turns(d: &mut SimDevice) {
+    let g = d.state().grid;
+    let cols = if g.cols() == 4 { 5 } else { 4 };
+    d.state_mut().grid =
+        tidy_sim::model::Grid::new(cols, g.rows(), g.dock(), g.folder_cols(), g.folder_rows())
+            .unwrap();
 }
 
 /// Another writer moves an app from the last page of icons to the first page.
@@ -161,13 +178,13 @@ struct Lines {
     /// No end line yet (an `ending` line does not close the journal).
     pending: bool,
     /// The `changed` line's `seen`, with the intent's state before.
-    changed: Option<(ContentDigest, ContentDigest)>,
+    changed: Option<(ContentDigest, PhoneRead)>,
     decisions: Vec<Decision>,
     end: Option<Ended>,
 }
 
 impl Lines {
-    fn open(&self) -> Option<(ContentDigest, ContentDigest)> {
+    fn open(&self) -> Option<(ContentDigest, PhoneRead)> {
         self.changed.filter(|_| self.decisions.is_empty())
     }
 }
@@ -184,7 +201,7 @@ struct World {
     /// Offers whose Restore found the phone already restored (no journal says so).
     already: BTreeSet<ApplyId>,
     /// Every offer the user was ever shown: its apply, the state before and `seen`.
-    shown: BTreeMap<ApplyId, (ContentDigest, ContentDigest)>,
+    shown: BTreeMap<ApplyId, (ContentDigest, PhoneRead)>,
     /// The offers the user holds, to approve or keep.
     held: Vec<RestoreOffer>,
 }
@@ -219,12 +236,13 @@ impl World {
         self.p.udid()
     }
 
-    /// The phone's content now, from the sim's own state: no read is recorded.
-    fn phone_now(&self) -> ContentDigest {
-        let bytes = self.p.sim().device_mut().get_icon_state();
-        RawReply::parse(Bytes::from(bytes))
-            .unwrap()
-            .content_digest()
+    /// The phone's state now, content and grid, from the sim's own state: no read is recorded.
+    fn phone_now(&self) -> PhoneRead {
+        let mut sim = self.p.sim();
+        let reply = RawReply::parse(Bytes::from(sim.device_mut().get_icon_state())).unwrap();
+        let metrics = RawReply::parse(Bytes::from(sim.device_mut().metrics())).unwrap();
+        let grid = Grid::from_metrics(&RawMetrics::new(metrics)).unwrap();
+        PhoneRead::of(&reply, &grid)
     }
 
     /// The lines of `a`'s journal; none when it has no journal (a write that never began one).
@@ -322,7 +340,7 @@ impl World {
     /// Invariant 2 after a recovery that completed: every shown offer that no decision line
     /// closed is offered again, with the same key; a closed one is not.
     fn recovered(&mut self, rec: Vec<Recovered>) -> Result<(), TestCaseError> {
-        let offered: BTreeMap<ApplyId, (ContentDigest, ContentDigest)> = rec
+        let offered: BTreeMap<ApplyId, (ContentDigest, PhoneRead)> = rec
             .iter()
             .filter_map(|r| r.offer.as_ref())
             .map(|o| (o.source().clone(), (o.backup_content(), o.seen())))
@@ -535,6 +553,7 @@ impl World {
             Step::Keep { pick } => self.keep(pick)?,
             Step::Recover { die_after } => self.recover(die_after).await?,
             Step::Edit => someone_moves_an_app(self.p.sim().device_mut()),
+            Step::Grid => the_grid_turns(self.p.sim().device_mut()),
         }
         self.decisions_have_reasons()
     }

@@ -51,6 +51,7 @@ mod transform;
 pub mod untrusted;
 pub mod validate;
 pub mod wire;
+pub mod written;
 
 pub use annot::{
     Anchor, AnnotError, Annotation, AnnotationContext, AnnotationKind, Annotations, Author,
@@ -93,7 +94,7 @@ pub use item::{
 pub use journal::{
     ApplyId, BackupId, BadApplyId, BadBackupId, Decision, Ended, JournalError, Observed, Pending,
     PhoneRead, Readback, Record, WriteKind, append_point, begins_journal, closing, decode_journal,
-    pending, reconcile,
+    pending, reconcile, unended,
 };
 pub use layout::{
     DEVICE_MAX_PAGES, Grid, GridDigest, GridSource, Layout, LayoutError, MAX_PLACES, Page,
@@ -108,7 +109,7 @@ pub use payload::{KeepRule, SelfCheckError};
 pub use pins::{PagePins, PinBook, PinBookError};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{ContentDigest, DecodeLimits, RawDict, RawError, RawMessage, RawReply};
-pub use session::Session;
+pub use session::{Rebased, Session};
 pub use settle::{SettlePolicy, SettleWindow, judge};
 pub use text::PrivateText;
 pub use untrusted::{Shown, shown};
@@ -120,3 +121,4 @@ pub use wire::{
     frame_set_icon_state, normalize_dates,
 };
 pub use wire::{WriteLimits, frame_within};
+pub use written::Written;

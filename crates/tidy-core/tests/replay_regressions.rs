@@ -111,7 +111,10 @@ fn merge_text(
     let before = session.layout().clone();
     edit(&mut session);
     let names = Names::for_layouts(&before, session.layout());
-    let (_, conflicts) = session.reread_keeping_edits(phone, grid()).unwrap();
+    let conflicts = session
+        .reread_keeping_edits(phone, grid())
+        .unwrap()
+        .conflicts;
     let text = conflicts.iter().map(|c| c.describe(&names)).collect();
     ((session, conflicts), text)
 }
@@ -549,7 +552,7 @@ fn round_4_finding_5_a_reread_of_the_same_bytes_keeps_the_draft() {
     let mut s = read(&base);
     s.move_item(&id("a"), at(Container::Dock, 0)).unwrap();
     let draft = s.layout().clone();
-    let (_, conflicts) = s.reread_keeping_edits(&base, grid()).unwrap();
+    let conflicts = s.reread_keeping_edits(&base, grid()).unwrap().conflicts;
     assert_eq!(conflicts, vec![]);
     assert_eq!(s.layout(), &draft);
 }

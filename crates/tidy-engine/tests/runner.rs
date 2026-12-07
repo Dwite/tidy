@@ -1993,7 +1993,10 @@ async fn review3_the_difference_and_restore_offer_describe_the_same_read() {
         .unwrap();
     assert_eq!(r.outcome, CHANGED);
     assert!(r.difference().is_empty(), "the final read saw the old name");
-    assert_eq!(r.restore_offer().unwrap().seen(), p.peek().content_digest());
+    assert_eq!(
+        r.restore_offer().unwrap().seen().content,
+        p.peek().content_digest()
+    );
     assert_eq!(p.send_calls(), 1);
 }
 
@@ -2491,7 +2494,7 @@ async fn p17_a_refused_restore_keeps_the_offer_and_never_refreshes_it() {
     assert!(rec[0].closed, "an open offer blocks no write");
     let offer = rec.into_iter().next().unwrap().offer.unwrap();
     assert_eq!(offer.seen(), seen, "the state shown with the offer");
-    assert_ne!(seen, session(&p).await.base_reply().content_digest());
+    assert_ne!(seen, session(&p).await.observed());
     assert!(!offer.pins_known());
     let r = b.restore(&p, offer).await;
     assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
@@ -2599,4 +2602,87 @@ async fn p17_a_recovered_restore_closes_its_offer() {
     assert!(rec[0].offer.is_none());
     decided(&b, &p, &source, tidy_core::Decision::Restored);
     assert_eq!(b.recover(&p).await, vec![]);
+}
+
+/// The phone's grid turns between 4 and 5 columns; the icon lists stay.
+fn the_grid_turns(d: &mut SimDevice) {
+    let g = d.state().grid;
+    let cols = if g.cols() == 4 { 5 } else { 4 };
+    d.state_mut().grid =
+        tidy_sim::model::Grid::new(cols, g.rows(), g.dock(), g.folder_cols(), g.folder_rows())
+            .unwrap();
+}
+
+/// Review r3 of PR 16, P1-1: the offer showed the phone on 4 columns. The phone goes to 5
+/// columns with the same icon lists: another state. The Restore sends nothing.
+#[tokio::test(start_paused = true)]
+async fn p16r3_a_restore_refuses_a_grid_only_change() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let offer = offer_after_a_side_effect(&p, &b).await;
+    let seen = offer.seen();
+    the_grid_turns(p.sim().device_mut());
+    assert_eq!(
+        p.peek().content_digest(),
+        seen.content,
+        "the same icon lists"
+    );
+    let sends = p.send_calls();
+    let r = b.restore(&p, offer).await;
+    assert_eq!(r.outcome, Outcome::Aborted(AbortReason::Drift));
+    assert_eq!(p.send_calls(), sends);
+    let offer = b.recover(&p).await.into_iter().find_map(|r| r.offer);
+    assert_eq!(offer.map(|o| o.seen()), Some(seen), "the offer stays");
+}
+
+/// Review r3 of PR 16: an approval binds the grid it was planned on. The phone goes to 5
+/// columns after the approval; nothing is sent.
+#[tokio::test(start_paused = true)]
+async fn p16r3_an_approval_binds_its_grid() {
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    let approved = tidy_engine::Approval::of(&p.udid(), &s);
+    assert_eq!(approved.base(), s.observed());
+    the_grid_turns(p.sim().device_mut());
+    let r = Bench::new().run(&p, &mut s).await;
+    assert!(matches!(r.outcome, Outcome::Aborted(_)), "{:?}", r.outcome);
+    assert_eq!(p.send_calls(), 0);
+}
+
+/// Review r3 of PR 16, P2-3: the report names how each read of the window was judged, so the
+/// app can describe the read history behind `Changed`.
+#[tokio::test(start_paused = true)]
+async fn p16r3_the_report_names_each_read_of_the_window() {
+    let p = phone(Quirks::ios27_2());
+    let b = Bench::new();
+    let r = side_effect_report(&p, &b).await;
+    assert_eq!(r.reads().len(), 2, "{:?}", r.reads());
+    assert!(
+        r.reads().iter().all(|s| *s == tidy_core::Seen::Mismatch),
+        "{:?}",
+        r.reads()
+    );
+    let last = r.last_read().expect("the window's last read");
+    assert_eq!(last, r.restore_offer().unwrap().seen());
+
+    let p = phone(Quirks::ios27_2());
+    let mut s = drafted(&p).await;
+    let r = Bench::new().run(&p, &mut s).await;
+    assert!(
+        matches!(r.outcome, Outcome::Verified { .. }),
+        "{:?}",
+        r.outcome
+    );
+    assert!(
+        r.reads()
+            .iter()
+            .all(|s| matches!(s, tidy_core::Seen::Match { .. })),
+        "{:?}",
+        r.reads()
+    );
+    assert_eq!(
+        r.last_read(),
+        Some(s.observed()),
+        "the session took the last read"
+    );
 }
