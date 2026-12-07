@@ -233,7 +233,7 @@ async fn request_apply_raises_the_approval_event_and_sends_nothing() {
     let out = w.requests()[3]
         .output_of("c3")
         .expect("request_apply's answer");
-    assert_eq!(out["state"], "pending");
+    assert_eq!(out["state"]["state"], "pending");
 }
 
 /// A strict tool's model fills an optional property with `null`: tidy takes it as absent.
@@ -893,7 +893,7 @@ async fn the_chat_crate_has_no_way_to_approve() {
         "{events:?}"
     );
     let status = w.requests()[4].output_of("c4").unwrap();
-    assert_eq!(status["state"], "pending");
+    assert_eq!(status["state"]["state"], "pending");
     assert_eq!(w.phone.sends(), 0);
     let _: &ApprovalQueue = &w.queue;
 }

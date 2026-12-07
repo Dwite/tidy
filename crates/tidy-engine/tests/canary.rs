@@ -100,6 +100,7 @@ const SAFE: &[(&str, &str)] = &[
     ("Stores", "no Debug and no Display"),
     // Tool views: JSON for a model, with app ids and folder names in it as data (O§9).
     ("AnnotationContext", "no Debug and no Display"),
+    ("BackupList", "no Debug and no Display"),
     ("BackupView", "no Debug and no Display"),
     ("EditOp", "no Debug and no Display"),
     ("GridView", "no Debug and no Display"),

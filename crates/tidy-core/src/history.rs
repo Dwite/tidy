@@ -44,6 +44,11 @@ impl History {
         !self.redo.is_empty()
     }
 
+    /// The undo entries, oldest first: the layouts undo walks back through.
+    pub(crate) fn steps(&self) -> &[Layout] {
+        &self.undo
+    }
+
     /// Run an edit. On `Ok` the result becomes current, the old layout goes on the undo stack and
     /// the redo stack is cleared. On `Err` nothing changes.
     pub fn apply<E>(

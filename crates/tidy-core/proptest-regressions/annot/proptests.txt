@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e862093a48933909aa5138223b110f62753bb304380d3168f2ffcf6fb2a2446a # shrinks to a = Annotations { layers: [Layer { id: LayerId(1), author: User, marks: [Annotation { id: MarkId(1), body: Bound(Whole { on: Dock, note: None, tone: Note }) }, Annotation { id: MarkId(2), body: Bound(Arrow { from: Item(Folder(FolderKey(2))), to: Item(Display(DisplayId(<1 bytes>))), note: None }) }], visible: true }, Layer { id: LayerId(2), author: Assistant { proposal: None }, marks: [], visible: true }], next_layer: 3, next_mark: 3 }

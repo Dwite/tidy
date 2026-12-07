@@ -52,6 +52,10 @@
 //! the `ending` line and the key of the offer a Restore restores. Older journals are
 //! [`JournalError::UnsupportedVersion`]: a `tidy-journal-7` journal may hold a decision line
 //! for an end that never happened.
+//!
+//! The ninth (`tidy-journal-9`, review r3 of PR 16) names the phone state an offer showed by
+//! content and grid ([`PhoneRead`]): a grid-only change is another state. `tidy-journal-8` and
+//! older are [`JournalError::UnsupportedVersion`].
 
 use std::fmt;
 use std::sync::Arc;
@@ -286,14 +290,14 @@ pub enum Record {
     /// other journals, and before its [`Record::End`]. From this line on, the end is fixed.
     Ending(Ended),
     /// The end of an apply that left the phone in a third state: it opens a Restore offer
-    /// against `seen`, the content of the last read of its complete settle window.
-    Changed { seen: ContentDigest },
+    /// against `seen`, the last read of its complete settle window (content and grid).
+    Changed { seen: PhoneRead },
     /// What closed the offer `offer` of this journal. At most one.
     Decided { decision: Decision, offer: OfferKey },
 }
 
-/// The eighth format: the `ending` line, and the key of the offer a Restore restores.
-const MAGIC: &str = "tidy-journal-8";
+/// The ninth format: the state an offer showed is content and grid ([`PhoneRead`]).
+const MAGIC: &str = "tidy-journal-9";
 
 fn old_version(magic: &str) -> Option<u8> {
     match magic {
@@ -304,6 +308,7 @@ fn old_version(magic: &str) -> Option<u8> {
         "tidy-journal-5" => Some(5),
         "tidy-journal-6" => Some(6),
         "tidy-journal-7" => Some(7),
+        "tidy-journal-8" => Some(8),
         _ => None,
     }
 }
@@ -357,7 +362,7 @@ impl Record {
                 limits,
                 settle,
             } => format!(
-                "{MAGIC} intent {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                "{MAGIC} intent {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
                 kind.word(),
                 source.as_ref().map_or("-", |s| s.apply.as_str()),
                 source
@@ -365,7 +370,10 @@ impl Record {
                     .map_or("-".to_owned(), |s| s.key.before.to_hex()),
                 source
                     .as_ref()
-                    .map_or("-".to_owned(), |s| s.key.seen.to_hex()),
+                    .map_or("-".to_owned(), |s| s.key.seen.content.to_hex()),
+                source
+                    .as_ref()
+                    .map_or("-".to_owned(), |s| s.key.seen.grid.to_hex()),
                 backup.as_str(),
                 hex(payload),
                 before.to_hex(),
@@ -379,12 +387,17 @@ impl Record {
             ),
             Self::End(e) => format!("{MAGIC} end {}", e.word()),
             Self::Ending(e) => format!("{MAGIC} ending {}", e.word()),
-            Self::Changed { seen } => format!("{MAGIC} changed {}", seen.to_hex()),
+            Self::Changed { seen } => format!(
+                "{MAGIC} changed {} {}",
+                seen.content.to_hex(),
+                seen.grid.to_hex()
+            ),
             Self::Decided { decision, offer } => format!(
-                "{MAGIC} decided {} {} {}",
+                "{MAGIC} decided {} {} {} {}",
                 decision.word(),
                 offer.before.to_hex(),
-                offer.seen.to_hex()
+                offer.seen.content.to_hex(),
+                offer.seen.grid.to_hex()
             ),
         };
         format!("{body} #{}\n", sum(&body))
@@ -400,6 +413,7 @@ impl Record {
                 source,
                 offer_before,
                 offer_seen,
+                offer_grid,
                 backup,
                 payload,
                 before,
@@ -416,13 +430,13 @@ impl Record {
                     "restore" => WriteKind::Restore,
                     _ => return None,
                 },
-                source: match (*source, *offer_before, *offer_seen) {
-                    ("-", "-", "-") => None,
-                    (id, before, seen) => Some(OfferSource {
+                source: match (*source, *offer_before, *offer_seen, *offer_grid) {
+                    ("-", "-", "-", "-") => None,
+                    (id, before, seen, grid) => Some(OfferSource {
                         apply: ApplyId::parse(id).ok()?,
                         key: OfferKey {
                             before: ContentDigest::from_hex(before)?,
-                            seen: ContentDigest::from_hex(seen)?,
+                            seen: PhoneRead::from_hex(seen, grid)?,
                         },
                     }),
                 },
@@ -448,14 +462,14 @@ impl Record {
             }),
             [m, "end", e] if *m == MAGIC => Ended::parse(e).map(Self::End),
             [m, "ending", e] if *m == MAGIC => Ended::parse(e).map(Self::Ending),
-            [m, "changed", seen] if *m == MAGIC => Some(Self::Changed {
-                seen: ContentDigest::from_hex(seen)?,
+            [m, "changed", content, grid] if *m == MAGIC => Some(Self::Changed {
+                seen: PhoneRead::from_hex(content, grid)?,
             }),
-            [m, "decided", d, before, seen] if *m == MAGIC => Some(Self::Decided {
+            [m, "decided", d, before, content, grid] if *m == MAGIC => Some(Self::Decided {
                 decision: Decision::parse(d)?,
                 offer: OfferKey {
                     before: ContentDigest::from_hex(before)?,
-                    seen: ContentDigest::from_hex(seen)?,
+                    seen: PhoneRead::from_hex(content, grid)?,
                 },
             }),
             _ => None,
@@ -576,6 +590,23 @@ pub struct Pending {
 /// The pending apply of `records`, or `None` when it ended or never wrote an intent (nothing
 /// left the host).
 pub fn pending(records: &[Record]) -> Option<Pending> {
+    if records.len() > 1 {
+        return None;
+    }
+    intent(records)
+}
+
+/// The intent of a journal that has no end: pending ([`pending`]), or closing, its end fixed by
+/// an `ending` line and not yet written ([`closing`]). Both are open: no new write starts on the
+/// phone until recovery finishes them, and the state their outcome stands for is the intent's.
+pub fn unended(records: &[Record]) -> Option<Pending> {
+    (pending(records).is_some() || closing(records).is_some())
+        .then(|| intent(records))
+        .flatten()
+}
+
+/// The first record as a [`Pending`], when it is an intent.
+fn intent(records: &[Record]) -> Option<Pending> {
     let Some(Record::Intent {
         kind,
         source,
@@ -591,9 +622,6 @@ pub fn pending(records: &[Record]) -> Option<Pending> {
     else {
         return None;
     };
-    if records.len() > 1 {
-        return None;
-    }
     Some(Pending {
         kind: *kind,
         source: source.as_ref().map(|s| s.apply.clone()),
@@ -651,11 +679,31 @@ pub enum Readback {
     Read(PhoneRead),
 }
 
-/// One read of the phone during recovery: the content of the reply and the grid it was read on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What one read of the phone shows: the content of the Home Screen reply and the grid it was
+/// read on. Two reads show the same state only when both are equal: a grid-only change (another
+/// column count, dock size or page cap) is another state. Every decision that binds a phone
+/// state binds this: an approval, a Restore offer's `seen`, and the sheet that shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PhoneRead {
     pub content: ContentDigest,
     pub grid: GridDigest,
+}
+
+impl PhoneRead {
+    /// The state `reply` shows, read on `grid`.
+    pub fn of(reply: &crate::raw::RawReply, grid: &crate::layout::Grid) -> Self {
+        Self {
+            content: reply.content_digest(),
+            grid: grid.digest(),
+        }
+    }
+
+    fn from_hex(content: &str, grid: &str) -> Option<Self> {
+        Some(Self {
+            content: ContentDigest::from_hex(content)?,
+            grid: GridDigest::from_hex(grid)?,
+        })
+    }
 }
 
 /// The outcome of closing `p`, and whether to write it as the journal's end. `false` keeps the
@@ -749,7 +797,10 @@ mod tests {
                 apply: ApplyId::parse("apply-1").unwrap(),
                 key: OfferKey {
                     before: d(2),
-                    seen: d(1),
+                    seen: PhoneRead {
+                        content: d(1),
+                        grid: g(5),
+                    },
                 },
             }),
             backup: BackupId::parse("icon-state-000000000001000.plist").unwrap(),
@@ -857,11 +908,14 @@ mod tests {
 
     const OFFER: OfferKey = OfferKey {
         before: ContentDigest([1; 32]),
-        seen: ContentDigest([9; 32]),
+        seen: PhoneRead {
+            content: ContentDigest([9; 32]),
+            grid: GridDigest([5; 32]),
+        },
     };
 
     fn changed() -> Record {
-        Record::Changed { seen: d(9) }
+        Record::Changed { seen: OFFER.seen }
     }
 
     #[test]
@@ -941,7 +995,18 @@ mod tests {
                 ..OFFER
             },
             OfferKey {
-                seen: d(8),
+                seen: PhoneRead {
+                    content: d(8),
+                    ..OFFER.seen
+                },
+                ..OFFER
+            },
+            // Review r3 of PR 16: the same content on another grid is another offer.
+            OfferKey {
+                seen: PhoneRead {
+                    grid: g(6),
+                    ..OFFER.seen
+                },
                 ..OFFER
             },
         ] {
@@ -996,7 +1061,10 @@ mod tests {
                 apply: ApplyId::parse("apply-1").unwrap(),
                 key: OfferKey {
                     before: d(2),
-                    seen: d(1),
+                    seen: PhoneRead {
+                        content: d(1),
+                        grid: g(5),
+                    },
                 },
             });
         }
@@ -1030,7 +1098,7 @@ mod tests {
     /// of that format after a current intent.
     #[test]
     fn an_older_format_fails_closed() {
-        for old in [5, 6, 7] {
+        for old in [5, 6, 7, 8] {
             assert_eq!(
                 decode_journal(line_of(old, &intent(false)).as_bytes()),
                 Err(JournalError::UnsupportedVersion(old))

@@ -5,7 +5,8 @@
 //! `Session`, which owns the only key allocator. PR 3 adds the canonical form, the fingerprint
 //! and the readback comparator. PR 8 adds the read-only device port. PR 6 adds the inventory
 //! decode, `validate`, `build_payload` and the wire encode. PR 7 adds the pure apply state
-//! machine (`step`), the journal records and their recovery, and the pin book.
+//! machine (`step`), the journal records and their recovery, and the pin book. PR 17 adds the
+//! annotation model (`annot`): marks, hit-testing, the context for a chat, and a stored form.
 
 // These pedantic lints would force an attribute or a doc section on nearly every public item.
 #![allow(
@@ -15,6 +16,7 @@
     clippy::module_name_repetitions
 )]
 
+pub mod annot;
 pub mod apply;
 pub mod backup;
 pub mod canon;
@@ -49,7 +51,14 @@ mod transform;
 pub mod untrusted;
 pub mod validate;
 pub mod wire;
+pub mod written;
 
+pub use annot::{
+    Anchor, AnnotError, Annotation, AnnotationContext, AnnotationKind, Annotations, Author,
+    ContextLimits, ContextScope, DiskError, Geometry, GeometryError, Gone, GridPt, GridRect, Hit,
+    ItemRef, ItemRefError, Layer, LayerId, MarkId, Note, Orphan, ProposalId, Resolution, Resolved,
+    Slot, Stroke, StrokeError, Surface, Tone,
+};
 pub use apply::{
     AbortReason, ApplyConfig, ApplyState, ConfigError, Effect, Event, FailKind, Identity, Lock,
     Looked, Mark, Outcome, PinChange, PinMark, PinStatus, Plan, Recovery, Seen, Sent, Storage,
@@ -85,7 +94,7 @@ pub use item::{
 pub use journal::{
     ApplyId, BackupId, BadApplyId, BadBackupId, Decision, Ended, JournalError, Observed, Pending,
     PhoneRead, Readback, Record, WriteKind, append_point, begins_journal, closing, decode_journal,
-    pending, reconcile,
+    pending, reconcile, unended,
 };
 pub use layout::{
     DEVICE_MAX_PAGES, Grid, GridDigest, GridSource, Layout, LayoutError, MAX_PLACES, Page,
@@ -100,7 +109,7 @@ pub use payload::{KeepRule, SelfCheckError};
 pub use pins::{PagePins, PinBook, PinBookError};
 pub use place::{FOOTPRINT, Footprints, PlaceError, place_page};
 pub use raw::{ContentDigest, DecodeLimits, RawDict, RawError, RawMessage, RawReply};
-pub use session::Session;
+pub use session::{Rebased, Session};
 pub use settle::{SettlePolicy, SettleWindow, judge};
 pub use text::PrivateText;
 pub use untrusted::{Shown, shown};
@@ -112,3 +121,4 @@ pub use wire::{
     frame_set_icon_state, normalize_dates,
 };
 pub use wire::{WriteLimits, frame_within};
+pub use written::Written;

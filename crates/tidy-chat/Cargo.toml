@@ -9,7 +9,7 @@ description = "tidy chat: ChatGPT sign-in, Responses API streaming and the tool-
 
 # tidy-engine WITHOUT `human-gate` (O§9): this crate holds `ModelTools` only, so nothing here can
 # mint an approval or reach the runner. Do not add the feature, here or in a dev-dependency:
-# `tests/gate.rs` and CI read `cargo tree -e features -p tidy-chat` and fail when it appears.
+# `tests/gate.rs` and `scripts/model-side-guard.sh` read its feature tree and fail when it appears.
 [dependencies]
 tidy-core = { path = "../tidy-core" }
 tidy-engine = { path = "../tidy-engine" }

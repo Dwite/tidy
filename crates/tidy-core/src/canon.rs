@@ -220,6 +220,16 @@ pub(crate) fn page_fingerprint(grid: &Grid, p: &Page) -> Fingerprint {
     })
 }
 
+/// The fingerprint of one folder: its name and the keys of its pages, as a list of one key. A
+/// folder key (a session number) is not in it.
+pub(crate) fn folder_fingerprint(f: &Folder) -> Fingerprint {
+    fingerprint(&Canon {
+        top: None,
+        dock: vec![folder_key(f)],
+        pages: Vec::new(),
+    })
+}
+
 /// The pages that count: the ones that are not empty (P17).
 pub(crate) fn non_empty(l: &Layout) -> impl Iterator<Item = &Page> {
     l.pages().iter().map(|p| &**p).filter(|p| !p.is_empty())

@@ -207,6 +207,20 @@ pub(crate) fn grid_from_value(v: &Value) -> Result<Grid, MetricsError> {
     Ok(grid)
 }
 
+/// The folder page's columns and rows as the metrics of `grid` give them: `None` for a grid
+/// without metrics, or when they do not make its `folder_page_slots`.
+pub(crate) fn folder_dims(grid: &Grid) -> Option<(u8, u8)> {
+    let GridSource::Metrics(raw) = &grid.source else {
+        return None;
+    };
+    let get = |key| match raw.get(key) {
+        Some(Value::Integer(i)) => u8::try_from(integer(*i)).ok().filter(|n| *n > 0),
+        _ => None,
+    };
+    let (cols, rows) = (get(FOLDER_COLUMNS)?, get(FOLDER_ROWS)?);
+    (u16::from(cols) * u16::from(rows) == u16::from(grid.folder_page_slots)).then_some((cols, rows))
+}
+
 #[cfg(test)]
 mod tests {
     use plist::{Dictionary, Integer};

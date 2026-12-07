@@ -135,7 +135,7 @@ fn every_tool_has_a_stable_name_and_object_schemas() {
     );
     for s in specs {
         assert_eq!(s.input_schema["type"], "object", "{} input", s.name);
-        assert!(s.output_schema.is_object(), "{} output", s.name);
+        assert_eq!(s.output_schema["type"], "object", "{} output", s.name);
         assert!(!s.description.is_empty(), "{}", s.name);
     }
     let asks: Vec<&str> = specs
@@ -144,6 +144,38 @@ fn every_tool_has_a_stable_name_and_object_schemas() {
         .map(|s| s.name)
         .collect();
     assert_eq!(asks, ["request_apply"]);
+}
+
+/// The tool schemas as `tests/golden/tool_schemas.json` holds them: a renamed field, variant or
+/// tool shows in the diff. `TIDY_BLESS=1 cargo test -p tidy-engine --test tools` writes the file
+/// again.
+#[test]
+fn tool_schemas_match_the_golden_file() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/tool_schemas.json");
+    let now = serde_json::to_string_pretty(ModelTools::<SimPhone>::specs()).unwrap() + "\n";
+    if std::env::var_os("TIDY_BLESS").is_some() {
+        std::fs::write(&path, &now).unwrap();
+    }
+    let golden = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        golden.replace("\r\n", "\n") == now,
+        "the tool schemas changed; check the change and run with TIDY_BLESS=1"
+    );
+}
+
+/// A proposal has one id: other spellings of its number are no id.
+#[tokio::test(start_paused = true)]
+async fn a_proposal_id_has_one_spelling() {
+    let (_, h) = human();
+    let m = h.model();
+    let id = proposed(m).await;
+    assert_eq!(id.0, "p1");
+    m.describe_proposal(&id).expect("its own id");
+    for other in ["p01", "p+1", "P1", "p1 ", "p", "1", "p١"] {
+        let found = m.describe_proposal(&ProposalId(other.to_owned()));
+        assert!(matches!(found, Err(ToolError::NoSuchProposal)), "{other}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -197,16 +229,21 @@ async fn never_sends(p: SimPhone) {
         ApprovalQueue::default(),
     );
     let mut called = BTreeSet::new();
+    // Every output is a JSON object: MCP's `structuredContent` takes nothing else.
     let mut call = async |name: &'static str, args: Value| {
         called.insert(name);
-        m.call(name, args).await
+        let out = m.call(name, args).await;
+        if let Ok(v) = &out {
+            assert!(v.is_object(), "{name} gave {v}");
+        }
+        out
     };
 
     let layout: tidy_engine::tools::LayoutView =
         view(call("read_layout", Value::Null).await.expect("reads"));
     let base = layout.base.clone();
     let ops = json!([
-        {"op": "move", "item": "app.tidy.demo.music", "to": {"at": "page", "page": 3}},
+        {"op": "move", "item": "app.tidy.demo.music", "to": {"at": "page", "page": 3, "position": null}},
         {"op": "move", "item": "app.tidy.demo.calc", "to": {"at": "dock", "position": 1}},
         {"op": "move", "item": "app.tidy.demo.books", "to": {"at": "new_page", "page": 4}},
         {"op": "move", "item": "app.tidy.demo.chat", "to": {"at": "folder", "folder": "folder:1"}},
@@ -301,8 +338,10 @@ async fn pending_approved_done_writes_once() {
         p.shape().pages.iter().any(|page| page[0] == CALC),
         "the phone holds the plan"
     );
-    let backups: Vec<tidy_engine::tools::BackupView> =
-        view(h.model().call("list_backups", Value::Null).await.unwrap());
+    let backups = view::<tidy_engine::tools::BackupList>(
+        h.model().call("list_backups", Value::Null).await.unwrap(),
+    )
+    .backups;
     assert_eq!(backups.len(), 1);
     assert_eq!(backups[0].apply, id.0, "the request names the journal");
     assert_eq!(backups[0].kind, "apply");
@@ -354,6 +393,143 @@ async fn an_approval_not_used_in_time_expires() {
     assert!(matches!(e, ApplyError::Expired), "{e:?}");
     assert_eq!(state(h.model(), &id), RequestState::Expired);
     assert_eq!(p.sends(), 0);
+}
+
+/// A write that starts 1 ms before its approval's time runs out takes longer than that: the
+/// request leaves the approval's clock when the write starts, so a write that ran is `done` and
+/// never `expired`.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_outlives_the_approval_time_ends_done() {
+    let (p, h) = human();
+    let id = requested(h.model()).await;
+    let g = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect("approves");
+    tokio::time::advance(
+        DEFAULT_TTL
+            .checked_sub(Duration::from_millis(1))
+            .expect("over 1 ms"),
+    )
+    .await;
+    let report = run(&h, g).await.expect("runs");
+    assert!(
+        matches!(report.outcome, tidy_core::Outcome::Verified { .. }),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(p.sends(), 1);
+    assert_eq!(
+        state(h.model(), &id),
+        RequestState::Done {
+            outcome: "verified".to_owned()
+        }
+    );
+}
+
+/// While the write runs the request reads `applying`: here the write stops as a crash would,
+/// after its first effects, and the request stays there with no clock to end it.
+#[tokio::test(start_paused = true)]
+async fn a_running_write_reads_applying() {
+    let (_, h) = human();
+    let id = requested(h.model()).await;
+    let g = h.approve(&id, ApprovalVia::CliTty).await.expect("approves");
+    let mut ids = uuids();
+    let e = h
+        .apply(
+            g,
+            Host {
+                page_ids: &mut ids,
+                now: &now,
+                stop_after: Some(2),
+            },
+        )
+        .await
+        .expect_err("stops");
+    assert!(matches!(e, ApplyError::Stopped(_)), "{e:?}");
+    let applying = RequestState::Applying {
+        via: ApprovalVia::CliTty,
+    };
+    assert_eq!(state(h.model(), &id), applying);
+    tokio::time::advance(DEFAULT_TTL * 2).await;
+    assert_eq!(state(h.model(), &id), applying, "no deadline");
+    assert!(
+        h.deny(&id).is_err(),
+        "a write that started cannot be denied"
+    );
+}
+
+/// The human withdraws an approval before its write starts: the grant sends nothing.
+#[tokio::test(start_paused = true)]
+async fn an_approved_request_can_be_denied_before_its_write() {
+    let (p, h) = human();
+    let id = requested(h.model()).await;
+    let g = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect("approves");
+    assert_eq!(h.deny(&id).expect("denies").state, RequestState::Denied);
+    let e = run(&h, g).await.expect_err("denied");
+    assert!(
+        matches!(
+            e,
+            ApplyError::Tool(ToolError::NotPending {
+                state: RequestState::Denied,
+                ..
+            })
+        ),
+        "{e:?}"
+    );
+    assert_eq!(state(h.model(), &id), RequestState::Denied);
+    assert_eq!(p.sends(), 0);
+}
+
+/// The grant shows tidy's own lines from the approving side's plan: the lines the model saw.
+#[tokio::test(start_paused = true)]
+async fn the_grant_shows_tidys_own_lines() {
+    let (_, h) = human();
+    let id = requested(h.model()).await;
+    let proposal = h.model().request_status(&id).unwrap().proposal;
+    let g = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect("approves");
+    assert_eq!(g.changes(), proposal.changes.as_slice());
+    assert_eq!(g.changes().len(), 1, "one move");
+}
+
+/// Two proposals of the same change, asked for many times, make one request.
+#[tokio::test(start_paused = true)]
+async fn one_change_makes_one_request() {
+    let (_, h) = human();
+    let m = h.model();
+    let first = requested(m).await;
+    for _ in 0..40 {
+        let again = proposed(m).await;
+        assert_eq!(m.request_apply(&again).expect("files").request, first);
+    }
+    assert_eq!(h.requests().len(), 1);
+}
+
+/// A model read between the approval and the write is one more look at the phone: it voids the
+/// proofs of every session on the phone (O§6), and the runner reads again at its own look, so
+/// the write still lands, once.
+#[tokio::test(start_paused = true)]
+async fn a_model_read_does_not_spoil_an_approved_write() {
+    let (p, h) = human();
+    let id = requested(h.model()).await;
+    let g = h
+        .approve(&id, ApprovalVia::AppSheet)
+        .await
+        .expect("approves");
+    h.model().read_layout().await.expect("the model reads");
+    let report = run(&h, g).await.expect("runs");
+    assert!(
+        matches!(report.outcome, tidy_core::Outcome::Verified { .. }),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(p.sends(), 1);
 }
 
 /// Another writer moved an app while the request waited: approving refuses, and the request

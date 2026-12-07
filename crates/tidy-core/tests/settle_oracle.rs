@@ -146,7 +146,10 @@ fn reload_intent(kind: WriteKind, pins_only: bool, written_cfg: &ApplyConfig) ->
             apply: tidy_core::ApplyId::parse("apply-1").unwrap(),
             key: tidy_core::OfferKey {
                 before: digest(2),
-                seen: digest(1),
+                seen: tidy_core::PhoneRead {
+                    content: digest(1),
+                    grid: tidy_core::GridDigest::from_hex(&"05".repeat(32)).unwrap(),
+                },
             },
         }),
         payload: [3; 32],

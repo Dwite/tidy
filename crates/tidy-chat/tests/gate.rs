@@ -2,8 +2,8 @@
 //! feature `human-gate`, in its normal, build and dev dependencies alike. This reads the
 //! resolved feature tree and fails when the feature shows up.
 //!
-//! CI runs the same check as a shell step, and `cargo check -p tidy-chat` alone as the build
-//! proof. `tidy-model-side` holds the compile-fail proof of what code without the feature cannot
+//! CI runs the same check in `scripts/model-side-guard.sh`, with `cargo check -p tidy-chat` alone
+//! as the build proof. `tidy-model-side` holds the compile-fail proof of what code without the feature cannot
 //! call.
 
 use std::process::Command;

@@ -7,7 +7,8 @@
 //!
 //! An apply that leaves the phone in a third state (`Changed`) offers a Restore of its backup.
 //! The offer is the backup's content (`before`) and the phone state the apply saw last (`seen`):
-//! [`OfferKey`]. `seen` is fixed when the offer opens and never refreshed: a Restore sends only
+//! [`OfferKey`]. `seen` is a whole observation ([`PhoneRead`]): the Home Screen's content and the
+//! grid it was read on, so a phone that changed only its grid holds another state. `seen` is fixed when the offer opens and never refreshed: a Restore sends only
 //! over the phone state the human was shown with the offer.
 //!
 //! | State | Event | Next state | Line written |
@@ -58,7 +59,7 @@
 //! An offer is shown only from `Open`, read back from the journal: never from a pending journal,
 //! whatever the live run saw.
 
-use crate::journal::{ApplyId, BackupId, Decision, Ended, Record, WriteKind};
+use crate::journal::{ApplyId, BackupId, Decision, Ended, PhoneRead, Record, WriteKind};
 use crate::raw::ContentDigest;
 
 /// Which offer: the content of the backup a Restore sends, and the phone state shown with the
@@ -67,9 +68,9 @@ use crate::raw::ContentDigest;
 pub struct OfferKey {
     /// The content of the backup: the apply's state before.
     pub before: ContentDigest,
-    /// The content of the phone state the apply saw last (the last read of its complete settle
-    /// window). A Restore sends only over this state.
-    pub seen: ContentDigest,
+    /// The phone state the apply saw last (the last read of its complete settle window), content
+    /// and grid. A Restore sends only over this state.
+    pub seen: PhoneRead,
 }
 
 /// The offer a Restore restores: the journal that holds it, and its key as that journal holds
@@ -120,16 +121,16 @@ pub enum OfferState {
 /// What happened to an offer, or what is asked of it. See the module table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfferEvent {
-    /// The journal ends. `seen`: the content of the last read of a complete settle window.
+    /// The journal ends. `seen`: the last read of a complete settle window, content and grid.
     End {
         ended: Ended,
-        seen: Option<ContentDigest>,
+        seen: Option<PhoneRead>,
     },
-    /// May a Restore of `key` go on? `phone`: the content of the phone now, `None` before it is
-    /// read.
+    /// May a Restore of `key` go on? `phone`: the phone now, content and grid, `None` before it
+    /// is read.
     Restore {
         key: OfferKey,
-        phone: Option<ContentDigest>,
+        phone: Option<PhoneRead>,
     },
     /// A Restore of `key` landed, or found the phone already restored.
     Restored { key: OfferKey },

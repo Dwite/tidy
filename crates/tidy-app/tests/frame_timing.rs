@@ -11,14 +11,16 @@
 //!
 //! No window or display is involved, so presentation and vsync are not measured.
 
+mod common;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use common::Ui;
 use rune::render::{Gpu, Offscreen, Renderer};
-use rune::{Env, Runtime};
-use tidy_app::layout::{WINDOW, slot_origin};
-use tidy_app::{Home, view};
+use tidy_app::demo::DemoPhone;
+use tidy_app::view::WINDOW;
 
 const SCALE: f32 = 2.0;
 const WARMUP: usize = 30;
@@ -66,16 +68,16 @@ fn headless_frame_time_while_dragging_an_icon() {
     let gpu = Gpu::headless();
     let info = gpu.adapter.get_info();
     let (wp, hp) = (pixels(WINDOW.0), pixels(WINDOW.1));
-    let mut rt = Runtime::new(Home::default(), view, WINDOW, Env::new(false, SCALE));
+    let mut ui = Ui::scaled(DemoPhone::new(), false, SCALE);
     let mut renderer = Renderer::new(&gpu.device, rune::render::OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, wp, hp);
-    rt.frame(0.0);
+    ui.rt.frame(0.0);
 
-    let (x0, y0) = rt.find("app-1").expect("app-1 is on screen");
-    let [ox, oy] = slot_origin(0);
-    let [fx, fy] = slot_origin(23);
-    let (sweep_x, sweep_y) = (fx - ox, fy - oy);
-    rt.pointer_down(x0, y0);
+    let [x0, y0] = ui.center_of("Notes 2");
+    let [x1, y1] = ui.center_of("Podcast Plus");
+    let (sweep_x, sweep_y) = (x1 - x0, y1 - y0);
+    ui.rt.pointer_down(x0, y0);
+    let rt = &mut ui.rt;
 
     let mut stages = [
         Stage::new("cpu_frame"),
@@ -97,7 +99,7 @@ fn headless_frame_time_while_dragging_an_icon() {
         let t0 = Instant::now();
         rt.frame(dt);
         let t1 = Instant::now();
-        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, rt);
         let t2 = Instant::now();
         let rgba = target.read(&gpu.device);
         let t3 = Instant::now();
@@ -112,8 +114,8 @@ fn headless_frame_time_while_dragging_an_icon() {
         }
     }
     assert!(
-        rt.state.lift().is_some(),
-        "the icon is still held while frames are timed"
+        rt.state.carry().is_some(),
+        "the icon is still held while frames are timed (a lift is 4 pt of travel)"
     );
     rt.pointer_up(x0, y0);
 

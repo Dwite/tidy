@@ -3,10 +3,15 @@
 //!
 //! Approving binds what the request bound. It reads the phone again: another phone, another grid
 //! or other content than the request's base is refused and the request goes `stale`, never
-//! re-planned on the new state. The ops are planned again on that fresh read, and the draft must
-//! be the one the model's proposal showed. Only then is an [`Approval`] minted, in this process,
-//! for this phone, this draft and this base. The runner checks all three again at its look and
-//! right before the send.
+//! re-planned on the new state. The ops are planned again on that fresh read, and tidy's change
+//! lines of that plan must be the lines the model's proposal showed: the [`Grant`] carries them
+//! for the human to see. Only then is an [`Approval`] minted, in this process, for this phone,
+//! this draft and this base. The runner checks all three again at its look and right before the
+//! send.
+//!
+//! [`HumanTools::apply`] moves the request to `applying` before the write starts, in one step
+//! that refuses an approval whose time ran out or that the human withdrew. From then the write
+//! runs to its end, and the request ends `done` with its outcome.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +24,8 @@ use super::view::{ApprovalVia, RequestId, RequestView};
 use super::{ModelTools, plan};
 use crate::port::WriteDevice;
 use crate::run::{
-    ApplyRequest, Approval, DraftDigest, Host, RecoverError, Report, RestoreOffer, RestoreRequest,
-    Stopped, Stores,
+    ApplyRequest, Approval, Host, RecoverError, Report, RestoreOffer, RestoreRequest, Stopped,
+    Stores,
 };
 use crate::store::{ApplyId, Journals, Locks, PinLedger};
 
@@ -35,11 +40,13 @@ pub struct WriteSettings {
     pub reply_wait: Duration,
 }
 
-/// A request a human approved: the session planned on the fresh read and the approval of its
-/// draft. [`HumanTools::apply`] consumes it. Not `Clone`: one approval, one write.
+/// A request a human approved: the session planned on the fresh read, tidy's lines for what it
+/// changes, and the approval of its draft. [`HumanTools::apply`] consumes it. Not `Clone`: one
+/// approval, one write.
 pub struct Grant {
     request: RequestId,
     session: Box<Session>,
+    changes: Vec<String>,
     approval: Approval,
 }
 
@@ -61,20 +68,35 @@ impl Grant {
     pub fn session(&self) -> &Session {
         &self.session
     }
+
+    /// tidy's own lines for what the write changes, from the plan this process made on the
+    /// fresh read. Names in double quotes are data.
+    pub fn changes(&self) -> &[String] {
+        &self.changes
+    }
 }
 
-/// Why [`HumanTools::apply`] ran no write.
+/// Why [`HumanTools::apply`] gives no report it recorded.
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
     /// The approval was not used within the queue's time ([`ApprovalQueue::new`](super::ApprovalQueue::new)).
+    /// Nothing was sent.
     #[error("the approval expired")]
     Expired,
-    /// The request is not approved any more (it expired, say).
+    /// The request is not approved any more (the human denied it, say). Nothing was sent.
     #[error(transparent)]
     Tool(#[from] ToolError),
-    /// The write stopped as a crash would ([`Host::stop_after`]).
+    /// The write stopped as a crash would ([`Host::stop_after`]). The request stays `applying`.
     #[error("stopped after {} effects", .0.effects)]
     Stopped(Stopped),
+    /// The write ran, but the queue did not take its end. Nothing moves an `applying` request
+    /// but its end, and the queue never drops an open one, so this is a bug; the report is the
+    /// truth about the phone.
+    #[error("the write ran but its request did not record it")]
+    Unrecorded {
+        report: Box<Report>,
+        error: ToolError,
+    },
 }
 
 /// Everything in [`ModelTools`], plus the decisions only a human makes. See the module docs.
@@ -121,7 +143,7 @@ where
         queue: super::ApprovalQueue,
         settings: WriteSettings,
     ) -> Self {
-        let journals: Arc<dyn Journals> = store.clone();
+        let journals: Arc<dyn crate::JournalReader> = store.clone();
         Self {
             model: ModelTools::new(dev, journals, queue),
             backups,
@@ -171,7 +193,8 @@ where
             return Err(ToolError::Stale);
         }
         let session = plan::plan(&reply, grid, dev.looks(), &req.ops)?;
-        if DraftDigest::of(session.layout()) != req.draft {
+        let changes = plan::describe(&session);
+        if changes != req.proposal.changes {
             q.step(id, QueueEvent::Drifted)?;
             return Err(ToolError::Stale);
         }
@@ -180,34 +203,35 @@ where
         Ok(Grant {
             request: id.clone(),
             session: Box::new(session),
+            changes,
             approval,
         })
     }
 
-    /// The human says no to request `id`.
+    /// The human says no to request `id`: a pending one, or an approved one whose write has
+    /// not started. Its [`Grant`] then sends nothing.
     pub fn deny(&self, id: &RequestId) -> Result<RequestView, ToolError> {
         self.model.queue().step(id, QueueEvent::Deny)
     }
 
     /// Run the write `grant` approved, to its end, and record its outcome in the request. The
-    /// apply's journal is named by the request: a second run of one request never sends.
+    /// request goes `applying` first, in one step that refuses an expired or withdrawn
+    /// approval; from then no clock stops it. The apply's journal is named by the request: a
+    /// second run of one request never sends.
     pub async fn apply(&self, grant: Grant, host: Host<'_>) -> Result<Report, ApplyError> {
         let Grant {
             request,
             mut session,
             approval,
+            changes: _,
         } = grant;
         let q = self.model.queue();
-        // An approval not used within the queue's time has expired there: nothing is sent.
-        match q.status(&request).map(|v| v.state) {
-            Some(super::RequestState::Approved { .. }) => {}
-            Some(super::RequestState::Expired) => return Err(ApplyError::Expired),
-            Some(state) => {
-                return Err(ApplyError::Tool(ToolError::NotPending { request, state }));
-            }
-            None => return Err(ApplyError::Tool(ToolError::NoSuchRequest)),
-        }
         let id = ApplyId::parse(&request.0).map_err(|_| ToolError::NoSuchRequest)?;
+        match q.step(&request, QueueEvent::Start) {
+            Ok(_) => {}
+            Err(ToolError::Expired) => return Err(ApplyError::Expired),
+            Err(e) => return Err(ApplyError::Tool(e)),
+        }
         let s = &self.settings;
         let dev = &**self.model.device();
         // The same host, borrowed for this call only, so it fits the grant's session.
@@ -234,8 +258,13 @@ where
         )
         .await
         .map_err(ApplyError::Stopped)?;
-        let _ = q.step(&request, QueueEvent::Ran(outcome_word(&report.outcome)));
-        Ok(report)
+        match q.step(&request, QueueEvent::Ran(outcome_word(&report.outcome))) {
+            Ok(_) => Ok(report),
+            Err(error) => Err(ApplyError::Unrecorded {
+                report: Box::new(report),
+                error,
+            }),
+        }
     }
 
     /// Run a Restore the human approved, as its own apply named `id`. See [`crate::restore`].

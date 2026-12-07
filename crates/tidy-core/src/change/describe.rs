@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::replay::{Conflict, ConflictReason, Lost, Part};
-use super::{Change, ChangeSet};
+use super::{Change, ChangeSet, ItemKind};
 use crate::edit::{Container, Place};
 use crate::id::{FolderKey, ItemId, PageKey};
 use crate::item::{DockTile, FolderName, Tile};
@@ -85,12 +85,16 @@ impl Names {
 
     /// The quoted label of an item. Without a label the id stands in.
     fn item(&self, id: &ItemId) -> String {
+        self.item_in(id, quote)
+    }
+
+    fn item_in(&self, id: &ItemId, q: fn(&str) -> String) -> String {
         if let Some(l) = self.labels.get(id) {
-            return quote(l.reveal());
+            return q(l.reveal());
         }
         match id {
-            ItemId::Display(d) => quote(d.reveal()),
-            ItemId::Folder(k) => self.folder(*k),
+            ItemId::Display(d) => q(d.reveal()),
+            ItemId::Folder(k) => self.folder_in(*k, q),
             ItemId::Anon(a) => {
                 let b = a.as_bytes();
                 format!("item #{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3])
@@ -99,9 +103,45 @@ impl Names {
     }
 
     fn folder(&self, key: FolderKey) -> String {
+        self.folder_in(key, quote)
+    }
+
+    fn folder_in(&self, key: FolderKey, q: fn(&str) -> String) -> String {
         self.folders
             .get(&key)
-            .map_or_else(|| format!("folder #{}", key.get()), |n| quote(n.reveal()))
+            .map_or_else(|| format!("folder #{}", key.get()), |n| q(n.reveal()))
+    }
+
+    /// `Page 2`, for a person.
+    fn page_shown(&self, key: PageKey, after: bool) -> String {
+        let map = if after { &self.after } else { &self.before };
+        map.get(&key)
+            .map_or_else(|| "an unknown page".to_owned(), |n| format!("Page {n}"))
+    }
+
+    /// `on Page 2`, `in the Dock`, `in folder “Travel”` (with `, page 2` past its first page).
+    fn container_shown(&self, c: Container, after: bool) -> String {
+        match c {
+            Container::Dock => "in the Dock".to_owned(),
+            Container::Page(k) => format!("on {}", self.page_shown(k, after)),
+            Container::Folder { key, page: 0 } => {
+                format!("in folder {}", self.folder_in(key, curly))
+            }
+            Container::Folder { key, page } => format!(
+                "in folder {}, page {}",
+                self.folder_in(key, curly),
+                page + 1
+            ),
+        }
+    }
+
+    /// `position 2 on Page 1`, `position 3 in the Dock`.
+    fn place_shown(&self, p: Place, after: bool) -> String {
+        format!(
+            "position {} {}",
+            p.index + 1,
+            self.container_shown(p.container, after)
+        )
     }
 
     fn page(&self, key: PageKey, after: bool) -> String {
@@ -151,17 +191,31 @@ impl Names {
         }
     }
 
+    /// [`Names::part`] for a person: `Page 2`, `the Dock`, `folder “Travel”`.
+    fn part_shown(&self, p: Part) -> String {
+        match p {
+            Part::Pages => "the page list".to_owned(),
+            Part::Dock => "the Dock".to_owned(),
+            Part::Page(k) => self.page_shown(k, self.after.contains_key(&k)),
+            Part::Folder(k) => format!("folder {}", self.folder_in(k, curly)),
+        }
+    }
+
     /// `row 2, column 3 of page 1`. A cell counts from 0 along the rows of the grid of `after`
     /// or of `before`.
     fn cell(&self, cell: crate::id::Cell, page: PageKey, after: bool) -> String {
+        self.cell_of(cell, after, &self.page(page, after))
+    }
+
+    /// `row 2, column 3 of Page 1`.
+    fn cell_shown(&self, cell: crate::id::Cell, page: PageKey, after: bool) -> String {
+        self.cell_of(cell, after, &self.page_shown(page, after))
+    }
+
+    fn cell_of(&self, cell: crate::id::Cell, after: bool, page: &str) -> String {
         let cols = u32::from(self.cols[usize::from(after)].max(1));
         let n = u32::from(cell.get());
-        format!(
-            "row {}, column {} of {}",
-            n / cols + 1,
-            n % cols + 1,
-            self.page(page, after)
-        )
+        format!("row {}, column {} of {page}", n / cols + 1, n % cols + 1)
     }
 }
 
@@ -247,17 +301,27 @@ fn cut(s: &str) -> Option<&str> {
 /// `s` in double quotes, cut to [`MAX_LABEL_CHARS`], with `\`, `"`, line breaks, tabs and hidden
 /// characters escaped. The result is one line that holds exactly one quoted string.
 pub(crate) fn quote(s: &str) -> String {
+    quote_in(s, '"', '"')
+}
+
+/// `s` in curly quotes, for the app: escaped as [`quote`] escapes, with the curly quote marks
+/// escaped in place of `"`, so a name cannot close its quote.
+fn curly(s: &str) -> String {
+    quote_in(s, '\u{201c}', '\u{201d}')
+}
+
+fn quote_in(s: &str, open: char, close: char) -> String {
     let kept = cut(s);
-    let mut out = String::with_capacity(s.len().min(MAX_LABEL_CHARS * 4) + 5);
-    out.push('"');
+    let mut out = String::with_capacity(s.len().min(MAX_LABEL_CHARS * 4) + 8);
+    out.push(open);
     for c in kept.unwrap_or(s).chars() {
         match c {
             '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
+            '"' if open == '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if is_hidden(c) => {
+            c if is_hidden(c) || (c != '"' && (c == open || c == close)) => {
                 let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
             }
             c => out.push(c),
@@ -266,7 +330,7 @@ pub(crate) fn quote(s: &str) -> String {
     if kept.is_some() {
         out.push_str("...");
     }
-    out.push('"');
+    out.push(close);
     out
 }
 
@@ -311,8 +375,9 @@ impl Change {
             Change::Added { item, to, .. } => {
                 format!("Add {} at {}", names.item(item), names.place(*to, true))
             }
-            Change::Edited { item, at, .. } => format!(
-                "Put another copy of {} at {}",
+            Change::Edited { item, kind, at } => format!(
+                "{} {} at {}",
+                edited_verb(*kind),
                 names.item(item),
                 names.place(*at, true)
             ),
@@ -356,6 +421,120 @@ impl Change {
     }
 }
 
+/// What an [`Change::Edited`] item gets. An app that went to the App Library and came back
+/// with other data is another copy of it. Any other item keeps its place and changes data the
+/// layout does not show: a widget stack's selection, a widget's size or settings.
+fn edited_verb(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::App => "Put another copy of",
+        _ => "Change the settings of",
+    }
+}
+
+impl Change {
+    /// One line for a person in the app: names in curly quotes, escaped as [`Change::describe`]
+    /// escapes them, and places as positions (`position 2 on Page 1`). Positions count from 1.
+    pub fn headline(&self, names: &Names) -> String {
+        let item = |id: &ItemId| names.item_in(id, curly);
+        let folder = |k: FolderKey| names.folder_in(k, curly);
+        let folder_name = |n: &FolderName| match n {
+            FolderName::Default {
+                default_display_name: None,
+            } => "the default name".to_owned(),
+            other => curly(folder_text(other).reveal()),
+        };
+        match self {
+            Change::Moved { item: i, to, .. } => {
+                format!("Move {} to {}", item(i), names.place_shown(*to, true))
+            }
+            Change::Reordered {
+                item: i,
+                within,
+                to,
+                ..
+            } => format!(
+                "Move {} to position {} {}",
+                item(i),
+                to + 1,
+                names.container_shown(*within, true)
+            ),
+            Change::ToLibrary { item: i, .. } => {
+                format!("Move {} to the App Library", item(i))
+            }
+            Change::FromLibrary { item: i, to } => format!(
+                "Add {} from the App Library at {}",
+                item(i),
+                names.place_shown(*to, true)
+            ),
+            Change::Removed { item: i, .. } => format!("Remove {}", item(i)),
+            Change::Added { item: i, to, .. } => {
+                format!("Add {} at {}", item(i), names.place_shown(*to, true))
+            }
+            Change::Edited { item: i, kind, at } => format!(
+                "{} {} at {}",
+                edited_verb(*kind),
+                item(i),
+                names.place_shown(*at, true)
+            ),
+            Change::FolderCreated { name, at, .. } => format!(
+                "Create folder {} at {}",
+                folder_name(name),
+                names.place_shown(*at, true)
+            ),
+            Change::FolderEdited { key, .. } => {
+                format!("Change data tidy does not show of folder {}", folder(*key))
+            }
+            Change::FolderRenamed { from, to, .. } => {
+                format!("Rename folder {} to {}", folder_name(from), folder_name(to))
+            }
+            Change::FolderDissolved { key, .. } => format!("Dissolve folder {}", folder(*key)),
+            Change::PageCount { from, to } => {
+                format!("Change the page count from {from} to {to}")
+            }
+            Change::DockEdited => "Change data tidy does not show in the Dock".to_owned(),
+            Change::PageAdded { index, .. } => format!("Add Page {}", index + 1),
+            Change::PageEdited { index, .. } => {
+                format!("Change data tidy does not show on Page {}", index + 1)
+            }
+            Change::Pinned {
+                item: i,
+                page,
+                cell,
+            } => format!(
+                "Pin {} to {}",
+                item(i),
+                names.cell_shown(*cell, *page, true)
+            ),
+            Change::Unpinned {
+                item: i,
+                page,
+                cell,
+            } => format!(
+                "Unpin {} from {}",
+                item(i),
+                names.cell_shown(*cell, *page, false)
+            ),
+        }
+    }
+
+    /// Where the change starts, for a caption under [`Change::headline`]: `From position 7 on
+    /// Page 1`. `None` when the headline says it all.
+    pub fn origin(&self, names: &Names) -> Option<String> {
+        let from = |p: Place| format!("From {}", names.place_shown(p, false));
+        match self {
+            Change::Moved { from: p, .. }
+            | Change::ToLibrary { from: p, .. }
+            | Change::Removed { from: p, .. } => Some(from(*p)),
+            Change::Reordered { from: i, .. } => Some(format!("Was position {}", i + 1)),
+            Change::FolderEdited { at, .. } => Some(format!("At {}", names.place_shown(*at, true))),
+            Change::FolderDissolved { from: p, .. } => {
+                Some(format!("Was at {}", names.place_shown(*p, false)))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl ChangeSet {
     /// A numbered list, one change per line, in the order of the set. An empty set gives
     /// `No changes.`
@@ -380,6 +559,38 @@ impl Conflict {
             Lost::Part(p) => format!("an edit of {} that the list does not show", names.part(*p)),
         };
         format!("Not applied: {lost}: {}", self.reason.describe(names))
+    }
+}
+
+impl Conflict {
+    /// [`Conflict::describe`] for a person in the app, in the words of [`Change::headline`]:
+    /// the edit, then why it was not kept, as its own sentence.
+    pub fn headline(&self, names: &Names) -> String {
+        let lost = match &self.lost {
+            Lost::Change(c) => c.headline(names),
+            Lost::Part(p) => format!(
+                "An edit of {} that the list does not show",
+                names.part_shown(*p)
+            ),
+        };
+        let why = match &self.reason {
+            ConflictReason::BothChanged(p) => {
+                format!("The phone changed {} too.", names.part_shown(*p))
+            }
+            ConflictReason::Ambiguous(p) => format!(
+                "{} holds an item the phone shows twice or without an id.",
+                names.part_shown(*p)
+            ),
+            ConflictReason::Locked(k) => {
+                format!("The phone locked {}.", names.part_shown(Part::Page(*k)))
+            }
+            ConflictReason::GridChanged => "The phone has another grid now.".to_owned(),
+            ConflictReason::Unmergeable => {
+                "The edits do not merge safely with the phone, so none was kept.".to_owned()
+            }
+            ConflictReason::Refused(_) => "The layout is view-only.".to_owned(),
+        };
+        format!("{lost}. {why}")
     }
 }
 
@@ -408,6 +619,34 @@ impl ConflictReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review r3 of PR 16, P2-3: a widget stack whose selection reset was "Put another copy of
+    /// Widget Stack". Only an app comes back from the App Library as another copy.
+    #[test]
+    fn only_an_app_is_put_back_as_another_copy() {
+        assert_eq!(edited_verb(ItemKind::App), "Put another copy of");
+        for kind in [
+            ItemKind::Stack,
+            ItemKind::Widget,
+            ItemKind::WebClip,
+            ItemKind::WebApp,
+            ItemKind::OtherIcon,
+            ItemKind::Opaque,
+            ItemKind::Folder,
+        ] {
+            assert_eq!(edited_verb(kind), "Change the settings of", "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn curly_quotes_escape_their_own_marks() {
+        assert_eq!(curly("Maps"), "\u{201c}Maps\u{201d}");
+        assert_eq!(
+            curly("a\u{201d} b\u{201c}\"c"),
+            "\u{201c}a\\u{201d} b\\u{201c}\"c\u{201d}"
+        );
+        assert_eq!(curly("x\ny"), "\u{201c}x\\ny\u{201d}");
+    }
 
     #[test]
     fn quote_wraps_and_escapes() {
