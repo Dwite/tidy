@@ -197,13 +197,12 @@ impl Disk {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     /// A real phone is a socket: the real runtime must drive one, or every real-phone command
     /// panics with "IO is disabled".
-    #[cfg(unix)]
     #[test]
     fn the_real_runtime_drives_sockets() {
         let rt = Pace::real().runtime().expect("a runtime");
