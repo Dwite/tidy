@@ -82,7 +82,7 @@ impl Tidy {
     pub fn mark_figures(&self) -> Vec<Figure> {
         let scene = self.mark_canvas();
         let mut out = self.marks().figures(&scene);
-        out.extend(self.marks().draft_figure(&scene));
+        out.extend(self.marks().draft_figure());
         out
     }
 }

@@ -33,7 +33,7 @@ use rune::{Drag, Phase};
 use tidy_core::annot::{
     AnnotError, AnnotationKind, Annotations, GridPt, GridRect, ProposalId, Stroke, Taken,
 };
-use tidy_core::{FolderKey, ItemId, Layout, MarkId, PageKey, PhoneRead, Tone};
+use tidy_core::{FolderKey, ItemId, Layout, MarkId, PhoneRead, Tone};
 use tidy_engine::tools::{AnnotationContext, AnnotationSource};
 
 use crate::geo::Rect;
@@ -83,31 +83,8 @@ pub struct Canvas<'a> {
     pub read: Option<PhoneRead>,
 }
 
-impl Canvas<'_> {
-    /// The surfaces on screen: a gesture belongs to them, and ends when the screen turns away.
-    fn view(&self) -> View {
-        View {
-            page: self.layout.pages().get(self.page).map(|p| p.key()),
-            open: self.open.map(|(key, _)| key),
-        }
-    }
-}
-
-/// The page and the open folder the screen shows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct View {
-    page: Option<PageKey>,
-    open: Option<FolderKey>,
-}
-
-/// A gesture in flight, and the view it began on.
-#[derive(Clone, PartialEq)]
-struct Live {
-    view: View,
-    gesture: Gesture,
-}
-
-/// A gesture in flight.
+/// A gesture in flight. It belongs to what the screen showed at the press: any change of the
+/// screen ends it ([`Marks::screen_changed`]).
 #[derive(Clone, PartialEq)]
 enum Gesture {
     /// The pen: the points it has kept, in screen points.
@@ -165,7 +142,7 @@ pub struct Marks {
     tool: Tool,
     tone: Tone,
     show_assistant: bool,
-    gesture: Option<Live>,
+    gesture: Option<Gesture>,
     undo: Vec<Step>,
     /// The read the marks were last carried across.
     read: Option<PhoneRead>,
@@ -243,6 +220,13 @@ impl Marks {
         self.gesture = None;
     }
 
+    /// The screen turned to another page, or opened or closed a folder. A gesture in flight
+    /// ends, even when the screen comes back before the release: it would mark what the person
+    /// stopped seeing. A new read or a new layout ends it too ([`Marks::synced`]).
+    pub fn screen_changed(&mut self) {
+        self.gesture = None;
+    }
+
     /// What a new mark of the Mark tool says.
     pub fn set_tone(&mut self, tone: Tone) {
         self.tone = tone;
@@ -254,22 +238,14 @@ impl Marks {
 
     // ---- gestures --------------------------------------------------------------------------
 
-    /// One phase of a drag on the canvas, with the tool as it is. A gesture whose view the screen
-    /// left (another page, a folder opened or closed) is dropped: it would mark what is not shown.
+    /// One phase of a drag on the canvas, with the tool as it is. A gesture that a change of the
+    /// screen ended ([`Marks::screen_changed`]) takes no more phases.
     ///
     /// # Errors
     ///
     /// [`Refused`] when a mark that the gesture made does not fit the model's limits.
     pub fn drag(&mut self, scene: &Canvas<'_>, d: &Drag) -> Result<(), Refused> {
         let at = [d.start_x + d.dx, d.start_y + d.dy];
-        if d.phase != Phase::Down
-            && self
-                .gesture
-                .as_ref()
-                .is_some_and(|g| g.view != scene.view())
-        {
-            self.gesture = None;
-        }
         match d.phase {
             Phase::Down => self.press(scene, [d.start_x, d.start_y]),
             Phase::Move => self.travel(at),
@@ -281,7 +257,7 @@ impl Marks {
 
     fn press(&mut self, scene: &Canvas<'_>, at: [f32; 2]) {
         let frame = frame_at(scene.layout, scene.page, scene.open, at);
-        let gesture = match (self.tool, frame) {
+        self.gesture = match (self.tool, frame) {
             (Tool::Arrange, _) | (Tool::Pen, None) => None,
             (Tool::Pen, Some(frame)) => Some(Gesture::Pen {
                 frame,
@@ -289,17 +265,10 @@ impl Marks {
             }),
             (Tool::Mark, frame) => Some(Gesture::Press { frame, at }),
         };
-        self.gesture = gesture.map(|gesture| Live {
-            view: scene.view(),
-            gesture,
-        });
     }
 
     fn travel(&mut self, at: [f32; 2]) {
-        self.gesture = self.gesture.take().map(|Live { view, gesture }| Live {
-            view,
-            gesture: Self::travelled(gesture, at),
-        });
+        self.gesture = self.gesture.take().map(|g| Self::travelled(g, at));
     }
 
     fn travelled(gesture: Gesture, at: [f32; 2]) -> Gesture {
@@ -332,7 +301,7 @@ impl Marks {
 
     fn release(&mut self, scene: &Canvas<'_>, at: [f32; 2]) -> Result<(), Refused> {
         self.travel(at);
-        let Some(Live { gesture, .. }) = self.gesture.take() else {
+        let Some(gesture) = self.gesture.take() else {
             return Ok(());
         };
         let done = match gesture {
@@ -410,11 +379,10 @@ impl Marks {
 
     // ---- what the person can undo ---------------------------------------------------------
 
-    /// The gesture in flight, as a figure to draw, while the screen shows the view it began on.
+    /// The gesture in flight, as a figure to draw.
     #[must_use]
-    pub fn draft_figure(&self, scene: &Canvas<'_>) -> Option<scene::Figure> {
-        let live = self.gesture.as_ref().filter(|g| g.view == scene.view())?;
-        scene::draft(&live.gesture)
+    pub fn draft_figure(&self) -> Option<scene::Figure> {
+        scene::draft(self.gesture.as_ref()?)
     }
 
     /// Take the last mark, or removal, back. `true` when there was one.
@@ -530,11 +498,12 @@ impl Marks {
     ///
     /// An edit not yet applied moves an icon on the screen only: the context says where the
     /// phone has it, as `read_layout` does, so a model's `propose` (which edits that read) and its
-    /// marks agree.
+    /// marks agree. What a region or a stroke covers is what it covers on the screen, the draft
+    /// it was drawn on: the items it holds there, named as the phone read names them.
     #[must_use]
     pub fn context(&self, scene: &Canvas<'_>) -> AnnotationContext {
         let base = scene.read.map(|r| r.content.to_hex());
-        AnnotationContext::of(&self.notes, scene.phone, base.as_deref())
+        AnnotationContext::of_shown(&self.notes, scene.phone, scene.layout, base.as_deref())
     }
 
     fn publish(&self, scene: &Canvas<'_>) {

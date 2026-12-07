@@ -527,14 +527,11 @@ impl Tidy {
         each_item(&self.draft, &self.names, |id, label| {
             art.get(&id, &item_key(&id), &label);
         });
-        let pages = self.draft.pages().len();
-        self.page = self.page.min(pages.saturating_sub(1));
-        if self
+        let page = self.page.min(self.draft.pages().len().saturating_sub(1));
+        let open = self
             .open_folder
-            .is_some_and(|k| find_folder(&self.draft, k).is_none())
-        {
-            self.open_folder = None;
-        }
+            .filter(|k| find_folder(&self.draft, *k).is_some());
+        self.set_screen(page, open);
         self.with_marks(|m, scene| m.synced(&before, scene));
     }
 
@@ -575,8 +572,7 @@ impl Tidy {
         let last = self.page_count().saturating_sub(1);
         let page = page.min(last);
         if page != self.page {
-            self.page = page;
-            self.open_folder = None;
+            self.set_screen(page, None);
             if let Some(c) = self.carry.as_mut() {
                 c.aimed = None;
                 c.target = None;
@@ -599,12 +595,22 @@ impl Tidy {
 
     pub fn open_folder_at(&mut self, key: FolderKey) {
         if find_folder(&self.draft, key).is_some() {
-            self.open_folder = Some(key);
+            self.set_screen(self.page, Some(key));
         }
     }
 
     pub fn close_folder(&mut self) {
-        self.open_folder = None;
+        self.set_screen(self.page, None);
+    }
+
+    /// Show `page`, with the folder `open` open on it. The one place the screen changes: a mark
+    /// gesture in flight ends with any change, even one taken back before its release.
+    fn set_screen(&mut self, page: usize, open: Option<FolderKey>) {
+        if (page, open) != (self.page, self.open_folder) {
+            self.page = page;
+            self.open_folder = open;
+            self.marks.screen_changed();
+        }
     }
 
     // ---- drag ------------------------------------------------------------------------------
@@ -742,11 +748,8 @@ impl Tidy {
                 .flat_map(|p| p.tiles())
                 .find(|t| &t.id() == item)
             {
-                self.open_folder = if self.open_folder == Some(f.key()) {
-                    None
-                } else {
-                    Some(f.key())
-                };
+                let open = (self.open_folder != Some(f.key())).then(|| f.key());
+                self.set_screen(self.page, open);
             }
             return;
         }

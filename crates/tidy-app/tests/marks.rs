@@ -19,7 +19,7 @@ use serde_json::Value;
 use tidy_app::geo;
 use tidy_app::marks::Tool;
 use tidy_app::marks::scene::Form;
-use tidy_core::annot::{AnnotationKind, GridPt, Note};
+use tidy_core::annot::{AnnotationKind, GridPt, ItemRef, Note};
 use tidy_core::{DisplayId, ItemId, Tone};
 use tidy_engine::MemStore;
 use tidy_engine::tools::{ApprovalQueue, ModelTools};
@@ -527,6 +527,102 @@ fn the_context_names_the_place_read_layout_shows_while_an_edit_waits() {
     assert_eq!(ui.rt.state.lines().len(), 1, "the move still waits");
 }
 
+/// `read_layout` and `annotations`, as a model calls them.
+fn model_reads(ui: &Ui) -> (Value, Value) {
+    let tools = ModelTools::new(
+        ui.phone.clone(),
+        Arc::new(MemStore::new()),
+        ApprovalQueue::default(),
+    );
+    tools.set_annotations(ui.rt.state.marks().source());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    let layout = rt
+        .block_on(tools.call("read_layout", Value::Null))
+        .expect("the tool reads");
+    let ctx = rt
+        .block_on(tools.call("annotations", Value::Null))
+        .expect("the tool reads");
+    (layout, ctx)
+}
+
+/// The dock icon moved to the first cell of page 3, not applied, with page 3 on screen. The phone
+/// has another icon in that cell. Returns the moved icon's reference, and the screen point of the
+/// cell's middle.
+fn moved_dock_icon_on_page_3(ui: &mut Ui) -> (String, [f32; 2]) {
+    let mut item = None;
+    ui.edit(|t| {
+        item = common::dock_icon_to_page_3(t);
+        t.set_page(2);
+    });
+    let item = item.expect("the move");
+    let screen = ui.element("screen").expect("screen").rect;
+    let c = geo::tile_rect(0, geo::COLS).center();
+    (
+        ItemRef::of(&item).as_str().to_owned(),
+        [screen[0] + c[0], screen[1] + c[1]],
+    )
+}
+
+/// The one mark's `covers`, checked against what `read_layout` shows: the base, and the item in
+/// the phone's dock.
+fn covers_on_the_read(ui: &Ui, item: &str) -> Vec<Value> {
+    let (layout, ctx) = model_reads(ui);
+    assert_eq!(ctx["base"], layout["base"], "both name the same read");
+    let in_dock = layout["dock"]
+        .as_array()
+        .expect("a dock")
+        .iter()
+        .any(|i| i["id"] == item);
+    assert!(in_dock, "the phone has it in the dock: {layout}");
+    assert_eq!(ui.rt.state.lines().len(), 1, "the move still waits");
+    ctx["marks"][0]["covers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Review r3 P1: a region drawn around the moved icon on the draft covered it on the screen, but
+/// the context worked the rectangle out on the phone's read and named the icon the phone has in
+/// that cell. The cover is what the screen shows; the context names it as `read_layout` does.
+#[test]
+fn a_region_covers_the_icon_the_screen_shows_while_an_edit_waits() {
+    let mut ui = Ui::new();
+    let (item, c) = moved_dock_icon_on_page_3(&mut ui);
+    tool(&mut ui, "tool-mark");
+    let (w, h) = (0.4 * geo::PITCH_X, 0.4 * geo::PITCH_Y);
+    stroke(&mut ui, &[[c[0] - w, c[1] - h], [c[0] + w, c[1] + h]]);
+    assert_eq!(ui.rt.state.marks().user_count(), 1);
+    let region = ui.element("mark-m1").expect("the region");
+    assert!(
+        region.label.as_deref().is_some_and(|l| l.contains("1 app")),
+        "{:?}",
+        region.label
+    );
+    let covers = covers_on_the_read(&ui, &item);
+    assert_eq!(covers, vec![Value::from(item)], "the icon on the screen");
+}
+
+/// As above, with a pen loop around the moved icon.
+#[test]
+fn a_loop_covers_the_icon_the_screen_shows_while_an_edit_waits() {
+    let mut ui = Ui::new();
+    let (item, c) = moved_dock_icon_on_page_3(&mut ui);
+    tool(&mut ui, "tool-pen");
+    let (w, h) = (0.45 * geo::PITCH_X, 0.45 * geo::PITCH_Y);
+    let (x0, y0, x1, y1) = (c[0] - w, c[1] - h, c[0] + w, c[1] + h);
+    stroke(
+        &mut ui,
+        &[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0 + 2.0]],
+    );
+    assert_eq!(ui.rt.state.marks().user_count(), 1);
+    assert_eq!(marks_of(&ui)[0]["closed"], true);
+    let covers = covers_on_the_read(&ui, &item);
+    assert_eq!(covers, vec![Value::from(item)], "the icon on the screen");
+}
+
 /// Review r2 P1-1: mark, unmark, then two undos. The first undo put the mark back under a new
 /// id, so the second (of the first click) found nothing, and the mark stayed.
 #[test]
@@ -600,6 +696,50 @@ fn a_press_that_outlives_its_page_marks_nothing() {
     ui.arrow(rune::Key::Right);
     ui.frames(1);
     assert!(!ui.has("mark-draft"), "the rectangle left with its page");
+    ui.rt.pointer_up(b[0], b[1]);
+    ui.frames(3);
+    assert_eq!(ui.rt.state.marks().user_count(), 0);
+}
+
+/// Review r3 P1-2: a press on an icon, Right Arrow, Left Arrow, the release. The page at the
+/// release is the page of the press, but the screen left it in between: the press marks nothing.
+#[test]
+fn a_press_that_sees_its_page_leave_and_come_back_marks_nothing() {
+    let mut ui = Ui::new();
+    tool(&mut ui, "tool-mark");
+    let at = ui.center_of("Notes 2");
+    ui.rt.pointer_down(at[0], at[1]);
+    ui.rt.frame(0.0);
+    ui.arrow(rune::Key::Right);
+    assert_eq!(ui.rt.state.page(), 1, "the page turned");
+    ui.arrow(rune::Key::Left);
+    assert_eq!(ui.rt.state.page(), 0, "and turned back");
+    ui.rt.pointer_up(at[0], at[1]);
+    ui.frames(3);
+    assert_eq!(ui.rt.state.marks().user_count(), 0, "the press ended");
+
+    // A folder opened and closed under a pen stroke ends it too.
+    tool(&mut ui, "tool-pen");
+    let (a, b) = (ui.center_of("Notes 2"), ui.center_of("Maps Atlas"));
+    stroke_open(&mut ui, &[a, b]);
+    assert!(ui.has("mark-draft"));
+    let folder = ui
+        .rt
+        .state
+        .draft()
+        .pages()
+        .iter()
+        .flat_map(|p| p.tiles())
+        .find_map(|t| match t {
+            tidy_core::Tile::Folder(f) => Some(f.key()),
+            _ => None,
+        })
+        .expect("a folder");
+    ui.edit(|t| {
+        t.open_folder_at(folder);
+        t.close_folder();
+    });
+    assert!(!ui.has("mark-draft"), "the stroke ended with the screen");
     ui.rt.pointer_up(b[0], b[1]);
     ui.frames(3);
     assert_eq!(ui.rt.state.marks().user_count(), 0);

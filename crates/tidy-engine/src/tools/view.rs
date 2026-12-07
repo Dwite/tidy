@@ -375,6 +375,18 @@ impl AnnotationContext {
         layout: &tidy_core::Layout,
         base: Option<&str>,
     ) -> Self {
+        Self::of_shown(notes, layout, layout, base)
+    }
+
+    /// As [`AnnotationContext::of`], for marks drawn on `shown` (an editor's draft): the items a
+    /// region or a stroke covers are those it covers there. See
+    /// [`Annotations::context_shown`](tidy_core::annot::Annotations::context_shown).
+    pub fn of_shown(
+        notes: &tidy_core::annot::Annotations,
+        layout: &tidy_core::Layout,
+        shown: &tidy_core::Layout,
+        base: Option<&str>,
+    ) -> Self {
         use tidy_core::annot::{
             ContextLimits, ContextScope, DEFAULT_CONTEXT_BYTES, MIN_CONTEXT_BYTES,
         };
@@ -384,8 +396,8 @@ impl AnnotationContext {
                 max_bytes: budget,
                 scope: ContextScope::All,
             };
-            let mut view =
-                Self::from_core(&notes.context(layout, &limits)).unwrap_or_else(|| Self {
+            let mut view = Self::from_core(&notes.context_shown(layout, shown, &limits))
+                .unwrap_or_else(|| Self {
                     schema: tidy_core::annot::SCHEMA.to_owned(),
                     notice: NOTICE.to_owned(),
                     ..Self::default()

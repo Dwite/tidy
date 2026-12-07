@@ -678,7 +678,20 @@ impl Annotations {
     /// The marks of the visible layers as the assistant or a chat sees them, within `limits`. See
     /// [`AnnotationContext`].
     pub fn context(&self, layout: &Layout, limits: &ContextLimits) -> AnnotationContext {
-        context::build(self, layout, limits)
+        context::build(self, layout, layout, limits)
+    }
+
+    /// As [`Annotations::context`], for marks drawn on `shown` and read against `layout`: an
+    /// editor's draft over the phone's read. Places, orphans and item marks follow `layout`. The
+    /// items a region or a stroke covers are those it covers on `shown`, where the person drew and
+    /// sees it, named only when `layout` has them too.
+    pub fn context_shown(
+        &self,
+        layout: &Layout,
+        shown: &Layout,
+        limits: &ContextLimits,
+    ) -> AnnotationContext {
+        context::build(self, layout, shown, limits)
     }
 
     /// The versioned stored form of the marks of `device`, as JSON (see [`ANNOTATIONS_VERSION`]).
