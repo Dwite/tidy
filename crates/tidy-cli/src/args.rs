@@ -1,7 +1,7 @@
 //! The command line: a [`Cli`] with global options and one [`Command`].
 //!
-//! The parser is small and has no dependency. `Command` is an enum so that a later subcommand
-//! (`mcp`, `approve`) is one more variant and one more arm of the command parser.
+//! The parser is small and has no dependency. `Command` is an enum so that a subcommand is one
+//! more variant and one more arm of the command parser.
 
 use std::path::PathBuf;
 
@@ -37,6 +37,10 @@ pub enum Command {
     /// Restore an open Restore offer: what recovery keeps after a write that ended in a state
     /// tidy did not write.
     Restore { apply: Option<String> },
+    /// Serve the model-side tools over MCP on stdin and stdout. Writes nothing.
+    Mcp,
+    /// List the requests a model filed, or decide one on the terminal.
+    Approve { request: Option<String> },
     /// The Demo phone itself.
     Demo(DemoAction),
 }
@@ -79,6 +83,9 @@ commands:
   apply <layout.toml>              show the changes, ask on the terminal, then write them
   backups                          list the backups tidy saved before each write
   restore [<apply-id>]             undo a write that ended in a state tidy did not write
+  mcp                              serve the model-side tools over MCP on stdin and stdout; a model
+                                   can read and ask, never write
+  approve [<request>]              list what a model asked for, or decide one on the terminal
   demo [reset | <command>]         the simulated Demo phone; `tidy demo read` is `tidy --demo read`
 
 options:
@@ -91,6 +98,9 @@ options:
   -V, --version    print the version
 
 tidy writes only to the Demo phone in this version. On a real phone it reads.
+
+A model asks through `tidy mcp`; a person decides in another terminal with `tidy approve`. Both
+use one queue in the tidy folder, so give both the same --root (or the same $TIDY_HOME).
 ";
 
 impl Command {
@@ -140,6 +150,17 @@ impl Command {
                     apply: Some(id.clone()),
                 }),
                 _ => Err(usage("`tidy restore` takes at most one apply id")),
+            },
+            "mcp" => {
+                none("mcp")?;
+                Ok(Self::Mcp)
+            }
+            "approve" => match rest {
+                [] => Ok(Self::Approve { request: None }),
+                [id] => Ok(Self::Approve {
+                    request: Some(id.clone()),
+                }),
+                _ => Err(usage("`tidy approve` takes at most one request id")),
             },
             other => Err(usage(format!("no command `{other}`; try `tidy --help`"))),
         }
@@ -276,6 +297,31 @@ mod tests {
         ] {
             let e = run(args).unwrap_err();
             assert!(e.0.contains(word), "{args:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn mcp_and_approve_take_the_demo_flag_and_a_request() {
+        let c = run(&["mcp", "--demo"]).unwrap();
+        assert!(c.demo);
+        assert_eq!(c.command, Command::Mcp);
+        assert_eq!(
+            run(&["approve"]).unwrap().command,
+            Command::Approve { request: None }
+        );
+        let c = run(&["demo", "approve", "r-0000000000000001"]).unwrap();
+        assert!(c.demo);
+        assert_eq!(
+            c.command,
+            Command::Approve {
+                request: Some("r-0000000000000001".to_owned())
+            }
+        );
+        for (args, word) in [
+            (&["mcp", "extra"][..], "no arguments"),
+            (&["approve", "a", "b"][..], "at most one"),
+        ] {
+            assert!(run(args).unwrap_err().0.contains(word), "{args:?}");
         }
     }
 

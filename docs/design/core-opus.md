@@ -878,7 +878,7 @@ Each PR is small and lands with its check. Core first, so the risky decisions ar
 | 10 | device: first real write on a test phone, USB, `research` subcommands | manual run log; matrix rows for OQ2-OQ7 |
 | 11 | device: Wi-Fi (pair over USB, mDNS race, verify-only, reopen) | sim fault tests; manual Wi-Fi run |
 | 12 | engine: `ModelTools`/`HumanTools`, approval queue | trybuild; isolated checks |
-| 13 | mcp: `tidy mcp` (rmcp stdio), `tidy approve` | in-process MCP client test against Demo |
+| 13 | mcp: `tidy mcp` (rmcp stdio), `tidy approve` | in-process MCP client test against Demo; CLI e2e: `tidy mcp --demo` as a child process, `tidy approve --demo` on the same `--root` |
 | 14 | app: read-only editor render + icon cache | headless snapshot |
 | 15 | app: drag edit, change list, approval sheet, apply progress | headless drag test; Demo e2e |
 | 16 | chat: sign-in, streaming, tool loop; app chat panel | mock-server tests; headless snapshot |

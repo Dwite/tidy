@@ -11,7 +11,7 @@ fn help_and_version_print_and_exit_zero() {
     let help = tidy(root.path(), &["--help"], &[]);
     assert_eq!(help.code, 0);
     for word in [
-        "read", "plan", "apply", "backups", "restore", "demo", "--demo",
+        "read", "plan", "apply", "backups", "restore", "mcp", "approve", "demo", "--demo",
     ] {
         assert!(help.out.contains(word), "{word}: {}", help.out);
     }

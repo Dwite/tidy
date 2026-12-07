@@ -1,9 +1,11 @@
-//! The subcommands. Each is a function over a [`Ctx`]; the two that write take the Demo phone
+//! The subcommands. Each is a function over a [`Ctx`]; the ones that write take the Demo phone
 //! only.
 
 mod apply;
+mod approve;
 mod backups;
 mod demo;
+mod mcp;
 mod plan;
 mod read;
 mod restore;
@@ -71,6 +73,11 @@ pub(crate) const CANCELLED: &str = "Cancelled. Nothing was written.";
 pub(crate) const REAL_PHONE_WRITE: &str = "tidy cannot write to a real phone yet: this version \
 only reads it. Nothing was sent. Use `tidy plan <file>` to preview a layout file on your phone, \
 and `--demo` to try `apply` and `restore` on the simulated phone.";
+
+/// The message `tidy approve` gives for a real phone: like `apply`, it cannot write to one yet.
+pub(crate) const REAL_PHONE_APPROVE: &str = "tidy cannot write to a real phone yet: this version \
+only reads it, so `tidy approve` has nothing it may decide on a real phone. Nothing was sent. \
+Use `--demo` to try `tidy mcp` and `tidy approve` on the simulated phone.";
 
 impl Ctx<'_> {
     pub fn paths(&self) -> Paths {
@@ -204,6 +211,8 @@ pub(crate) async fn run(ctx: &mut Ctx<'_>, command: &Command) -> Res<()> {
         Command::Read { format } => read::run(ctx, *format).await,
         Command::Plan { file } => plan::run(ctx, file).await,
         Command::Apply { file, glitch } => apply::run(ctx, file, *glitch).await,
+        Command::Mcp => mcp::run(ctx).await,
+        Command::Approve { request } => approve::run(ctx, request.as_deref()).await,
         Command::Backups => backups::run(ctx).await,
         Command::Restore { apply } => restore::run(ctx, apply.as_deref()).await,
         Command::Demo(action) => demo::run(ctx, action),

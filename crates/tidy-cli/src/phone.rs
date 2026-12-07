@@ -121,6 +121,25 @@ impl Log {
     }
 }
 
+/// The seed phone with the history in `dir` replayed over it, and how many steps that was.
+fn replay(dir: &Path) -> Result<(SimSession<NoFaults>, usize), DemoError> {
+    let mut sim = SimSession::clean(seed());
+    let entries = Log::entries(dir)?;
+    for (path, step) in &entries {
+        match step {
+            Step::Send => {
+                let framed = std::fs::read(path)?;
+                let conn = sim.connect().map_err(|_| DemoError::Replay)?;
+                let sent = sim.set_icon_state(conn, &framed);
+                sim.close(conn);
+                sent.map_err(|_| DemoError::Replay)?;
+            }
+            Step::Glitch => swap_first_two(sim.device_mut()),
+        }
+    }
+    Ok((sim, entries.len()))
+}
+
 /// Make a rename in `dir` durable.
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -135,6 +154,8 @@ pub struct SimPhone {
     log: Option<Log>,
     /// The next send is followed by a change of the phone's own state (see [`Step::Glitch`]).
     glitch: AtomicBool,
+    /// Take up the steps other processes add to the log before each read.
+    follow: bool,
 }
 
 fn transport(e: impl std::fmt::Display) -> DeviceError {
@@ -170,25 +191,41 @@ impl SimPhone {
 
     /// The Demo phone kept in `dir`: its seed, with the history in `dir` replayed over it.
     pub fn open(dir: &Path) -> Result<Self, DemoError> {
-        let mut sim = SimSession::clean(seed());
-        let entries = Log::entries(dir)?;
-        for (path, step) in &entries {
-            match step {
-                Step::Send => {
-                    let framed = std::fs::read(path)?;
-                    let conn = sim.connect().map_err(|_| DemoError::Replay)?;
-                    let sent = sim.set_icon_state(conn, &framed);
-                    sim.close(conn);
-                    sent.map_err(|_| DemoError::Replay)?;
-                }
-                Step::Glitch => swap_first_two(sim.device_mut()),
-            }
-        }
+        let (sim, steps) = replay(dir)?;
         let log = Log {
             dir: dir.to_owned(),
-            next: Mutex::new(entries.len() as u64 + 1),
+            next: Mutex::new(steps as u64 + 1),
         };
         Ok(Self::with_session(sim, Some(log)))
+    }
+
+    /// The Demo phone kept in `dir`, as [`SimPhone::open`] gives it, that follows the history:
+    /// before each read it takes up the steps another process added to `dir` since. A server
+    /// that lives across another process's writes (`tidy mcp`) needs it; a command that ends
+    /// after one step does not.
+    pub fn open_following(dir: &Path) -> Result<Self, DemoError> {
+        let mut phone = Self::open(dir)?;
+        phone.follow = true;
+        Ok(phone)
+    }
+
+    /// Replay the history again when it grew or shrank since this phone last looked. A
+    /// [`SimPhone::open_following`] phone does this before each read.
+    fn refresh(&self) -> Result<(), DemoError> {
+        let Some(log) = self.log.as_ref().filter(|_| self.follow) else {
+            return Ok(());
+        };
+        let mut sim = self.sim();
+        let mut next = log.next.lock().unwrap_or_else(PoisonError::into_inner);
+        if Log::entries(&log.dir)?.len() as u64 + 1 == *next {
+            return Ok(());
+        }
+        let (fresh, steps) = replay(&log.dir)?;
+        *sim = fresh;
+        *next = steps as u64 + 1;
+        // The phone changed behind any earlier look: no proof of what it held stays good.
+        self.looks.saw_other();
+        Ok(())
     }
 
     /// How many steps the history in `dir` holds.
@@ -219,6 +256,7 @@ impl SimPhone {
             looks: Looks::new(),
             log,
             glitch: AtomicBool::new(false),
+            follow: false,
         }
     }
 
@@ -251,6 +289,7 @@ impl SimPhone {
             tidy_sim::ConnId,
         ) -> Result<T, tidy_sim::SessionError>,
     ) -> Result<T, DeviceError> {
+        self.refresh().map_err(transport)?;
         let mut sim = self.sim();
         let conn = sim.connect().map_err(transport)?;
         let got = run(&mut sim, conn);

@@ -21,6 +21,11 @@ tidy-core = { path = "../tidy-core" }
 # the write.
 tidy-engine = { path = "../tidy-engine", features = ["human-gate"] }
 tidy-device = { path = "../tidy-device" }
+# `tidy approve`: the human half of the approval queue (it also turns `human-gate` on).
+tidy-approve = { path = "../tidy-approve" }
+# `tidy mcp`: the model side. It builds `tidy-engine` without `human-gate`; the CLI gives it
+# `ModelTools` and nothing else (`commands/mcp.rs`).
+tidy-mcp = { path = "../tidy-mcp" }
 tidy-sim = { path = "../tidy-sim" }
 bytes.workspace = true
 getrandom = "0.4"
