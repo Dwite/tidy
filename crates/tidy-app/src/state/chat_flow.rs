@@ -24,7 +24,7 @@ impl Tidy {
             return;
         }
         let crate::engine::Backend::Demo(phone) = &self.backend;
-        let assistant = Assistant::start(phone.clone(), &self.store, setup);
+        let assistant = Assistant::start(phone.clone(), &self.store, self.marks.source(), setup);
         if let Some(waker) = &self.waker {
             assistant.link().set_waker(waker.clone());
         }
