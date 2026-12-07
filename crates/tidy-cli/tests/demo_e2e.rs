@@ -289,9 +289,11 @@ fn a_glitch_the_demo_phone_cannot_keep_does_not_happen() {
     let golden = golden();
     let golden = golden.to_str().unwrap();
 
-    // The send is step 1; a directory where step 2's file goes makes that file fail.
+    // The send is step 1; a directory where step 2's temporary file goes (it is named for the
+    // process, and the CLI runs in this one) makes that file fail.
     let phone = root.join("demo/phone");
-    std::fs::create_dir_all(phone.join("00000002.glitch.tmp")).unwrap();
+    std::fs::create_dir_all(phone.join(format!("00000002.glitch.{}.tmp", std::process::id())))
+        .unwrap();
     let applied = tidy(root, &["demo", "apply", golden, "--glitch"], &["apply 7"]);
     assert_eq!(applied.code, 0, "{}\n{}", applied.out, applied.err);
     assert!(applied.out.contains("Done."), "{}", applied.out);

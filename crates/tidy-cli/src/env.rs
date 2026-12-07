@@ -77,11 +77,12 @@ impl Terminal for StdTerminal {
 pub struct Pace(Box<dyn FnOnce() -> io::Result<tokio::runtime::Runtime>>);
 
 impl Pace {
-    /// Real time.
+    /// Real time, and the IO driver: a real phone is a socket (usbmuxd).
     #[must_use]
     pub fn real() -> Self {
         Self::with(|| {
             tokio::runtime::Builder::new_current_thread()
+                .enable_io()
                 .enable_time()
                 .build()
         })
@@ -193,5 +194,21 @@ impl Disk {
 
     pub fn stores(&self) -> Stores<'_, BackupDir> {
         Stores::new(&self.backups, &self.store)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A real phone is a socket: the real runtime must drive one, or every real-phone command
+    /// panics with "IO is disabled".
+    #[test]
+    fn the_real_runtime_drives_sockets() {
+        let rt = Pace::real().runtime().expect("a runtime");
+        rt.block_on(async {
+            let (a, _b) = tokio::net::UnixStream::pair().expect("a socket pair");
+            a.writable().await.expect("a writable socket");
+        });
     }
 }

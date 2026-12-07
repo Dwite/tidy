@@ -141,7 +141,9 @@ pub(super) fn say_recovered(ctx: &mut Ctx<'_>, r: &Recovered) -> Res<()> {
     Ok(())
 }
 
-fn finish(ctx: &mut Ctx<'_>, report: &Report) -> Res<()> {
+/// Say how a write ended: the outcome, its backup, warnings and a store error. `Err` unless it
+/// ended verified. `tidy apply` and `tidy approve` both end here.
+pub(super) fn finish(ctx: &mut Ctx<'_>, report: &Report) -> Res<()> {
     let (text, ok) = format::report(report);
     writeln!(ctx.out, "{text}")?;
     if let Some(id) = &report.backup {

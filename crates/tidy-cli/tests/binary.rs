@@ -47,3 +47,15 @@ fn the_binary_exits_two_on_a_bad_command_line() {
     assert_eq!(ran.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&ran.stderr).contains("frobnicate"));
 }
+
+#[test]
+fn approve_in_a_process_with_no_terminal_refuses_and_leaves_the_request_waiting() {
+    let root = Scratch::new("binary-approve");
+    // Nothing was filed, so the request is unknown: the refusal for a missing terminal comes
+    // first, before the queue or the phone is opened.
+    let ran = tidy(root.path(), &["demo", "approve", "r-0000000000000001"]);
+    assert_eq!(ran.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(err.contains("needs a terminal"), "{err}");
+    assert!(!root.path().join("demo").join("requests").exists());
+}

@@ -6,6 +6,8 @@
 //! tidy apply <layout.toml>              show the changes, ask on the terminal, then write
 //! tidy backups                          the backups tidy saved before each write
 //! tidy restore [<apply-id>]             undo a write that ended in a state tidy did not write
+//! tidy mcp                              serve the model-side tools over MCP on stdin and stdout
+//! tidy approve [<request>]              list what a model asked for, or decide one on the terminal
 //! tidy demo [reset | <command>]         the simulated Demo phone
 //! ```
 //!
@@ -30,6 +32,27 @@
 //! terminal, `apply` refuses: a pipe or a script cannot approve a write. Only then does the CLI
 //! mint the engine's `Approval`. The crate turns on `tidy-engine`'s `human-gate` feature for
 //! that, as the app does; `scripts/model-side-guard.sh` lists it as a human crate.
+//!
+//! # A model asks, a person decides (`tidy mcp`, `tidy approve`)
+//!
+//! `tidy mcp` is the MCP server a model client runs (stdio, `tidy-mcp`): the model reads the
+//! Home Screen, plans changes and files a request. It is model-side. It gets `ModelTools` over a
+//! read-only view of the phone and the approval queue, and nothing else: no write port, no
+//! approval (`commands/mcp.rs`; a test checks that its phone type cannot write, and
+//! `scripts/model-side-guard.sh` checks that `tidy-mcp` builds without `human-gate`). The server
+//! owns stdin and stdout for MCP; it prints nothing else there. It serves the Demo phone only:
+//! without `--demo` it refuses before it opens a phone.
+//!
+//! `tidy approve` is the person's side, in another process. Without a request id it lists what
+//! waits, with tidy's own change lines. With one it reads the phone again, plans again, shows
+//! the change lines, and asks on the terminal for `apply <n>`; only then does the engine write.
+//! Like `apply`, it needs a terminal, refuses a real phone for now, and exits 1 when the person
+//! says no.
+//!
+//! Both open one queue: `<root>/requests` (`<root>/demo/requests` for the Demo phone), where
+//! `<root>` is `--root`, else `$TIDY_HOME`, else the user data folder
+//! (`~/Library/Application Support/tidy` on macOS, `~/.local/share/tidy` elsewhere). Give both
+//! commands the same root. A request waits 10 minutes for a person.
 //!
 //! `restore` follows the engine's rule: a Restore is offered only after a write that left the
 //! phone in neither the old state nor the new one. Recovery reads the journals and gives the
@@ -81,8 +104,8 @@
 //!
 //! # Structure
 //!
-//! [`args`] parses the command line into a [`args::Command`]; a later subcommand (`mcp`,
-//! `approve`) is one more variant. [`run`] runs it on an [`Env`], so a test drives the CLI with
+//! [`args`] parses the command line into a [`args::Command`]; a subcommand is one more variant.
+//! [`run`] runs it on an [`Env`], so a test drives the CLI with
 //! its own streams, terminal and clock.
 
 // These pedantic lints would force an attribute or a doc section on nearly every public item.
