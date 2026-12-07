@@ -13,16 +13,16 @@ use crate::engine::Stage;
 use crate::sheet::{Finish, Job, Review, Sheet, Verdict, Work, also_text, unread_text};
 use crate::state::{SHEET_FADE_IN, SHEET_WAIT, Tidy};
 
-const WIDTH: f32 = 480.0;
+pub(super) const WIDTH: f32 = 480.0;
 /// Side padding of every part of the sheet.
-const PAD: f32 = 20.0;
+pub(super) const PAD: f32 = 20.0;
 /// Room left under the sheet: it never reaches the window's bottom edge.
 const BOTTOM: f32 = 24.0;
 
 /// The part of a sheet between its header and its buttons. It scrolls when the sheet would
 /// pass the window's bottom, so the header and the buttons always show. While content is hidden
 /// under an edge, that edge fades: a cue at rest that more is there.
-fn middle(tidy: &Tidy, key: &str) -> El {
+pub(super) fn middle(tidy: &Tidy, key: &str) -> El {
     let cue = tidy.more_below().clone();
     col()
         .key(key.to_owned())
@@ -46,7 +46,7 @@ const MORE_BELOW: &str = "More below \u{2193}";
 /// How far a scroll edge fades while content is hidden under it.
 const SCROLL_FADE: f32 = 36.0;
 
-fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> El {
+pub(super) fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> El {
     row()
         .w_full()
         .px(PAD)
@@ -90,7 +90,7 @@ fn header(t: &Theme, icon: &[&str], tint: Color, title: &str, detail: &str) -> E
 /// lists are. A first entry of `buttons` that grows (the review's blocker count) fills the row
 /// left of the buttons. The footer reports when it comes on screen: Apply and Restore wait for
 /// it ([`Tidy::send_armed`]).
-fn footer(t: &Theme, tidy: &Tidy, also: Option<El>, buttons: Vec<El>) -> El {
+pub(super) fn footer(t: &Theme, tidy: &Tidy, also: Option<El>, buttons: Vec<El>) -> El {
     let mut r = row()
         .w_full()
         .px(PAD)
@@ -122,7 +122,7 @@ fn footer(t: &Theme, tidy: &Tidy, also: Option<El>, buttons: Vec<El>) -> El {
 
 /// What a send of `job` also does that no read can check, action first: "Apply will also:" and
 /// one short line per part, keyed `unchecked-{i}`.
-fn also(t: &Theme, job: Job, parts: &[tidy_core::Written]) -> Option<El> {
+pub(super) fn also(t: &Theme, job: Job, parts: &[tidy_core::Written]) -> Option<El> {
     let lines: Vec<&str> = parts.iter().filter_map(|w| also_text(*w, job)).collect();
     if lines.is_empty() {
         return None;
@@ -654,6 +654,15 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
     if f.verdict == Verdict::NeedsAttention && f.shows.is_some() {
         body = body.child(differences(t, tidy, f));
     }
+    if !f.sent.is_empty() {
+        body = body.child(line_list(
+            t,
+            tidy,
+            "sent",
+            "tidy sent these changes, as its own plan listed them:",
+            &f.sent,
+        ));
+    }
     if !f.lost.is_empty() {
         body = body.child(line_list(
             t,
@@ -710,6 +719,7 @@ fn done(t: &Theme, tidy: &Tidy, f: &Finish) -> El {
         && f.extra.is_empty()
         && f.latest.is_none()
         && f.lost.is_empty()
+        && f.sent.is_empty()
         && f.backup.is_none()
         && f.notes.is_empty()
         && f.unchecked.is_empty();
@@ -819,6 +829,7 @@ pub fn approval(t: &Theme, tidy: &Tidy) -> Option<El> {
     let (key, content) = match tidy.sheet() {
         Sheet::Closed => return None,
         Sheet::Review(r) => ("sheet-review", review(t, tidy, r)),
+        Sheet::Request(r) => ("sheet-request", super::request::request(t, tidy, r)),
         Sheet::Working(w) => ("sheet-working", working(t, tidy, *w)),
         Sheet::Done(f) => ("sheet-done", done(t, tidy, f)),
     };

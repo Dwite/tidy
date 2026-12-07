@@ -29,6 +29,10 @@ use tidy_engine::{
 
 use crate::demo::DemoPhone;
 
+mod decide;
+
+pub use decide::{DecideJob, Decided, DenyJob, Ran, Refused};
+
 /// Where the phone comes from. Real devices join here: a USB phone needs `tidy-device` to
 /// implement `WriteDevice` first (plan PR 10).
 #[derive(Clone)]
@@ -177,6 +181,10 @@ pub enum Event {
     Recovered(Box<Reconciled>),
     /// The person kept the phone as it is.
     Kept(Result<(), KeepError>),
+    /// The person approved a request the model filed: the write ended, or was refused.
+    Decided(Box<Decided>),
+    /// The person denied a request the model filed.
+    Denied(Result<(), tidy_engine::ToolError>),
 }
 
 enum Command {
@@ -186,6 +194,8 @@ enum Command {
     Keep(RestoreOffer),
     Refresh(Session),
     Check(Session),
+    Decide(DecideJob),
+    Deny(DenyJob),
 }
 
 /// How the engine thread's clock runs: it builds the thread's tokio runtime.
@@ -398,6 +408,20 @@ impl Backups for WatchedBackups {
     }
 }
 
+/// A borrowed store is a store: the chat's [`HumanTools`](tidy_engine::HumanTools) take their
+/// backups by value, and the engine thread keeps the one store for every write.
+impl Backups for &WatchedBackups {
+    type Error = <MemBackups as Backups>::Error;
+
+    fn save(&self, udid: &Udid, reply: &RawReply, at: SystemTime) -> Result<BackupId, Self::Error> {
+        (**self).save(udid, reply, at)
+    }
+
+    fn load(&self, udid: &Udid, id: &BackupId) -> Result<RawReply, Self::Error> {
+        (**self).load(udid, id)
+    }
+}
+
 static NEXT_APPLY: AtomicU64 = AtomicU64::new(1);
 
 fn next_apply_id() -> ApplyId {
@@ -508,6 +532,16 @@ impl EngineHandle {
         let _ = self.commands.send(Command::Check(session));
     }
 
+    /// The person approved a request the model filed ([`Event::Decided`]).
+    pub fn decide(&self, job: DecideJob) {
+        let _ = self.commands.send(Command::Decide(job));
+    }
+
+    /// The person denied a request the model filed ([`Event::Denied`]).
+    pub fn deny(&self, job: DenyJob) {
+        let _ = self.commands.send(Command::Deny(job));
+    }
+
     /// The next event, if one is ready.
     pub fn try_event(&self) -> Option<Event> {
         self.events.try_recv().ok()
@@ -575,6 +609,17 @@ fn run(
             Command::Check(session) => {
                 let checked = rt.block_on(check_one(&watched, store, &stores, config, session));
                 notify.send(Event::Checked(Box::new(checked)));
+            }
+            Command::Decide(job) => {
+                let watched = Arc::new(watched);
+                let decided =
+                    rt.block_on(decide::decide_one(&watched, &backups, store, config, job));
+                notify.send(Event::Decided(Box::new(decided)));
+            }
+            Command::Deny(job) => {
+                let watched = Arc::new(watched);
+                let denied = decide::deny_one(&watched, &backups, store, config, job);
+                notify.send(Event::Denied(denied));
             }
         }
     }
