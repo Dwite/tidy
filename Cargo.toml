@@ -2,11 +2,13 @@
 resolver = "3"
 members = [
     "crates/tidy-app",
+    "crates/tidy-approve",
     "crates/tidy-chat",
     "crates/tidy-core",
     "crates/tidy-device",
     "crates/tidy-engine",
     "crates/tidy-engine/model-side",
+    "crates/tidy-mcp",
     "crates/tidy-sim",
 ]
 exclude = ["spikes", "fuzz"]

@@ -9,7 +9,7 @@ Goal restated: tidy rearranges a real iPhone Home Screen and must never leave th
 
 ## 1. Crates
 
-Eight crates. Each one earns its place by a dependency it isolates or a check it makes possible.
+Nine crates. Each one earns its place by a dependency it isolates or a check it makes possible.
 
 | Crate | Kind | Owns | Why separate |
 | --- | --- | --- | --- |
@@ -19,6 +19,7 @@ Eight crates. Each one earns its place by a dependency it isolates or a check it
 | `tidy-engine` | I/O, async (tokio) | Apply runner, backup store, journal, device lock, pin book, session, icon disk cache, approval queue, the shared tools layer (`ModelTools`, `HumanTools`) | One place for side effects. Tools live here because every tool is a thin call into the session or runner |
 | `tidy-mcp` | I/O | MCP server adapter (rmcp, stdio) over `ModelTools` | `cargo check -p tidy-mcp` alone, without feature `human-gate`, proves the MCP code cannot mint an approval (section 9) |
 | `tidy-chat` | I/O | ChatGPT sign-in, Responses streaming, tool-call loop over `ModelTools` | Same isolation proof as `tidy-mcp`. Network/OAuth deps stay out of the UI crate; testable against a mock server without Rune |
+| `tidy-approve` | I/O, human side | `tidy approve`: list the requests that wait, approve one on a fresh read, show tidy's own change lines, ask for the typed confirmation, run the write | The human half of the approval queue. It turns `human-gate` on, so the CLI and the tests that approve use it and `tidy-mcp` never does |
 | `tidy-cli` | bin `tidy` | Subcommands `read`, `plan`, `apply`, `backups`, `restore`, `approve`, `demo`, `mcp`, `research` | Thin shell |
 | `tidy-app` | bin, Rune | Editor canvas, change list, approval sheet, chat panel, annotations | Thin shell over `HumanTools` + `tidy-chat` |
 
@@ -27,11 +28,12 @@ Dependency direction (arrow = depends on):
 ```
 tidy-sim, tidy-device, tidy-engine  ──► tidy-core      (tidy-sim: Device trait + raw types only)
 tidy-mcp, tidy-chat                 ──► tidy-engine
-tidy-cli                            ──► tidy-engine, tidy-mcp, tidy-device, tidy-sim
+tidy-approve                        ──► tidy-engine (human-gate)
+tidy-cli                            ──► tidy-engine, tidy-mcp, tidy-approve, tidy-device, tidy-sim
 tidy-app                            ──► tidy-engine, tidy-chat, tidy-device, tidy-sim
 ```
 
-`tidy-cli` and `tidy-app` choose the device at the edge and are the only crates that enable feature `human-gate` on `tidy-engine`.
+`tidy-cli` and `tidy-app` choose the device at the edge. Those two and `tidy-approve` are the only crates that enable feature `human-gate` on `tidy-engine`.
 
 Rules:
 - `tidy-core` has no `tokio`, no `std::fs`, no `SystemTime::now`. Time and page UUIDs come in as arguments.
@@ -699,8 +701,8 @@ pub fn resolve(ops: &[EditOp], base: &Layout, lib: &Library) -> Result<Layout, O
 
 Approval rules:
 - A model surface (MCP, chat) holds `ModelTools` only. It has no path to `ApplyRunner`. `request_apply` puts a request in the `ApprovalQueue` and returns `Pending`.
-- The queue is a directory (`requests/<id>.plist`, atomic writes) so it works across processes. The app watches it and opens a native approval sheet. `tidy approve` lists pending requests and asks on a TTY.
-- A request file holds only data that means the same in every process: the phone, the base's content digest, the grid, the ops, and the proposal as the model saw it (with its change lines). No draft digest: `DraftDigest` hashes through `Hash` and is valid in one process only. The approving process reads the phone, refuses any other content or grid (`stale`), plans the ops again on that read, refuses change lines other than the proposal's, and shows its own lines from that plan (`Grant::changes`). It mints the `Approval` itself, in the process that runs the write. PR 12 keeps the queue in memory with exactly these fields; PR 13 stores them.
+- The queue is a directory (`requests/<id>.json`: a temp file, synced and renamed, under an OS lock) so it works across processes. At most 32 requests, each with a deadline on a clock both processes read; a file that does not parse is removed. No file holds a UDID (a hash names the phone). The app watches it and opens a native approval sheet. `tidy approve` lists pending requests and asks on a TTY.
+- A request file holds only data that means the same in every process: the phone, the base's content digest, the grid, the ops, and the proposal as the model saw it (with its change lines). No draft digest: `DraftDigest` hashes through `Hash` and is valid in one process only. The approving process reads the phone, refuses any other content or grid (`stale`), plans the ops again on that read, refuses change lines other than the proposal's, and shows its own lines from that plan (`Grant::changes`). It mints the `Approval` itself, in the process that runs the write. `ApprovalQueue::new` keeps these fields in memory; `ApprovalQueue::open` stores the same fields in the directory (PR 13).
 - Request states: `pending` → `approved` → `applying` → `done`; `pending` or `approved` → `denied` or `expired`; `pending` → `stale`. `applying` has no deadline, so a write that started ends `done`, never `expired`. One open request per phone, base, grid and ops: asking again returns it, so a model cannot fill the queue (at most 32 requests) with one change.
 - The approving process runs the apply (it takes the device lock) and writes the outcome into the request file. `request_status` reads it.
 - The sheet shows tidy's own `ChangeSet::describe` output and warnings, rendered from the plan, never model-written text. Reason: a prompt-injected model cannot spoof the approval UI.

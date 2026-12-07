@@ -27,6 +27,7 @@ mod error;
 mod human;
 mod plan;
 mod queue;
+mod queue_files;
 mod schema;
 mod view;
 
@@ -41,7 +42,7 @@ use tidy_core::{Device, Grid, Looks, Record, Udid};
 pub use error::ToolError;
 #[cfg(feature = "human-gate")]
 pub use human::{ApplyError, Grant, HumanTools, WriteSettings};
-pub use queue::{ApprovalQueue, DEFAULT_TTL, MAX_REQUESTS};
+pub use queue::{ApprovalQueue, DEFAULT_TTL, MAX_REQUESTS, QUEUE_DIR};
 pub use view::{
     AnnotationContext, ApprovalVia, BackupList, BackupView, EditOp, GridView, ItemView, LayoutView,
     MAX_OPS, MarkView, NOTICE, NoArgs, PageView, ProposalArgs, ProposalId, ProposalView,
@@ -393,7 +394,10 @@ impl<D: Device> ModelTools<D> {
 
     /// Where a request is.
     pub fn request_status(&self, id: &RequestId) -> Result<RequestView, ToolError> {
-        self.inner.queue.status(id).ok_or(ToolError::NoSuchRequest)
+        self.inner
+            .queue
+            .try_status(id)?
+            .ok_or(ToolError::NoSuchRequest)
     }
 
     /// The backups of this phone, from the journals of its writes, oldest apply first. Read

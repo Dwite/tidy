@@ -1,0 +1,30 @@
+[package]
+name = "tidy-mcp"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "tidy MCP server: ModelTools over stdio. A model surface: it files requests for a human and never approves or sends."
+
+# tidy-engine WITHOUT `human-gate` (O§9): this crate holds `ModelTools` only, so nothing here can
+# mint an approval or reach the runner. Do not add the feature, here or in a dev-dependency:
+# `tests/gate.rs` and `scripts/model-side-guard.sh` read its feature tree and fail when it appears.
+# The tests that approve a request live in `tidy-approve`, a human-side crate.
+[dependencies]
+tidy-core = { path = "../tidy-core" }
+tidy-engine = { path = "../tidy-engine" }
+# Exact pin: the SDK is young and its API moves between minor versions.
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "client", "transport-io"] }
+tidy-sim = { path = "../tidy-sim" }
+bytes.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time", "test-util"] }
+
+[lints]
+workspace = true
