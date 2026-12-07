@@ -74,6 +74,11 @@ pub(crate) const REAL_PHONE_WRITE: &str = "tidy cannot write to a real phone yet
 only reads it. Nothing was sent. Use `tidy plan <file>` to preview a layout file on your phone, \
 and `--demo` to try `apply` and `restore` on the simulated phone.";
 
+/// The message `tidy mcp` gives for a real phone: it serves the Demo phone only for now.
+pub(crate) const REAL_PHONE_MCP: &str = "`tidy mcp` serves only the Demo phone in this version: \
+an MCP server for a real phone waits until tidy has done its first write and read-back on a real \
+phone. Nothing was opened. Use `tidy mcp --demo`.";
+
 /// The message `tidy approve` gives for a real phone: like `apply`, it cannot write to one yet.
 pub(crate) const REAL_PHONE_APPROVE: &str = "tidy cannot write to a real phone yet: this version \
 only reads it, so `tidy approve` has nothing it may decide on a real phone. Nothing was sent. \

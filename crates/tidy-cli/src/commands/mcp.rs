@@ -19,6 +19,9 @@
 //! A model process is still the same executable as `tidy approve`, run with a different
 //! command: if that is too weak a boundary, split `tidy mcp` into its own binary.
 //!
+//! It serves the Demo phone only in this version. A real phone is refused before anything opens:
+//! an MCP server for a real phone waits for tidy's first real-phone write and read-back.
+//!
 //! Stdout belongs to the MCP stream: the server writes nothing else to it. Errors go to stderr.
 
 use std::sync::Arc;
@@ -31,7 +34,7 @@ use tidy_engine::tools::DEFAULT_TTL;
 use tidy_engine::{ApprovalQueue, JournalReader, ModelTools};
 use tidy_mcp::TidyMcp;
 
-use super::{Ctx, Res, Target, on_phone};
+use super::{Ctx, REAL_PHONE_MCP, Res};
 use crate::env::CliError;
 use crate::phone::SimPhone;
 
@@ -84,25 +87,23 @@ pub(super) fn tools<D: Device>(
 }
 
 pub(super) async fn run(ctx: &mut Ctx<'_>) -> Res<()> {
+    // Refused before any phone, file or stream is opened.
+    if !ctx.demo {
+        return Err(CliError::failed(REAL_PHONE_MCP));
+    }
     let paths = ctx.paths();
-    let target = if ctx.demo {
-        // The server lives across `tidy approve` runs: its Demo phone takes up their writes.
-        let phone =
-            SimPhone::open_following(&paths.phone).map_err(|e| CliError::failed(e.to_string()))?;
-        Target::Demo(Arc::new(phone))
-    } else {
-        ctx.open().await?
-    };
+    // The server lives across `tidy approve` runs: its Demo phone takes up their writes before
+    // each read.
+    let phone =
+        Arc::new(SimPhone::open(&paths.phone).map_err(|e| CliError::failed(e.to_string()))?);
     let disk = ctx.disk()?;
     let queue = ApprovalQueue::open_in(&paths.base, DEFAULT_TTL)
         .map_err(|e| CliError::failed(format!("tidy cannot open the approval queue: {e}")))?;
     let journals: Arc<dyn JournalReader> = Arc::new(disk.store);
-    on_phone!(target, dev => {
-        TidyMcp::new(tools(dev, journals, queue))
-            .serve_stdio()
-            .await
-            .map_err(|e| CliError::failed(e.to_string()))
-    })
+    TidyMcp::new(tools(phone, journals, queue))
+        .serve_stdio()
+        .await
+        .map_err(|e| CliError::failed(e.to_string()))
 }
 
 #[cfg(test)]

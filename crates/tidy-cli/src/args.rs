@@ -37,7 +37,7 @@ pub enum Command {
     /// Restore an open Restore offer: what recovery keeps after a write that ended in a state
     /// tidy did not write.
     Restore { apply: Option<String> },
-    /// Serve the model-side tools over MCP on stdin and stdout. Writes nothing.
+    /// Serve the model-side tools over MCP on stdin and stdout. Writes nothing. Demo phone only.
     Mcp,
     /// List the requests a model filed, or decide one on the terminal.
     Approve { request: Option<String> },
@@ -84,7 +84,7 @@ commands:
   backups                          list the backups tidy saved before each write
   restore [<apply-id>]             undo a write that ended in a state tidy did not write
   mcp                              serve the model-side tools over MCP on stdin and stdout; a model
-                                   can read and ask, never write
+                                   can read and ask, never write (Demo phone only: --demo)
   approve [<request>]              list what a model asked for, or decide one on the terminal
   demo [reset | <command>]         the simulated Demo phone; `tidy demo read` is `tidy --demo read`
 
@@ -97,7 +97,8 @@ options:
   -h, --help       print this text
   -V, --version    print the version
 
-tidy writes only to the Demo phone in this version. On a real phone it reads.
+tidy writes only to the Demo phone in this version. On a real phone it reads; `mcp` and
+`approve` work on the Demo phone only.
 
 A model asks through `tidy mcp`; a person decides in another terminal with `tidy approve`. Both
 use one queue in the tidy folder, so give both the same --root (or the same $TIDY_HOME).

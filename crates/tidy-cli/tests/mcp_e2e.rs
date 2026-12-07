@@ -13,12 +13,12 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use common::{Scratch, Script, tidy, tidy_with};
+use common::{Scratch, Script, tidy, tidy_on, tidy_with};
 use serde_json::{Value, json};
 
 /// How long a reply from the child may take before the test gives up.
@@ -126,10 +126,16 @@ impl Client {
     /// Read the layout and ask for the last item of page 1 to go first on its page. `(request id,
     /// the item)`.
     fn request_move(&mut self) -> (String, String) {
+        self.request_move_of(1)
+    }
+
+    /// Read the layout and ask for the `back`-th item of page 1, counted from its end, to go
+    /// first on its page. `(request id, the item)`.
+    fn request_move_of(&mut self, back: usize) -> (String, String) {
         let layout = self.ok("read_layout", json!({}));
         let page = &layout["pages"][0];
         let items = page["items"].as_array().expect("items");
-        let item = items.last().expect("an item")["id"]
+        let item = items[items.len() - back]["id"]
             .as_str()
             .expect("an id")
             .to_owned();
@@ -322,4 +328,83 @@ fn the_mcp_server_speaks_only_mcp_on_stdout_and_stops_when_the_client_leaves() {
         let v: Value = serde_json::from_str(&line).expect("only JSON on stdout");
         assert_eq!(v["jsonrpc"], "2.0");
     }
+}
+
+/// A person deciding `first` who, while tidy waits for them to type, lets another terminal
+/// approve `second` to its end; then they type the phrase for `first`.
+struct Interleaved {
+    root: PathBuf,
+    second: String,
+    other: Option<common::Ran>,
+}
+
+impl tidy_cli::Terminal for Interleaved {
+    fn is_interactive(&self) -> bool {
+        true
+    }
+
+    fn ask(&mut self, _: &str) -> std::io::Result<String> {
+        let (root, second) = (self.root.clone(), self.second.clone());
+        // Another process: its own runtime, its own Demo phone, the same files.
+        let other =
+            std::thread::spawn(move || tidy(&root, &["demo", "approve", &second], &["apply 1"]))
+                .join()
+                .expect("the other approve ends");
+        self.other = Some(other);
+        Ok("apply 1".to_owned())
+    }
+}
+
+#[test]
+fn a_request_decided_after_another_write_is_refused_and_that_write_stays() {
+    let root = Scratch::new("mcp-race");
+    let root = root.path();
+    let mut model = Client::start(root);
+    // Two requests on the same phone state, each moving another item.
+    let (first, first_item) = model.request_move_of(1);
+    let (second, second_item) = model.request_move_of(2);
+    assert_ne!(first_item, second_item);
+
+    let mut person = Interleaved {
+        root: root.to_owned(),
+        second: second.clone(),
+        other: None,
+    };
+    let decided = tidy_on(root, &["demo", "approve", &first], &mut person);
+    let other = person.other.expect("the other terminal ran");
+
+    // The other terminal wrote `second`.
+    assert_eq!(other.code, 0, "{}\n{}", other.out, other.err);
+    assert!(other.out.contains("Done."), "{}", other.out);
+    assert_eq!(
+        model.state(&second),
+        json!({"state": "done", "outcome": "verified"})
+    );
+    // `first` was planned on the state before it: it is not written over it.
+    assert_eq!(decided.code, 1, "{}\n{}", decided.out, decided.err);
+    assert!(!decided.out.contains("Done."), "{}", decided.out);
+    assert_ne!(
+        model.state(&first),
+        json!({"state": "done", "outcome": "verified"})
+    );
+    // The phone holds `second`'s write, once, and nothing of `first`.
+    let steps = tidy(root, &["demo"], &[]);
+    assert!(steps.out.contains("1 step(s)"), "{}", steps.out);
+    let page = model.first_page();
+    assert_eq!(page[0], second_item, "{page:?}");
+}
+
+#[test]
+fn mcp_on_a_real_phone_refuses_before_it_opens_anything() {
+    let root = Scratch::new("mcp-real-server");
+    let ran = tidy_with(root.path(), &["mcp"], Script::pipe());
+    assert_eq!(ran.code, 1, "{}", ran.out);
+    assert!(
+        ran.err.contains("serves only the Demo phone"),
+        "{}",
+        ran.err
+    );
+    assert_eq!(ran.out, "", "stdout stays free of anything but MCP");
+    let left: Vec<_> = std::fs::read_dir(root.path()).expect("the root").collect();
+    assert!(left.is_empty(), "nothing was opened: {left:?}");
 }

@@ -44,5 +44,6 @@ uses its `demo` folder inside it. The server and `tidy approve` must use the sam
 the same `--root` to both (add `"--root", "<dir>"` to `args`) when you do not use the default.
 A request waits 10 minutes for you.
 
-On a real phone `tidy mcp` reads, and `tidy approve` refuses: tidy writes only to the Demo phone
-in this version.
+Both work on the Demo phone only in this version. Without `--demo`, `tidy mcp` and `tidy approve`
+refuse before they open a phone: an MCP server for a real phone waits until tidy has done its
+first write and read-back on a real phone.

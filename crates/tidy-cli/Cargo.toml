@@ -34,11 +34,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 # The layout file (`tidy plan layout.toml`). Already in the lockfile through `trybuild`.
 toml = "1"
-tokio = { workspace = true, features = ["rt", "time"] }
+# `net`: the IO driver the real runtime enables; `tidy-device` talks to usbmuxd over a socket.
+tokio = { workspace = true, features = ["net", "rt", "time"] }
 
 [dev-dependencies]
 # `test-util`: `start_paused`, so the settle window of an apply takes no real time in a test.
-tokio = { workspace = true, features = ["rt", "time", "test-util"] }
+tokio = { workspace = true, features = ["net", "rt", "time", "test-util"] }
 
 [lints]
 workspace = true

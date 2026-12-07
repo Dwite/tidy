@@ -62,6 +62,13 @@ fn paused() -> Pace {
 
 /// Run `tidy <args>` with files under `root`, answering the terminal from `script`.
 pub fn tidy_with(root: &Path, args: &[&str], mut script: Script) -> Ran {
+    let mut ran = tidy_on(root, args, &mut script);
+    ran.asked = script.asked;
+    ran
+}
+
+/// Run `tidy <args>` with files under `root` on `terminal`. `asked` is left empty.
+pub fn tidy_on(root: &Path, args: &[&str], terminal: &mut dyn Terminal) -> Ran {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = tidy_cli::run(
         args.iter()
@@ -70,7 +77,7 @@ pub fn tidy_with(root: &Path, args: &[&str], mut script: Script) -> Ran {
         Env {
             out: &mut out,
             err: &mut err,
-            terminal: &mut script,
+            terminal,
             pace: paused(),
             default_root: None,
         },
@@ -79,7 +86,7 @@ pub fn tidy_with(root: &Path, args: &[&str], mut script: Script) -> Ran {
         code,
         out: String::from_utf8(out).expect("UTF-8 output"),
         err: String::from_utf8(err).expect("UTF-8 errors"),
-        asked: script.asked,
+        asked: Vec::new(),
     }
 }
 

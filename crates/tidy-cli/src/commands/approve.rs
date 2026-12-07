@@ -12,12 +12,12 @@ use std::sync::Arc;
 
 use tidy_approve::{ApproveError, Confirm, Decided, Review, SystemHost, decide, pending};
 use tidy_engine::tools::{DEFAULT_TTL, RequestId, RequestView, WriteSettings};
-use tidy_engine::{ApprovalQueue, HumanTools};
+use tidy_engine::{ApplyError, ApprovalQueue, HumanTools};
 
-use super::apply::close_open_writes;
+use super::apply::{close_open_writes, finish};
 use super::{CANCELLED, Ctx, REAL_PHONE_APPROVE, Res, Target, demo_config};
 use crate::env::{CliError, Terminal};
-use crate::format::{self, clean, clean_message};
+use crate::format::{clean, clean_message};
 
 /// A person on the CLI's terminal, as [`Confirm`] for `tidy-approve`. It shows the review's
 /// lines and asks for the phrase the review makes (`apply <n>`).
@@ -59,6 +59,9 @@ pub(super) async fn run(ctx: &mut Ctx<'_>, request: Option<&str>) -> Res<()> {
              a script cannot. Nothing was sent.",
         ));
     }
+    // The Demo phone takes up the steps other processes add to its log before each read, and
+    // refuses a send over a log that changed since: a request decided after another process
+    // wrote is stale, never written over that write.
     let Target::Demo(phone) = ctx.open().await? else {
         return Err(CliError::failed(REAL_PHONE_APPROVE));
     };
@@ -93,34 +96,50 @@ pub(super) async fn run(ctx: &mut Ctx<'_>, request: Option<&str>) -> Res<()> {
         out: &mut *ctx.out,
         term: &mut *ctx.term,
     };
-    let decided = decide(&tools, &id, &mut person, host.host())
-        .await
-        .map_err(|e| CliError::failed(refusal(&e)))?;
+    let decided = decide(&tools, &id, &mut person, host.host()).await;
+    conclude(ctx, decided)
+}
+
+/// Tell the person how the decision ended. A write that ran is always shown in full, with its
+/// backup and any Restore offer, through the same lines as `tidy apply`.
+fn conclude(ctx: &mut Ctx<'_>, decided: Result<Decided, ApproveError>) -> Res<()> {
     match decided {
-        Decided::Denied => Err(CliError::failed(CANCELLED)),
-        Decided::Applied(report) => {
-            let (text, ok) = format::report(&report);
-            writeln!(ctx.out, "{text}")?;
-            if let Some(backup) = &report.backup {
-                writeln!(ctx.out, "Backup: {backup}")?;
-            }
-            for w in &report.warnings {
-                writeln!(ctx.out, "Warning: {}", clean(&w.to_string()))?;
-            }
-            if ok {
-                Ok(())
-            } else {
-                Err(CliError::failed("the write did not end verified"))
-            }
+        Ok(Decided::Denied) => Err(CliError::failed(CANCELLED)),
+        Ok(Decided::Applied(report)) => finish(ctx, &report),
+        // The write ran: the report is what the phone went through, with its backup and any
+        // Restore offer. Only the request does not say how it ended.
+        Err(ApproveError::Apply(ApplyError::Unrecorded { report, error })) => {
+            let shown = finish(ctx, &report);
+            writeln!(
+                ctx.out,
+                "The request could not record this write ({}): it may still say `applying`.",
+                clean_message(&error.to_string())
+            )?;
+            shown.and(Err(CliError::failed(
+                "the write ran, but its request did not record it",
+            )))
         }
+        Err(e) => Err(CliError::failed(refusal(&e))),
     }
 }
 
 /// What the person is told when `tidy-approve` gives no decision.
 fn refusal(e: &ApproveError) -> String {
     match e {
-        ApproveError::Tool(t) => format!("{t}. Nothing was written."),
-        ApproveError::Apply(a) => format!("the write did not run: {a}"),
+        ApproveError::Tool(t) | ApproveError::Apply(ApplyError::Tool(t)) => {
+            format!("{t}. Nothing was written.")
+        }
+        ApproveError::Apply(ApplyError::Expired) => {
+            "the approval expired. Nothing was written.".to_owned()
+        }
+        // Neither is reached from `run`: it asks for no stop, and it reports an unrecorded write
+        // itself. Neither is a write that did not run.
+        ApproveError::Apply(a @ (ApplyError::Stopped(_) | ApplyError::Unrecorded { .. })) => {
+            format!(
+                "the write did not reach its end here: {a}. The next tidy command reads the \
+                 phone and says how it ended."
+            )
+        }
         ApproveError::NotATerminal => {
             "`tidy approve` needs a terminal. Nothing was sent.".to_owned()
         }
@@ -158,4 +177,113 @@ fn show(ctx: &mut Ctx<'_>, r: &RequestView) -> Res<()> {
         writeln!(ctx.out, "  {}", clean_message(line))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    use tidy_core::{Device, HelperList, ReadbackPolicy, WireFlags};
+    use tidy_engine::tools::ToolError;
+    use tidy_engine::{ApplyRequest, Approval, Host, Report, apply};
+
+    use super::*;
+    use crate::commands::{apply_id, page_ids, plan};
+    use crate::env::{Disk, Paths};
+    use crate::phone::SimPhone;
+
+    struct NoTerminal;
+
+    impl Terminal for NoTerminal {
+        fn is_interactive(&self) -> bool {
+            false
+        }
+
+        fn ask(&mut self, _: &str) -> std::io::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    /// A real write on an in-memory Demo phone that ends in a state tidy did not write: its
+    /// report holds a backup and a Restore offer.
+    fn a_write_that_left_a_restore_offer(root: &Path) -> Report {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let disk = Disk::open(&Paths::of(root, true)).expect("the files");
+                let phone = SimPhone::in_memory();
+                let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/layout.toml");
+                let layout = plan::read_file(&golden).expect("the golden file");
+                let mut planned = plan::make(&phone, &layout).await.expect("a plan");
+                let udid = phone.info().udid.clone();
+                phone.glitch_after_next_send();
+                let mut ids = page_ids();
+                let now = SystemTime::now;
+                apply(
+                    &phone,
+                    &disk.stores(),
+                    ApplyRequest {
+                        id: apply_id(),
+                        approved: Approval::of(&udid, &planned.loaded.session),
+                        udid,
+                        session: &mut planned.loaded.session,
+                        flags: WireFlags::default(),
+                        policy: ReadbackPolicy::default(),
+                        helpers: HelperList::default(),
+                        config: demo_config(),
+                        reply_wait: Duration::from_secs(3),
+                    },
+                    Host {
+                        page_ids: &mut ids,
+                        now: &now,
+                        stop_after: None,
+                    },
+                )
+                .await
+                .expect("the write runs")
+            })
+    }
+
+    /// A write that ran, but whose request did not take its end, is shown as `tidy apply` shows
+    /// it: the outcome, the backup and the Restore offer. It is never "did not run".
+    #[test]
+    fn an_unrecorded_write_keeps_its_report_and_its_restore_offer() {
+        let root = std::env::temp_dir().join(format!("tidy-cli-unrecorded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let report = a_write_that_left_a_restore_offer(&root);
+        assert!(report.backup.is_some(), "the write saved a backup");
+        assert!(
+            report.restore_offer().is_some(),
+            "the write left a Restore offer"
+        );
+
+        let mut out = Vec::new();
+        let mut term = NoTerminal;
+        let mut ctx = Ctx {
+            out: &mut out,
+            term: &mut term,
+            root: root.clone(),
+            demo: true,
+            udid: None,
+        };
+        let ended = conclude(
+            &mut ctx,
+            Err(ApproveError::Apply(ApplyError::Unrecorded {
+                report: Box::new(report),
+                error: ToolError::NoSuchRequest,
+            })),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let err = ended.expect_err("the person learns the request did not record it");
+        let out = String::from_utf8(out).expect("UTF-8");
+        let all = format!("{out}\n{err}");
+        assert!(out.contains("Backup: "), "{all}");
+        assert!(out.contains("tidy restore"), "{all}");
+        assert!(out.contains("could not record"), "{all}");
+        assert!(!all.contains("did not run"), "{all}");
+    }
 }

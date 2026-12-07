@@ -7,16 +7,22 @@
 //! Each CLI call is its own process, so the Demo phone must outlive one. It is its seed plus
 //! the writes sent to it: [`SimPhone::open`] replays a log of them, in order, over the seed. The
 //! sim is deterministic, so the replay gives the state the last process left. The log is the
-//! phone: a step counts only once its file is durable (synced, published by rename, the directory
-//! synced). Should the file fail, the sim goes back to the state before the step, so this process
-//! never shows a state the next one does not replay. The data is synthetic (P40), so the files
-//! need no private mode.
+//! phone: a step counts only once its file is durable (synced, published under a name no other
+//! step holds, the directory synced). Should the file fail, the sim goes back to the state before
+//! the step, so this process never shows a state the next one does not replay.
+//!
+//! Another process may add a step while this one runs (`tidy approve` while `tidy mcp` serves,
+//! or two `tidy approve` runs). So the phone takes up the log before each read, and refuses a
+//! send when the log changed since its last look: the send would go over a state the person did
+//! not see. Two processes that send at once both name step `n`; the name is published only when
+//! no file holds it, so one of them fails as not sent and no step is ever replaced. The data is
+//! synthetic (P40), so the files need no private mode.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use tidy_core::{
@@ -65,10 +71,36 @@ impl Step {
     }
 }
 
+/// What the log held when this process last looked: how many steps, and the newest step's
+/// file (name, size, time of change). Another process's step, or a history rewritten to the same
+/// number of steps, gives another mark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mark {
+    steps: u64,
+    last: Option<(PathBuf, u64, Option<SystemTime>)>,
+}
+
+impl Mark {
+    fn of(entries: &[(PathBuf, Step)]) -> io::Result<Self> {
+        let last = match entries.last() {
+            Some((path, _)) => {
+                let meta = std::fs::metadata(path)?;
+                Some((path.clone(), meta.len(), meta.modified().ok()))
+            }
+            None => None,
+        };
+        Ok(Self {
+            steps: entries.len() as u64,
+            last,
+        })
+    }
+}
+
 /// The files that hold the Demo phone's history.
 struct Log {
     dir: PathBuf,
-    next: Mutex<u64>,
+    /// The log as this process last saw it, its own steps included.
+    mark: Mutex<Mark>,
 }
 
 impl Log {
@@ -90,23 +122,33 @@ impl Log {
         Ok(found)
     }
 
-    /// Write one step durably. `Ok` once the step's file is published and synced; on `Err` no
-    /// file of the step is left, so a replay never sees it.
+    fn mark(&self) -> MutexGuard<'_, Mark> {
+        self.mark.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Write one step durably, as the step after the last one this process saw. `Ok` once the
+    /// step's file is published and synced; on `Err` no file of the step is left, so a replay
+    /// never sees it. A step of that number that another process published first is never
+    /// replaced: the append fails with [`io::ErrorKind::AlreadyExists`].
     fn append(&self, step: Step, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write as _;
-        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut mark = self.mark();
         std::fs::create_dir_all(&self.dir)?;
-        let name = format!("{:08}.{}", *next, step.extension());
-        let temp = self.dir.join(format!("{name}.tmp"));
+        let steps = mark.steps + 1;
+        let name = format!("{steps:08}.{}", step.extension());
+        // The process id keeps two processes from writing one temporary file.
+        let temp = self.dir.join(format!("{name}.{}.tmp", std::process::id()));
         let path = self.dir.join(name);
         let written = std::fs::File::create(&temp).and_then(|mut f| {
             f.write_all(bytes)?;
-            f.sync_all()
+            f.sync_all()?;
+            f.metadata()
         });
-        if let Err(e) = written.and_then(|()| std::fs::rename(&temp, &path)) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(e);
-        }
+        // A hard link publishes the synced file only under a name no file holds; a rename would
+        // replace another process's step.
+        let published = written.and_then(|meta| std::fs::hard_link(&temp, &path).map(|()| meta));
+        let _ = std::fs::remove_file(&temp);
+        let meta = published?;
         // Windows has no directory sync: there the rename is the last step.
         #[cfg(unix)]
         if let Err(e) = sync_dir(&self.dir) {
@@ -116,15 +158,21 @@ impl Log {
                 return Err(e);
             }
         }
-        *next += 1;
+        *mark = Mark {
+            steps,
+            last: Some((path, meta.len(), meta.modified().ok())),
+        };
         Ok(())
     }
 }
 
-/// The seed phone with the history in `dir` replayed over it, and how many steps that was.
-fn replay(dir: &Path) -> Result<(SimSession<NoFaults>, usize), DemoError> {
+/// The seed phone with the history in `dir` replayed over it, and the log it replayed.
+fn replay(dir: &Path) -> Result<(SimSession<NoFaults>, Mark), DemoError> {
     let mut sim = SimSession::clean(seed());
     let entries = Log::entries(dir)?;
+    // Marked before the files are read: a step that changes meanwhile gives another mark, and the
+    // next look replays again.
+    let mark = Mark::of(&entries)?;
     for (path, step) in &entries {
         match step {
             Step::Send => {
@@ -137,7 +185,7 @@ fn replay(dir: &Path) -> Result<(SimSession<NoFaults>, usize), DemoError> {
             Step::Glitch => swap_first_two(sim.device_mut()),
         }
     }
-    Ok((sim, entries.len()))
+    Ok((sim, mark))
 }
 
 /// Make a rename in `dir` durable.
@@ -154,8 +202,6 @@ pub struct SimPhone {
     log: Option<Log>,
     /// The next send is followed by a change of the phone's own state (see [`Step::Glitch`]).
     glitch: AtomicBool,
-    /// Take up the steps other processes add to the log before each read.
-    follow: bool,
 }
 
 fn transport(e: impl std::fmt::Display) -> DeviceError {
@@ -189,43 +235,35 @@ impl SimPhone {
         Self::with(seed(), None)
     }
 
-    /// The Demo phone kept in `dir`: its seed, with the history in `dir` replayed over it.
+    /// The Demo phone kept in `dir`: its seed, with the history in `dir` replayed over it. It
+    /// follows the history: before each read it takes up the steps another process added to
+    /// `dir` since, and it refuses a send over a history that changed since its last look.
     pub fn open(dir: &Path) -> Result<Self, DemoError> {
-        let (sim, steps) = replay(dir)?;
+        let (sim, mark) = replay(dir)?;
         let log = Log {
             dir: dir.to_owned(),
-            next: Mutex::new(steps as u64 + 1),
+            mark: Mutex::new(mark),
         };
         Ok(Self::with_session(sim, Some(log)))
     }
 
-    /// The Demo phone kept in `dir`, as [`SimPhone::open`] gives it, that follows the history:
-    /// before each read it takes up the steps another process added to `dir` since. A server
-    /// that lives across another process's writes (`tidy mcp`) needs it; a command that ends
-    /// after one step does not.
-    pub fn open_following(dir: &Path) -> Result<Self, DemoError> {
-        let mut phone = Self::open(dir)?;
-        phone.follow = true;
-        Ok(phone)
-    }
-
-    /// Replay the history again when it grew or shrank since this phone last looked. A
-    /// [`SimPhone::open_following`] phone does this before each read.
-    fn refresh(&self) -> Result<(), DemoError> {
-        let Some(log) = self.log.as_ref().filter(|_| self.follow) else {
-            return Ok(());
+    /// Replay the history into `sim` when it changed since this phone last looked. `Ok(true)`
+    /// when it did. The caller holds `sim`.
+    fn take_up(&self, sim: &mut SimSession<NoFaults>) -> Result<bool, DemoError> {
+        let Some(log) = &self.log else {
+            return Ok(false);
         };
-        let mut sim = self.sim();
-        let mut next = log.next.lock().unwrap_or_else(PoisonError::into_inner);
-        if Log::entries(&log.dir)?.len() as u64 + 1 == *next {
-            return Ok(());
+        let mut mark = log.mark();
+        if Mark::of(&Log::entries(&log.dir)?)? == *mark {
+            return Ok(false);
         }
-        let (fresh, steps) = replay(&log.dir)?;
-        *sim = fresh;
-        *next = steps as u64 + 1;
-        // The phone changed behind any earlier look: no proof of what it held stays good.
+        // The phone changed behind any earlier look, or may have: no proof of what it held
+        // stays good.
         self.looks.saw_other();
-        Ok(())
+        let (fresh, now) = replay(&log.dir)?;
+        *sim = fresh;
+        *mark = now;
+        Ok(true)
     }
 
     /// How many steps the history in `dir` holds.
@@ -256,7 +294,6 @@ impl SimPhone {
             looks: Looks::new(),
             log,
             glitch: AtomicBool::new(false),
-            follow: false,
         }
     }
 
@@ -289,8 +326,8 @@ impl SimPhone {
             tidy_sim::ConnId,
         ) -> Result<T, tidy_sim::SessionError>,
     ) -> Result<T, DeviceError> {
-        self.refresh().map_err(transport)?;
         let mut sim = self.sim();
+        self.take_up(&mut sim).map_err(transport)?;
         let conn = sim.connect().map_err(transport)?;
         let got = run(&mut sim, conn);
         sim.close(conn);
@@ -356,6 +393,17 @@ impl WriteDevice for SimPhone {
         _reply_wait: Duration,
     ) -> Result<Option<Bytes>, SendError> {
         let mut sim = self.sim();
+        // Another process wrote since this one last looked: what it would send goes over a state
+        // the person did not see. The runner reads again; nothing goes out.
+        match self.take_up(&mut sim) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(SendError::NotSent(transport(
+                    "another process changed the Demo phone since tidy read it",
+                )));
+            }
+            Err(e) => return Err(SendError::NotSent(transport(e))),
+        }
         let conn = sim
             .connect()
             .map_err(|e| SendError::NotSent(transport(e)))?;
@@ -396,5 +444,102 @@ impl WriteDevice for SimPhone {
         self.looks.saw_other();
         let u = self.sim().reopen().map_err(transport)?;
         Udid::parse(&u).map_err(|_| DeviceError::Protocol("bad udid"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch log directory that goes away with the value.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("tidy-phone-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn log_of(phone: &SimPhone) -> &Log {
+        phone.log.as_ref().expect("a kept phone")
+    }
+
+    /// Two processes that both saw step 0 both write step 1: the second fails, and the first's
+    /// step stays as it was written.
+    #[test]
+    fn a_step_another_process_published_is_never_replaced() {
+        let dir = Dir::new("collide");
+        let (a, b) = (
+            SimPhone::open(&dir.0).unwrap(),
+            SimPhone::open(&dir.0).unwrap(),
+        );
+        log_of(&a).append(Step::Send, b"first").unwrap();
+        let second = log_of(&b).append(Step::Send, b"second");
+        assert_eq!(
+            second.map_err(|e| e.kind()),
+            Err(io::ErrorKind::AlreadyExists)
+        );
+        let entries = Log::entries(&dir.0).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(std::fs::read(&entries[0].0).unwrap(), b"first");
+        let names: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "no temporary file stays: {names:?}");
+    }
+
+    /// A phone that did not see another process's step sends nothing over it, and takes it up.
+    #[test]
+    fn a_send_over_a_log_another_process_changed_is_not_sent() {
+        let dir = Dir::new("stale-send");
+        let (a, b) = (
+            SimPhone::open(&dir.0).unwrap(),
+            SimPhone::open(&dir.0).unwrap(),
+        );
+        log_of(&a).append(Step::Glitch, b"").unwrap();
+        let sent = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(b.send_icon_state(&Bytes::from_static(b"anything"), Duration::ZERO));
+        assert!(matches!(sent, Err(SendError::NotSent(_))), "{sent:?}");
+        assert_eq!(b.sends(), 0);
+        assert_eq!(SimPhone::history(&dir.0).unwrap(), 1);
+        let mut glitched = seed();
+        swap_first_two(&mut glitched);
+        assert_eq!(
+            b.page_ids(),
+            glitched.state().page_ids(),
+            "b took up a's step"
+        );
+    }
+
+    /// A history rewritten to the same number of steps is a change too; the phone's own steps
+    /// are not.
+    #[test]
+    fn a_history_rewritten_at_the_same_length_is_taken_up() {
+        let dir = Dir::new("rewrite");
+        let a = SimPhone::open(&dir.0).unwrap();
+        log_of(&a).append(Step::Glitch, b"").unwrap();
+        assert!(
+            !a.take_up(&mut a.sim()).unwrap(),
+            "its own step is no change"
+        );
+
+        SimPhone::forget(&dir.0).unwrap();
+        let b = SimPhone::open(&dir.0).unwrap();
+        log_of(&b).append(Step::Glitch, b"another").unwrap();
+        assert_eq!(SimPhone::history(&dir.0).unwrap(), 1);
+        assert!(a.take_up(&mut a.sim()).unwrap(), "a rewrite at one step");
+        assert!(!a.take_up(&mut a.sim()).unwrap());
     }
 }

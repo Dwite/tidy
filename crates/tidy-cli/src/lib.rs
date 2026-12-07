@@ -40,7 +40,8 @@
 //! read-only view of the phone and the approval queue, and nothing else: no write port, no
 //! approval (`commands/mcp.rs`; a test checks that its phone type cannot write, and
 //! `scripts/model-side-guard.sh` checks that `tidy-mcp` builds without `human-gate`). The server
-//! owns stdin and stdout for MCP; it prints nothing else there.
+//! owns stdin and stdout for MCP; it prints nothing else there. It serves the Demo phone only:
+//! without `--demo` it refuses before it opens a phone.
 //!
 //! `tidy approve` is the person's side, in another process. Without a request id it lists what
 //! waits, with tidy's own change lines. With one it reads the phone again, plans again, shows
